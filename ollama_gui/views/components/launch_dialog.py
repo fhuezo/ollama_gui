@@ -44,7 +44,7 @@ class LaunchDialog(ctk.CTkToplevel):
         """*on_launched(model_name, open_chat)* callback upon launch completion."""
         super().__init__(master)
         self.title("Launch & Preload Model")
-        self.geometry("520x460")
+        self.geometry("540x530")
         self.resizable(False, False)
         self.configure(fg_color=self.BG)
         self.grab_set()

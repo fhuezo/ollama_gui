@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 import customtkinter as ctk
 
 from ollama_gui.services.model_manager import ModelManager
+from ollama_gui.utils import config
 from ollama_gui.utils.threading_utils import run_in_thread
 from ollama_gui.views.components.tooltip import ToolTip
 

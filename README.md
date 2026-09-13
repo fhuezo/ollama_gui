@@ -18,6 +18,10 @@
   <a href="ARCHITECTURE.md"><img src="https://img.shields.io/badge/Docs-Architecture-blue?style=flat" alt="Architecture" /></a>
 </p>
 
+<p align="center">
+  <img src="docs/screenshots/01_dashboard.png" alt="Ollama GUI Dashboard" width="850" />
+</p>
+
 ---
 
 ## Table of Contents
@@ -63,26 +67,42 @@ Ollama is fantastic for running LLMs locally, but working with long model tags (
   - **`⚡ Load for VSCode`**: Preloads the model into memory silently in the background with zero initial tokens generated.
   - **`💬 Launch & Chat`**: Preloads the model and immediately navigates to the interactive Chat tab.
 
+<p align="center">
+  <img src="docs/screenshots/06_launch_dialog.png" alt="Context Window & Keep-Alive Launch Modal" width="460" />
+</p>
+
 ### 🎛️ Context Window (`num_ctx`) Control & Live Monitoring
 - **Choose Your Context**: Configure the exact context window (e.g., `2,048`, `4,096`, `8,192`, `16,384`, `32,768`, `65,536`, `131,072`, or custom) when launching.
 - **Persistent Defaults**: Save preferred context window defaults per model in your local config.
 - **Real-Time Context Visibility**:
-  - **Bottom Status Bar**: Permanently displays the active model and context window (`⚡ Active: Qwen3.8 (64k ctx)`) from **every screen**.
+  - **Bottom Status Bar**: Permanently displays the active model and context window (`⚡ Active: Work Horse (64k ctx)`) from **every screen**.
   - **Running Models View**: Displays active allocated tokens (`⚡ 65,536 tokens (64k)`) alongside architecture capacity (`25% of 256k architecture capacity`).
   - **Model Cards**: Running models display an active green status pill with token counts.
-  - **Chat View**: Top badge shows active memory allocation, and completed generations display token usage statistics (`📊 Context: 420 prompt + 312 generated = 732 / 65,536 tokens (1.1% used) · 45.2 tok/s`).
+  - **Chat View**: Top badge shows active memory allocation, and completed generations display token usage statistics.
+
+<p align="center">
+  <img src="docs/screenshots/03_running_monitor.png" alt="Running Models and Context Window Monitor" width="850" />
+</p>
 
 ### 🏷️ Persistent Model Nicknames
-- Give complex GGUF and HuggingFace tags clean, human-friendly names (e.g., turn `hf.co/Ruler97/Godoter-27B-GGUF:q4_k_m` into **`Godot Specialist`**).
+- Give complex GGUF and HuggingFace tags clean, human-friendly names (e.g., turn `hf.co/ISTA-DASLab/Qwen3.8-27B-GSQ-RCO-GGUF:IQ3_S` into **`Work Horse`**).
 - Click the inline **`✎`** button on any card or header to edit nicknames at any time.
 - Saved permanently in `~/.ollama_gui/config.json`.
 - Nicknames appear across the Dashboard, Model list, Running view, and Chat dropdowns, and are fully searchable in the filter bar.
+
+<p align="center">
+  <img src="docs/screenshots/02_models_library.png" alt="Local Model Library with Nicknames and Architecture Badges" width="850" />
+</p>
 
 ### ⚡ VSCode & Continue.dev Integration Helper
 - Open **`⚡ VSCode Config`** on any model to view and copy ready-to-use JSON snippets for:
   - **Continue** (`~/.continue/config.json`)
   - **Cline / Roo Code / OpenAI-compatible local endpoints**
 - Automatically includes your custom nickname, model tag, server URL, and configured context length.
+
+<p align="center">
+  <img src="docs/screenshots/07_vscode_dialog.png" alt="VSCode / Continue Integration Dialog" width="460" />
+</p>
 
 ### 💬 Interactive Test Chat with Token Metrics
 - Lightweight developer testing sandbox to verify coding capabilities before deploying in your IDE.
@@ -91,17 +111,25 @@ Ollama is fantastic for running LLMs locally, but working with long model tags (
 - Expandable system prompt configuration.
 - Real-time token speed (`tok/s`) and context consumption analytics.
 
+<p align="center">
+  <img src="docs/screenshots/04_chat_playground.png" alt="Interactive Test Chat with Token Speed Metrics" width="850" />
+</p>
+
 ### 📊 Real-Time Memory & Running Monitor
 - Live background polling via Ollama's `/api/ps`.
 - Shows each running model with its family avatar, nickname, allocated context window, VRAM usage, and processor allocation (% GPU / % CPU).
 - One-click **`⏹ Stop`** or **`⏹ Stop All`** to free up VRAM on demand.
 
-### 📦 Local Model Library & Pulling
+### 📦 Local Model Library & Metadata Inspector
 - Search and filter across installed models by full name or nickname.
 - Rich metadata badges: Parameter Size (`27B`, `9B`), Quantization (`Q4_K_M`), Max Architecture Context (`262k max ctx`), and Capabilities (`Tools`, `Vision`, `Thinking`).
 - Pull new models from [ollama.com](https://ollama.com/) with real-time byte progress tracking.
 - Inspect full Modelfiles, system prompts, templates, and license terms.
 - Clone / duplicate models with custom tags.
+
+<p align="center">
+  <img src="docs/screenshots/05_model_details.png" alt="Model Detail and Context Inspection" width="850" />
+</p>
 
 ---
 
@@ -175,12 +203,12 @@ Configuration is stored in `~/.ollama_gui/config.json`. You can edit settings in
   "window_width": 1100,
   "window_height": 700,
   "model_nicknames": {
-    "hf.co/Ruler97/Godoter-27B-GGUF:q4_k_m": "Godot Specialist",
-    "devstral:latest": "Devstral Pro"
+    "hf.co/ISTA-DASLab/Qwen3.8-27B-GSQ-RCO-GGUF:IQ3_S": "Work Horse",
+    "hf.co/Ruler97/Godoter-27B-GGUF:q4_k_m": "Godot Expert"
   },
   "model_context_windows": {
-    "hf.co/Ruler97/Godoter-27B-GGUF:q4_k_m": 65536,
-    "devstral:latest": 32768
+    "hf.co/ISTA-DASLab/Qwen3.8-27B-GSQ-RCO-GGUF:IQ3_S": 65536,
+    "hf.co/Ruler97/Godoter-27B-GGUF:q4_k_m": 32768
   }
 }
 ```
@@ -257,6 +285,9 @@ python -m unittest discover -s tests -v
 
 # Run non-blocking headless smoke test
 python -c "from ollama_gui.app import OllamaGUI; app = OllamaGUI(); app.update(); app.destroy()"
+
+# Regenerate documentation screenshots
+python scripts/capture_docs_screenshots.py
 ```
 
 ### Code Quality

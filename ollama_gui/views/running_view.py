@@ -136,11 +136,11 @@ class RunningView(ctk.CTkFrame):
         )
         table.pack(fill="x", padx=4, pady=(0, 10))
 
-        table.grid_columnconfigure(0, weight=4)
-        table.grid_columnconfigure(1, weight=3)
-        table.grid_columnconfigure(2, weight=1)
-        table.grid_columnconfigure(3, weight=1)
-        table.grid_columnconfigure(4, weight=0)
+        table.grid_columnconfigure(0, weight=3, minsize=200)
+        table.grid_columnconfigure(1, weight=3, minsize=200)
+        table.grid_columnconfigure(2, weight=1, minsize=110)
+        table.grid_columnconfigure(3, weight=1, minsize=100)
+        table.grid_columnconfigure(4, weight=0, minsize=130)
 
         # 1. Header Row
         hdr_bg = ctk.CTkFrame(table, fg_color="#1e293b", corner_radius=0, height=38)
