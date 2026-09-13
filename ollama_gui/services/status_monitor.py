@@ -79,7 +79,7 @@ class StatusMonitor:
                 version = self.client.get_version()
                 models = self._manager.refresh_models()
                 running = [m for m in models if m.is_running]
-                disk_usage = self._manager.get_disk_usage()
+                disk_usage = self._manager.get_disk_usage(models)
                 status = ServerStatus(
                     is_online=True,
                     version=version,

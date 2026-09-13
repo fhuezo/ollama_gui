@@ -18,6 +18,13 @@ class LocalModel:
     vram_size: int | None = None
     expires_at: str | None = None
     processor: str | None = None  # "GPU", "CPU", etc.
+    nickname: str = ""
+    active_context_length: int | None = None  # Context window currently allocated in memory
+    max_context_length: int | None = None     # Maximum architecture context capacity
+    parameter_size: str = ""                  # e.g. "26.9B", "9.0B"
+    quantization: str = ""                    # e.g. "Q4_K_M"
+    family: str = ""                          # e.g. "qwen35", "llama"
+    capabilities: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -34,6 +41,7 @@ class ModelDetails:
     modelfile: str = ""
     format: str = ""
     parent_model: str = ""
+    context_length: int | None = None
 
 
 @dataclass

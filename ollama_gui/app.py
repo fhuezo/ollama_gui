@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import ctypes
+from pathlib import Path
 import customtkinter as ctk
+from PIL import Image, ImageTk
 
 from ollama_gui.models.data_models import ServerStatus
 from ollama_gui.services.ollama_client import OllamaClient
@@ -19,11 +22,18 @@ from ollama_gui.views.chat_view import ChatView
 from ollama_gui.views.settings_view import SettingsView
 
 
+# Set Windows Application User Model ID for proper taskbar icon persistence
+try:
+    ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("ollamagui.desktop.app.1.0")
+except Exception:
+    pass
+
+
 class OllamaGUI(ctk.CTk):
     """Main application window — sidebar + swappable content area + status bar."""
 
-    BG = "#0f0f0f"
-    STATUS_BG = "#1a1a2e"
+    BG = "#0b0f19"
+    STATUS_BG = "#070a12"
     TEXT_DIM = "#94a3b8"
 
     def __init__(self) -> None:
@@ -35,10 +45,27 @@ class OllamaGUI(ctk.CTk):
         # Window setup
         self.title("Ollama GUI")
         self.geometry(f"{cfg['window_width']}x{cfg['window_height']}")
-        self.minsize(900, 600)
+        self.minsize(960, 620)
         self.configure(fg_color=self.BG)
         ctk.set_appearance_mode(cfg.get("theme", "dark"))
         ctk.set_default_color_theme("blue")
+
+        # Window icons (taskbar and titlebar)
+        assets_dir = Path(__file__).parent / "assets"
+        icon_ico = assets_dir / "app_icon.ico"
+        icon_png = assets_dir / "app_icon.png"
+
+        if icon_ico.exists():
+            try:
+                self.iconbitmap(default=str(icon_ico))
+            except Exception:
+                pass
+        if icon_png.exists():
+            try:
+                self._icon_img = ImageTk.PhotoImage(Image.open(icon_png))
+                self.iconphoto(False, self._icon_img)
+            except Exception:
+                pass
 
         # Services
         self.client = OllamaClient(cfg["server_url"])
@@ -64,7 +91,7 @@ class OllamaGUI(ctk.CTk):
         self._content.grid_rowconfigure(0, weight=1)
 
         # Status bar
-        self._status_bar = ctk.CTkFrame(self, height=32, fg_color=self.STATUS_BG, corner_radius=0)
+        self._status_bar = ctk.CTkFrame(self, height=34, fg_color=self.STATUS_BG, corner_radius=0)
         self._status_bar.grid(row=1, column=1, sticky="ew")
         self._status_bar.grid_propagate(False)
 
@@ -141,11 +168,28 @@ class OllamaGUI(ctk.CTk):
 
     def _apply_status(self, status: ServerStatus) -> None:
         """Update all views with the latest status."""
+        # Update sidebar badges
+        self._sidebar.update_counts(status.model_count, status.running_count)
+
         # Status bar
         if status.is_online:
             self._status_badge.set_status("online", "Online")
-            ver = status.version or ""
-            info = f"v{ver}  ·  {status.model_count} models  ·  {status.running_count} running  ·  {status.total_disk_usage}"
+            ver = f"v{status.version}" if status.version else ""
+
+            if status.running_models:
+                active_parts = []
+                for rm in status.running_models:
+                    d_name = rm.nickname or rm.name.split("/")[-1].split(":")[0]
+                    if rm.active_context_length:
+                        ctx_k = rm.active_context_length // 1024 if rm.active_context_length >= 1024 else rm.active_context_length
+                        active_parts.append(f"{d_name} ({ctx_k}k ctx)")
+                    else:
+                        active_parts.append(d_name)
+                active_str = " · ".join(active_parts)
+                info = f"⚡ Active: {active_str}   |   {status.model_count} models   ·   {status.total_disk_usage}   ·   {ver}"
+            else:
+                info = f"{status.model_count} models   ·   0 running   ·   {status.total_disk_usage}   ·   {ver}"
+
             self._status_info.configure(text=info)
         else:
             self._status_badge.set_status("offline", "Offline")

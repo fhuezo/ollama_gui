@@ -229,8 +229,42 @@ class OllamaClient:
             done = data.get("done", False)
             full_response += token
             if callback:
-                callback(token, done)
+                try:
+                    callback(token, done, data if done else None)
+                except TypeError:
+                    callback(token, done)
         return full_response
+
+    # ------------------------------------------------------------------
+    # Load / Launch (preload into memory)
+    # ------------------------------------------------------------------
+
+    def load_model(
+        self,
+        name: str,
+        num_ctx: int | None = None,
+        keep_alive: str | int = "1h",
+    ) -> dict[str, Any]:
+        """Preload a model into memory with optional custom context window (num_ctx).
+
+        Useful for priming models for VSCode or interactive use without cold starts.
+        """
+        payload: dict[str, Any] = {
+            "model": name,
+            "prompt": "",
+            "keep_alive": keep_alive,
+            "stream": False,
+        }
+        if num_ctx is not None and num_ctx > 0:
+            payload["options"] = {"num_ctx": num_ctx}
+
+        r = self._session.post(
+            f"{self.base_url}/api/generate",
+            json=payload,
+            timeout=(self._connect_timeout, 180),  # model loading into VRAM may take up to 3 mins
+        )
+        self._check(r)
+        return r.json()
 
     # ------------------------------------------------------------------
     # Stop (unload from memory)

@@ -15,12 +15,13 @@ if TYPE_CHECKING:
 class SettingsView(ctk.CTkFrame):
     """Configuration panel persisted to ~/.ollama_gui/config.json."""
 
-    BG = "#0f0f0f"
-    CARD_BG = "#1a1a2e"
-    TEXT = "#f1f5f9"
+    BG = "#0b0f19"
+    CARD_BG = "#111827"
+    BORDER = "#1f2937"
+    TEXT = "#f8fafc"
     TEXT_DIM = "#94a3b8"
-    BLUE = "#60a5fa"
-    GREEN = "#4ade80"
+    BLUE = "#3b82f6"
+    GREEN = "#10b981"
 
     def __init__(self, master, app: "OllamaGUI", **kwargs) -> None:
         super().__init__(master, fg_color=self.BG, **kwargs)
@@ -40,19 +41,19 @@ class SettingsView(ctk.CTkFrame):
         ctk.CTkLabel(
             card1, text="Ollama Server URL",
             font=ctk.CTkFont(size=14, weight="bold"), text_color=self.TEXT,
-        ).pack(anchor="w", padx=16, pady=(16, 4))
+        ).pack(anchor="w", padx=20, pady=(16, 4))
         ctk.CTkLabel(
             card1, text="The base URL where Ollama is running",
             font=ctk.CTkFont(size=11), text_color=self.TEXT_DIM,
-        ).pack(anchor="w", padx=16, pady=(0, 8))
+        ).pack(anchor="w", padx=20, pady=(0, 8))
 
         self._url_var = ctk.StringVar(value=config.get("server_url"))
         ctk.CTkEntry(
             card1, textvariable=self._url_var,
             width=400, height=36, corner_radius=8,
-            fg_color="#0f0f0f", border_color="#334155",
+            fg_color="#0b0f19", border_color="#334155",
             text_color=self.TEXT,
-        ).pack(anchor="w", padx=16, pady=(0, 16))
+        ).pack(anchor="w", padx=20, pady=(0, 16))
 
         # --- Appearance ---
         card2 = self._card(row=2)
@@ -137,8 +138,14 @@ class SettingsView(ctk.CTkFrame):
         ).grid(row=5, column=0, sticky="w", padx=24, pady=(16, 4))
 
     def _card(self, row: int) -> ctk.CTkFrame:
-        card = ctk.CTkFrame(self, fg_color=self.CARD_BG, corner_radius=12)
-        card.grid(row=row, column=0, sticky="ew", padx=24, pady=4)
+        card = ctk.CTkFrame(
+            self,
+            fg_color=self.CARD_BG,
+            corner_radius=10,
+            border_width=1,
+            border_color=self.BORDER,
+        )
+        card.grid(row=row, column=0, sticky="ew", padx=24, pady=6)
         return card
 
     def _on_slider(self, value: float) -> None:
@@ -150,8 +157,12 @@ class SettingsView(ctk.CTkFrame):
         except ValueError:
             timeout = 5
 
+        raw_url = self._url_var.get().strip().rstrip("/")
+        if raw_url and not raw_url.startswith(("http://", "https://")):
+            raw_url = "http://" + raw_url
+
         updates = {
-            "server_url": self._url_var.get().strip(),
+            "server_url": raw_url,
             "theme": self._theme_var.get(),
             "refresh_interval": int(self._interval_slider.get()),
             "connect_timeout": timeout,
