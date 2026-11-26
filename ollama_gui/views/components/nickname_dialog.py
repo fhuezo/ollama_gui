@@ -6,18 +6,11 @@ from typing import Callable
 
 import customtkinter as ctk
 
-from ollama_gui.utils import config
+from ollama_gui.utils import config, theme
 
 
 class NicknameDialog(ctk.CTkToplevel):
     """Modal dialog to assign or change a model's short friendly nickname."""
-
-    BG = "#0f172a"
-    CARD_BG = "#1e293b"
-    TEXT = "#f8fafc"
-    TEXT_DIM = "#94a3b8"
-    BLUE = "#3b82f6"
-    GREEN = "#10b981"
 
     def __init__(
         self,
@@ -28,37 +21,35 @@ class NicknameDialog(ctk.CTkToplevel):
     ) -> None:
         super().__init__(master)
         self.title("Set Model Nickname")
-        self.geometry("460x260")
         self.resizable(False, False)
-        self.configure(fg_color=self.BG)
-        self.grab_set()
+        self.configure(fg_color=theme.CARD_BG)
         self.transient(master)
+        self.grab_set()
+        self.bind("<Escape>", lambda _: self.destroy())
 
         self._model_name = model_name
         self._on_saved = on_saved
         self._initial_nickname = current_nickname or config.get_nickname(model_name)
 
         self._build()
+        theme.center_window(self, master, 460, 260)
 
     def _build(self) -> None:
-        # Title
         ctk.CTkLabel(
             self,
             text="🏷️  Set Model Nickname",
             font=ctk.CTkFont(size=18, weight="bold"),
-            text_color=self.TEXT,
+            text_color=theme.TEXT,
         ).pack(pady=(20, 4))
 
-        # Model identifier
         ctk.CTkLabel(
             self,
             text=f"Model: {self._model_name}",
             font=ctk.CTkFont(size=11),
-            text_color=self.TEXT_DIM,
+            text_color=theme.TEXT_DIM,
             wraplength=420,
         ).pack(pady=(0, 16))
 
-        # Input field
         input_frame = ctk.CTkFrame(self, fg_color="transparent")
         input_frame.pack(fill="x", padx=30, pady=(0, 20))
 
@@ -66,7 +57,7 @@ class NicknameDialog(ctk.CTkToplevel):
             input_frame,
             text="Nickname (short & friendly):",
             font=ctk.CTkFont(size=12, weight="bold"),
-            text_color=self.TEXT,
+            text_color=theme.TEXT,
         ).pack(anchor="w", pady=(0, 6))
 
         self._nick_var = ctk.StringVar(value=self._initial_nickname)
@@ -76,16 +67,15 @@ class NicknameDialog(ctk.CTkToplevel):
             placeholder_text="e.g. Daily Coder, Godot Master, Fast Chat...",
             height=38,
             corner_radius=8,
-            fg_color=self.CARD_BG,
-            border_color="#334155",
-            text_color=self.TEXT,
-            placeholder_text_color=self.TEXT_DIM,
+            fg_color=theme.INPUT_BG,
+            border_color=theme.BORDER_STRONG,
+            text_color=theme.TEXT,
+            placeholder_text_color=theme.TEXT_DIM,
         )
         self._entry.pack(fill="x")
         self._entry.focus_set()
         self._entry.bind("<Return>", lambda _: self._save())
 
-        # Action buttons
         btn_frame = ctk.CTkFrame(self, fg_color="transparent")
         btn_frame.pack(pady=(0, 20))
 
@@ -95,8 +85,9 @@ class NicknameDialog(ctk.CTkToplevel):
             width=90,
             height=36,
             corner_radius=8,
-            fg_color="#334155",
-            hover_color="#475569",
+            fg_color=theme.SURFACE,
+            hover_color=theme.SURFACE_HOVER,
+            text_color=theme.TEXT,
             command=self.destroy,
         ).pack(side="left", padx=6)
 
@@ -107,8 +98,9 @@ class NicknameDialog(ctk.CTkToplevel):
                 width=80,
                 height=36,
                 corner_radius=8,
-                fg_color="#475569",
-                hover_color="#dc2626",
+                fg_color=theme.SURFACE,
+                hover_color=theme.RED,
+                text_color=theme.TEXT,
                 command=self._clear,
             ).pack(side="left", padx=6)
 
@@ -118,8 +110,8 @@ class NicknameDialog(ctk.CTkToplevel):
             width=130,
             height=36,
             corner_radius=8,
-            fg_color=self.BLUE,
-            hover_color="#2563eb",
+            fg_color=theme.BLUE,
+            hover_color=theme.BLUE_HOVER,
             font=ctk.CTkFont(weight="bold"),
             command=self._save,
         ).pack(side="left", padx=6)

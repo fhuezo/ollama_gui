@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import re
+import shlex
 from datetime import datetime, timezone
+from typing import Any
 
 
 def format_bytes(num_bytes: int) -> str:
@@ -69,3 +72,203 @@ def truncate(text: str, max_len: int = 80) -> str:
     if len(text) <= max_len:
         return text
     return text[: max_len - 1] + "…"
+
+
+def format_ctx_short(tokens: int | None) -> str:
+    """Format a token count compactly (e.g. 8192 -> '8k', 6000 -> '5.9k')."""
+    if not tokens or tokens <= 0:
+        return ""
+    if tokens < 1024:
+        return str(tokens)
+    if tokens % 1024 == 0:
+        return f"{tokens // 1024}k"
+    return f"{tokens / 1024:.1f}k"
+
+
+def format_time_until(iso_str: str | None) -> str:
+    """Format an ISO 8601 expiration timestamp as a countdown string."""
+    if not iso_str:
+        return "—"
+    try:
+        dt_str = iso_str.replace("Z", "+00:00")
+        dt = datetime.fromisoformat(dt_str)
+        if dt.year >= 2300 or dt.year <= 1:
+            return "Indefinite"
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        now = datetime.now(timezone.utc)
+        seconds = int((dt - now).total_seconds())
+        if seconds <= 0:
+            return "Expiring..."
+        if seconds < 60:
+            return "in <1m"
+        if seconds < 3600:
+            return f"in {seconds // 60}m"
+        if seconds < 86400:
+            hours = seconds // 3600
+            mins = (seconds % 3600) // 60
+            return f"in {hours}h {mins}m" if mins else f"in {hours}h"
+        days = seconds // 86400
+        return f"in {days}d"
+    except (ValueError, TypeError):
+        return "—"
+
+
+def _parse_param_billions(parameter_size: str) -> float:
+    """Extract parameter count in billions from strings like '26.9B' or '500M'."""
+    if not parameter_size:
+        return 0.0
+    m = re.search(r"([\d.]+)\s*([bmBM])", parameter_size)
+    if not m:
+        return 0.0
+    try:
+        val = float(m.group(1))
+    except ValueError:
+        return 0.0
+    unit = m.group(2).upper()
+    return val if unit == "B" else val / 1000.0
+
+
+def compute_kv_bytes_per_token(
+    model_info: dict[str, Any],
+    bytes_per_elem: float = 2.0,
+) -> int | None:
+    """Compute exact KV cache bytes per token from GGUF model_info metadata.
+
+    Supports both standard GQA models (scalar ``*.attention.head_count_kv``)
+    and hybrid attention models (per-layer list or ``*.full_attention_interval``).
+    Returns ``None`` if required metadata keys are missing.
+    """
+    if not model_info or not isinstance(model_info, dict):
+        return None
+
+    def _find_suffix(suffix: str) -> Any:
+        for k, v in model_info.items():
+            if k.endswith(suffix):
+                return v
+        return None
+
+    block_count = _find_suffix(".block_count")
+    head_count_kv = _find_suffix(".attention.head_count_kv")
+    if not block_count or head_count_kv is None:
+        return None
+
+    key_len = _find_suffix(".attention.key_length")
+    val_len = _find_suffix(".attention.value_length")
+    if key_len is None or val_len is None:
+        emb_len = _find_suffix(".embedding_length")
+        head_count = _find_suffix(".attention.head_count")
+        if emb_len and head_count:
+            head_dim = int(emb_len) // int(head_count)
+            key_len = key_len or head_dim
+            val_len = val_len or head_dim
+        else:
+            return None
+
+    try:
+        blocks = int(block_count)
+        k_dim = int(key_len)
+        v_dim = int(val_len)
+    except (TypeError, ValueError):
+        return None
+
+    if blocks <= 0 or (k_dim + v_dim) <= 0:
+        return None
+
+    if isinstance(head_count_kv, list):
+        total_kv_heads = sum(int(h) for h in head_count_kv if h is not None)
+    else:
+        try:
+            kv_heads_scalar = int(head_count_kv)
+        except (TypeError, ValueError):
+            return None
+        full_interval = _find_suffix(".full_attention_interval")
+        if full_interval:
+            try:
+                interval = int(full_interval)
+                attn_layers = max(1, blocks // interval) if interval > 1 else blocks
+            except (TypeError, ValueError):
+                attn_layers = blocks
+        else:
+            attn_layers = blocks
+        total_kv_heads = attn_layers * kv_heads_scalar
+
+    if total_kv_heads <= 0:
+        return None
+    return int(total_kv_heads * (k_dim + v_dim) * bytes_per_elem)
+
+
+def estimate_vram_bytes(
+    model_size_bytes: int,
+    num_ctx: int,
+    parameter_size: str = "",
+    kv_bytes_per_token: int | None = None,
+) -> int:
+    """Estimate total VRAM (weights + KV cache + runtime buffer) in bytes."""
+    base = max(0, int(model_size_bytes or 0))
+    ctx = max(0, int(num_ctx or 0))
+    if kv_bytes_per_token is not None and kv_bytes_per_token > 0:
+        kv_bytes = int(kv_bytes_per_token * ctx)
+    else:
+        params_b = _parse_param_billions(parameter_size)
+        if params_b > 0:
+            kv_bytes = int((params_b ** 0.5) * 18_000 * ctx)
+        else:
+            kv_bytes = int(max(base, 1_000_000_000) * 0.012 * (ctx / 8192))
+    buffer_bytes = 400 * 1024 * 1024 if base > 0 else 0
+    return base + kv_bytes + buffer_bytes
+
+
+def _coerce_param_value(raw_val: str) -> Any:
+    """Strip surrounding quotes and coerce basic scalar types for Modelfile parameters."""
+    val = raw_val.strip()
+    if len(val) >= 2 and ((val[0] == val[-1] == '"') or (val[0] == val[-1] == "'")):
+        return val[1:-1]
+    low = val.lower()
+    if low == "true":
+        return True
+    if low == "false":
+        return False
+    try:
+        return int(val)
+    except ValueError:
+        pass
+    try:
+        return float(val)
+    except ValueError:
+        return val
+
+
+def parse_modelfile_parameters(raw_params: str) -> dict[str, Any]:
+    """Parse Ollama /api/show multiline parameter text into a typed dict."""
+    result: dict[str, Any] = {}
+    if not raw_params:
+        return result
+    for line in raw_params.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        try:
+            tokens = shlex.split(stripped)
+        except ValueError:
+            tokens = stripped.split(None, 1)
+        if len(tokens) < 2:
+            continue
+        key = tokens[0].strip()
+        if key.lower() == "parameter" and len(tokens) >= 3:
+            key = tokens[1].strip()
+            val_raw = " ".join(tokens[2:])
+        else:
+            val_raw = " ".join(tokens[1:])
+        val = _coerce_param_value(val_raw)
+        if key == "stop":
+            existing = result.get("stop")
+            if isinstance(existing, list):
+                existing.append(str(val))
+            elif existing is not None:
+                result["stop"] = [str(existing), str(val)]
+            else:
+                result["stop"] = [str(val)]
+        else:
+            result[key] = val
+    return result

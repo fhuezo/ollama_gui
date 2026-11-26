@@ -2,12 +2,76 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any, Callable
 
 from ollama_gui.models.data_models import LocalModel, ModelDetails, PullProgress
 from ollama_gui.services.ollama_client import OllamaClient
 from ollama_gui.utils import config
-from ollama_gui.utils.formatting import format_bytes
+from ollama_gui.utils.formatting import (
+    compute_kv_bytes_per_token,
+    format_bytes,
+    parse_modelfile_parameters,
+)
+
+
+def prepare_effort_overrides(
+    base_details: ModelDetails | None,
+    effort: str | None,
+    system: str | None,
+    template: str | None,
+) -> tuple[str | None, str | None]:
+    """Bake reasoning/thinking effort into system prompt or template when creating a variant.
+
+    Returns ``(new_system, new_template)`` without mutating Modelfile parameters.
+    """
+    if not effort or effort.lower() in ("auto", "inherit", ""):
+        return system, template
+
+    norm_effort = effort.lower().strip()
+    base_template = template if template is not None else (base_details.template if base_details else "")
+    base_family = (base_details.family if base_details else "").lower()
+    base_name = (base_details.name if base_details else "").lower()
+
+    new_system = system
+    new_template = template
+
+    # 1. GPT-OSS / Reasoning: <level> template directive
+    if base_template and "Reasoning:" in base_template:
+        import re
+
+        target_level = "low" if norm_effort == "off" else norm_effort
+        if norm_effort in ("off", "low", "medium", "high"):
+            updated_tpl = re.sub(
+                r"(Reasoning:\s*)([^\n\r]+)",
+                rf"\g<1>{target_level}",
+                base_template,
+                count=1,
+            )
+            if updated_tpl != base_template:
+                new_template = updated_tpl
+                return new_system, new_template
+
+    # 2. Qwen3 / /no_think template support
+    is_qwen3 = "qwen3" in base_family or "qwen3" in base_name or (base_template and "/no_think" in base_template)
+    if is_qwen3 and norm_effort == "off":
+        sys_txt = (new_system or (base_details.system_prompt if base_details else "") or "").strip()
+        if not sys_txt.startswith("/no_think"):
+            new_system = f"/no_think\n{sys_txt}".strip() if sys_txt else "/no_think"
+        return new_system, new_template
+
+    # 3. General reasoning models without explicit template slot: add subtle system hint when disabling or setting level
+    sys_txt = (new_system if new_system is not None else (base_details.system_prompt if base_details else "") or "").strip()
+    directive = ""
+    if norm_effort == "off":
+        directive = "Respond directly and concisely without outputting lengthy step-by-step thinking."
+    elif norm_effort in ("low", "medium", "high"):
+        directive = f"Use {norm_effort} reasoning effort before answering."
+
+    if directive and directive not in sys_txt:
+        new_system = f"{directive}\n\n{sys_txt}".strip() if sys_txt else directive
+
+    return new_system, new_template
 
 
 class ModelManager:
@@ -107,9 +171,42 @@ class ModelManager:
                     ctx_len = v
                     break
 
+        family = details.get("family", "unknown")
+        parameters = parse_modelfile_parameters(raw.get("parameters", ""))
+        capabilities = [str(c) for c in (raw.get("capabilities") or [])]
+
+        thinking_levels: list[str] = []
+        default_thinking: str | bool | None = None
+        thinking_meta = raw.get("thinking")
+        if isinstance(thinking_meta, dict):
+            raw_vals = thinking_meta.get("values") or thinking_meta.get("levels") or []
+            if isinstance(raw_vals, list):
+                for v in raw_vals:
+                    if isinstance(v, bool):
+                        label = "on" if v else "off"
+                    else:
+                        label = str(v).lower()
+                    if label not in thinking_levels:
+                        thinking_levels.append(label)
+            if "default" in thinking_meta:
+                default_thinking = thinking_meta["default"]
+        else:
+            name_low = name.lower()
+            fam_low = family.lower()
+            if "gpt-oss" in name_low or "gpt-oss" in fam_low:
+                thinking_levels = ["off", "low", "medium", "high"]
+            elif (
+                "thinking" in [c.lower() for c in capabilities]
+                or "deepseek-r1" in name_low
+                or "qwen3" in name_low
+                or "qwen3" in fam_low
+                or "qwq" in name_low
+            ):
+                thinking_levels = ["off", "on"]
+
         return ModelDetails(
             name=name,
-            family=details.get("family", "unknown"),
+            family=family,
             parameter_size=details.get("parameter_size", "?"),
             quantization=details.get("quantization_level", "?"),
             template=raw.get("template", ""),
@@ -119,6 +216,11 @@ class ModelManager:
             format=details.get("format", ""),
             parent_model=details.get("parent_model", ""),
             context_length=ctx_len,
+            parameters=parameters,
+            capabilities=capabilities,
+            thinking_levels=thinking_levels,
+            default_thinking=default_thinking,
+            kv_bytes_per_token=compute_kv_bytes_per_token(model_info),
         )
 
     # ------------------------------------------------------------------
@@ -130,9 +232,145 @@ class ModelManager:
         name: str,
         num_ctx: int | None = None,
         keep_alive: str | int = "1h",
+        options: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Launch/preload a model into memory with the specified context window and keep-alive."""
-        return self.client.load_model(name=name, num_ctx=num_ctx, keep_alive=keep_alive)
+        return self.client.load_model(name=name, num_ctx=num_ctx, keep_alive=keep_alive, options=options)
+
+    # ------------------------------------------------------------------
+    # Custom Model Creation & Profiles
+    # ------------------------------------------------------------------
+
+    def create_custom_model(
+        self,
+        name: str,
+        *,
+        from_model: str | None = None,
+        gguf_path: str | None = None,
+        system: str | None = None,
+        template: str | None = None,
+        parameters: dict[str, Any] | None = None,
+        license: str | list[str] | None = None,
+        raw_modelfile: str | None = None,
+        default_effort: str | None = None,
+        bake_effort: bool = True,
+        nickname: str = "",
+        keep_alive: str | int | None = None,
+        base_details: ModelDetails | None = None,
+        progress_callback: Callable[[str, float], None] | None = None,
+    ) -> None:
+        """Create a custom model variant or import a local GGUF, then persist app metadata."""
+        clean_name = name.strip()
+        if not clean_name:
+            raise ValueError("Model name is required.")
+
+        files: dict[str, str] | None = None
+        if gguf_path:
+            def _blob_cb(status: str, done: int, total: int) -> None:
+                if progress_callback:
+                    pct = (done / total * 75.0) if total > 0 else 0.0
+                    progress_callback(status, pct)
+
+            digest = self.client.upload_blob(gguf_path, callback=_blob_cb)
+            files = {Path(gguf_path).name: digest}
+
+        final_system = system
+        final_template = template
+        if raw_modelfile is None and bake_effort and default_effort and default_effort.lower() not in ("auto", "inherit", ""):
+            if base_details is None and from_model:
+                try:
+                    base_details = self.get_model_details(from_model)
+                except Exception:
+                    base_details = None
+            final_system, final_template = prepare_effort_overrides(
+                base_details, default_effort, system, template
+            )
+
+        def _create_cb(status: str) -> None:
+            if progress_callback:
+                pct = 90.0 if "success" not in status.lower() else 100.0
+                progress_callback(status or "Creating model...", pct)
+
+        if raw_modelfile:
+            self.client.create_model(clean_name, modelfile=raw_modelfile, callback=_create_cb)
+        else:
+            self.client.create_model(
+                clean_name,
+                from_model=from_model,
+                files=files,
+                system=final_system,
+                template=final_template,
+                parameters=parameters,
+                license=license,
+                callback=_create_cb,
+            )
+
+        if nickname and nickname.strip():
+            config.set_nickname(clean_name, nickname.strip())
+
+        cfg_updates: dict[str, Any] = {}
+        if parameters:
+            for k in ("num_ctx", "temperature", "top_p", "top_k", "min_p", "repeat_penalty", "num_predict"):
+                if k in parameters and parameters[k] is not None:
+                    cfg_updates[k] = parameters[k]
+        if keep_alive is not None and keep_alive != "":
+            cfg_updates["keep_alive"] = keep_alive
+        if default_effort and default_effort.lower() not in ("auto", "inherit", ""):
+            cfg_updates["think"] = default_effort.lower()
+        if final_system:
+            cfg_updates["system"] = final_system
+        if cfg_updates:
+            config.set_model_config(clean_name, cfg_updates)
+
+        if progress_callback:
+            progress_callback("success", 100.0)
+
+    def apply_profile(
+        self,
+        profile_name: str,
+        progress_callback: Callable[[str], None] | None = None,
+    ) -> None:
+        """Activate a saved workspace profile (optionally unloading other models and preloading target models)."""
+        profiles = config.get_profiles()
+        profile = profiles.get(profile_name)
+        if not profile:
+            raise ValueError(f"Profile '{profile_name}' not found.")
+
+        entries = profile.get("models") or []
+        unload_others = bool(profile.get("unload_others", False))
+        target_names = {e.get("name") for e in entries if e.get("name")}
+
+        if unload_others:
+            try:
+                running = self.client.list_running()
+            except Exception:
+                running = []
+            for rm in running:
+                rname = rm.get("name", "")
+                if rname and rname not in target_names:
+                    if progress_callback:
+                        progress_callback(f"Stopping {rname}...")
+                    self.stop_model(rname)
+
+        for entry in entries:
+            mname = entry.get("name")
+            if not mname:
+                continue
+            num_ctx = entry.get("num_ctx")
+            keep_alive = entry.get("keep_alive", "1h")
+            think = entry.get("think")
+            if progress_callback:
+                progress_callback(f"Loading {mname}...")
+            self.launch_model(name=mname, num_ctx=num_ctx, keep_alive=keep_alive)
+            partial: dict[str, Any] = {}
+            if num_ctx:
+                partial["num_ctx"] = int(num_ctx)
+            if keep_alive is not None:
+                partial["keep_alive"] = keep_alive
+            if think is not None:
+                partial["think"] = think
+            if partial:
+                config.update_model_config(mname, partial)
 
     # ------------------------------------------------------------------
     # Pull with progress

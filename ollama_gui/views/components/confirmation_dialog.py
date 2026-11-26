@@ -6,6 +6,8 @@ from typing import Callable
 
 import customtkinter as ctk
 
+from ollama_gui.utils import theme
+
 
 class ConfirmationDialog(ctk.CTkToplevel):
     """Modal "Are you sure?" dialog with Cancel / Confirm buttons."""
@@ -21,24 +23,22 @@ class ConfirmationDialog(ctk.CTkToplevel):
     ) -> None:
         super().__init__(master)
         self.title(title)
-        self.geometry("400x180")
         self.resizable(False, False)
-        self.configure(fg_color="#0f0f0f")
-        self.grab_set()  # modal
+        self.configure(fg_color=theme.CARD_BG)
+        self.transient(master)
+        self.grab_set()
+        self.bind("<Escape>", lambda _: self.destroy())
 
         self._on_confirm = on_confirm
-
-        # Center the dialog
-        self.transient(master)
 
         # Message
         ctk.CTkLabel(
             self,
             text=message,
             font=ctk.CTkFont(size=14),
-            text_color="#f1f5f9",
-            wraplength=360,
-        ).pack(pady=(30, 20), padx=20)
+            text_color=theme.TEXT,
+            wraplength=370,
+        ).pack(pady=(28, 20), padx=24)
 
         # Button row
         btn_frame = ctk.CTkFrame(self, fg_color="transparent")
@@ -50,13 +50,14 @@ class ConfirmationDialog(ctk.CTkToplevel):
             width=100,
             height=36,
             corner_radius=8,
-            fg_color="#334155",
-            hover_color="#475569",
+            fg_color=theme.SURFACE,
+            hover_color=theme.SURFACE_HOVER,
+            text_color=theme.TEXT,
             command=self.destroy,
         ).pack(side="left", padx=8)
 
-        confirm_color = "#dc2626" if danger else "#2563eb"
-        confirm_hover = "#ef4444" if danger else "#3b82f6"
+        confirm_color = theme.RED if danger else theme.BLUE
+        confirm_hover = theme.RED_HOVER if danger else theme.BLUE_HOVER
         ctk.CTkButton(
             btn_frame,
             text=confirm_text,
@@ -65,8 +66,11 @@ class ConfirmationDialog(ctk.CTkToplevel):
             corner_radius=8,
             fg_color=confirm_color,
             hover_color=confirm_hover,
+            font=ctk.CTkFont(weight="bold"),
             command=self._confirm,
         ).pack(side="left", padx=8)
+
+        theme.center_window(self, master, 420, 190)
 
     def _confirm(self) -> None:
         if self._on_confirm:

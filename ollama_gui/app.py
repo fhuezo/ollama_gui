@@ -4,23 +4,28 @@ from __future__ import annotations
 
 import ctypes
 from pathlib import Path
+from typing import Any
+
 import customtkinter as ctk
 from PIL import Image, ImageTk
 
 from ollama_gui.models.data_models import ServerStatus
-from ollama_gui.services.ollama_client import OllamaClient
 from ollama_gui.services.model_manager import ModelManager
+from ollama_gui.services.ollama_client import OllamaClient
 from ollama_gui.services.status_monitor import StatusMonitor
-from ollama_gui.utils import config
+from ollama_gui.utils import config, theme
+from ollama_gui.utils.formatting import format_ctx_short
+from ollama_gui.utils.threading_utils import run_in_thread
+from ollama_gui.views.benchmark_view import BenchmarkView
+from ollama_gui.views.chat_view import ChatView
+from ollama_gui.views.components.create_model_dialog import CreateModelDialog
 from ollama_gui.views.components.sidebar import Sidebar
 from ollama_gui.views.components.status_badge import StatusBadge
 from ollama_gui.views.dashboard_view import DashboardView
-from ollama_gui.views.models_view import ModelsView
 from ollama_gui.views.model_detail_view import ModelDetailView
+from ollama_gui.views.models_view import ModelsView
 from ollama_gui.views.running_view import RunningView
-from ollama_gui.views.chat_view import ChatView
 from ollama_gui.views.settings_view import SettingsView
-
 
 # Set Windows Application User Model ID for proper taskbar icon persistence
 try:
@@ -32,17 +37,15 @@ except Exception:
 class OllamaGUI(ctk.CTk):
     """Main application window — sidebar + swappable content area + status bar."""
 
-    BG = "#0b0f19"
-    STATUS_BG = "#070a12"
-    TEXT_DIM = "#94a3b8"
+    BG = theme.BG
+    STATUS_BG = theme.STATUS_BG
+    TEXT_DIM = theme.TEXT_DIM
 
     def __init__(self) -> None:
         super().__init__()
 
-        # Load config
         cfg = config.load()
 
-        # Window setup
         self.title("Ollama GUI")
         self.geometry(f"{cfg['window_width']}x{cfg['window_height']}")
         self.minsize(960, 620)
@@ -50,7 +53,6 @@ class OllamaGUI(ctk.CTk):
         ctk.set_appearance_mode(cfg.get("theme", "dark"))
         ctk.set_default_color_theme("blue")
 
-        # Window icons (taskbar and titlebar)
         assets_dir = Path(__file__).parent / "assets"
         icon_ico = assets_dir / "app_icon.ico"
         icon_png = assets_dir / "app_icon.png"
@@ -67,7 +69,6 @@ class OllamaGUI(ctk.CTk):
             except Exception:
                 pass
 
-        # Services
         self.client = OllamaClient(cfg["server_url"])
         self.model_manager = ModelManager(self.client)
         self.monitor = StatusMonitor(
@@ -75,22 +76,19 @@ class OllamaGUI(ctk.CTk):
             on_status=self._on_status_update,
             interval=cfg["refresh_interval"],
         )
+        self._startup_profile_applied = False
 
-        # Layout: sidebar (fixed) | content (flexible) stacked above status bar
         self.grid_columnconfigure(1, weight=1)
         self.grid_rowconfigure(0, weight=1)
 
-        # Sidebar
         self._sidebar = Sidebar(self, on_navigate=self.navigate)
         self._sidebar.grid(row=0, column=0, rowspan=2, sticky="ns")
 
-        # Content area
         self._content = ctk.CTkFrame(self, fg_color=self.BG, corner_radius=0)
         self._content.grid(row=0, column=1, sticky="nsew")
         self._content.grid_columnconfigure(0, weight=1)
         self._content.grid_rowconfigure(0, weight=1)
 
-        # Status bar
         self._status_bar = ctk.CTkFrame(self, height=34, fg_color=self.STATUS_BG, corner_radius=0)
         self._status_bar.grid(row=1, column=1, sticky="ew")
         self._status_bar.grid_propagate(False)
@@ -99,29 +97,26 @@ class OllamaGUI(ctk.CTk):
         self._status_badge.pack(side="left", padx=12)
 
         self._status_info = ctk.CTkLabel(
-            self._status_bar, text="",
-            font=ctk.CTkFont(size=11), text_color=self.TEXT_DIM,
+            self._status_bar,
+            text="",
+            font=ctk.CTkFont(size=11),
+            text_color=self.TEXT_DIM,
         )
         self._status_info.pack(side="right", padx=12)
 
-        # Build all views (lazy creation, pre-built for instant switching)
         self._views: dict[str, ctk.CTkFrame] = {}
         self._views["Dashboard"] = DashboardView(self._content, app=self)
         self._views["Models"] = ModelsView(self._content, app=self)
         self._views["ModelDetail"] = ModelDetailView(self._content, app=self)
         self._views["Running"] = RunningView(self._content, app=self)
         self._views["Chat"] = ChatView(self._content, app=self)
+        self._views["Benchmark"] = BenchmarkView(self._content, app=self)
         self._views["Settings"] = SettingsView(self._content, app=self)
 
         self._current_view: str = ""
-
-        # Show dashboard
         self.navigate("Dashboard")
 
-        # Start monitoring
         self.monitor.start()
-
-        # Cleanup on close
         self.protocol("WM_DELETE_WINDOW", self._on_close)
 
     # ------------------------------------------------------------------
@@ -133,24 +128,26 @@ class OllamaGUI(ctk.CTk):
         if view_name == self._current_view:
             return
 
-        # Hide current
         if self._current_view and self._current_view in self._views:
             self._views[self._current_view].grid_forget()
 
-        # Show new
         target = view_name
         if target in self._views:
             self._views[target].grid(row=0, column=0, sticky="nsew")
             self._current_view = target
 
-            # Trigger data refresh on navigation
             if target == "Models":
                 self._views["Models"].refresh()
             elif target == "Chat":
                 self._views["Chat"].refresh_models()
+            elif target == "Benchmark":
+                self._views["Benchmark"].refresh_models()
+            elif target == "Settings":
+                self._views["Settings"].refresh_profiles()
+            elif target == "Dashboard":
+                self._views["Dashboard"].refresh_profiles()
 
-        # Update sidebar highlight (only for main nav items, not ModelDetail)
-        if view_name in ("Dashboard", "Models", "Running", "Chat", "Settings"):
+        if view_name in ("Dashboard", "Models", "Running", "Chat", "Benchmark", "Settings"):
             self._sidebar._set_active(view_name)
 
     def show_model_detail(self, name: str) -> None:
@@ -158,20 +155,54 @@ class OllamaGUI(ctk.CTk):
         self.navigate("ModelDetail")
         self._views["ModelDetail"].load_model(name)
 
+    def open_create_model_dialog(
+        self,
+        base_model: str | None = None,
+        edit_existing: bool = False,
+        initial_overrides: dict[str, Any] | None = None,
+    ) -> None:
+        """Open the Custom Model Variant Builder modal from any view."""
+        status = getattr(self.monitor, "last_status", None)
+        available = status.all_models if (status and status.all_models) else []
+
+        def _on_created(new_name: str, launch_after: bool) -> None:
+            self.refresh_status()
+            if "Models" in self._views:
+                self._views["Models"].refresh()
+            if launch_after:
+                def _preload():
+                    ctx = config.get_model_config(new_name).get("num_ctx")
+                    ka = config.get_model_config(new_name).get("keep_alive", "1h")
+                    self.model_manager.launch_model(new_name, num_ctx=ctx, keep_alive=ka)
+
+                run_in_thread(
+                    _preload,
+                    on_success=lambda _: self.winfo_exists() and self.after(0, self.refresh_status),
+                )
+
+        CreateModelDialog(
+            self,
+            manager=self.model_manager,
+            available_models=available,
+            base_model=base_model,
+            edit_existing=edit_existing,
+            initial_overrides=initial_overrides,
+            on_created=_on_created,
+        )
+
     # ------------------------------------------------------------------
     # Status updates
     # ------------------------------------------------------------------
 
     def _on_status_update(self, status: ServerStatus) -> None:
         """Called from StatusMonitor thread — marshal to main thread."""
-        self.after(0, lambda: self._apply_status(status))
+        if self.winfo_exists():
+            self.after(0, lambda: self.winfo_exists() and self._apply_status(status))
 
     def _apply_status(self, status: ServerStatus) -> None:
         """Update all views with the latest status."""
-        # Update sidebar badges
         self._sidebar.update_counts(status.model_count, status.running_count)
 
-        # Status bar
         if status.is_online:
             self._status_badge.set_status("online", "Online")
             ver = f"v{status.version}" if status.version else ""
@@ -181,8 +212,8 @@ class OllamaGUI(ctk.CTk):
                 for rm in status.running_models:
                     d_name = rm.nickname or rm.name.split("/")[-1].split(":")[0]
                     if rm.active_context_length:
-                        ctx_k = rm.active_context_length // 1024 if rm.active_context_length >= 1024 else rm.active_context_length
-                        active_parts.append(f"{d_name} ({ctx_k}k ctx)")
+                        ctx_k = format_ctx_short(rm.active_context_length)
+                        active_parts.append(f"{d_name} ({ctx_k} ctx)")
                     else:
                         active_parts.append(d_name)
                 active_str = " · ".join(active_parts)
@@ -191,17 +222,25 @@ class OllamaGUI(ctk.CTk):
                 info = f"{status.model_count} models   ·   0 running   ·   {status.total_disk_usage}   ·   {ver}"
 
             self._status_info.configure(text=info)
+
+            if not self._startup_profile_applied:
+                self._startup_profile_applied = True
+                startup_prof = config.get("startup_profile")
+                if startup_prof and startup_prof in config.get_profiles():
+                    run_in_thread(
+                        lambda: self.model_manager.apply_profile(startup_prof),
+                        on_success=lambda _: self.winfo_exists() and self.after(0, self.refresh_status),
+                    )
         else:
             self._status_badge.set_status("offline", "Offline")
             self._status_info.configure(text="Ollama server not reachable")
 
-        # Dashboard
         if "Dashboard" in self._views:
             self._views["Dashboard"].update_status(status)
-
-        # Running view
         if "Running" in self._views:
             self._views["Running"].update_status(status)
+        if "Chat" in self._views:
+            self._views["Chat"].on_status_update(status)
 
     def refresh_status(self) -> None:
         """Force an immediate status refresh."""
@@ -210,6 +249,13 @@ class OllamaGUI(ctk.CTk):
     # ------------------------------------------------------------------
     # Settings callbacks
     # ------------------------------------------------------------------
+
+    def on_theme_changed(self) -> None:
+        """Notify views with raw Tk text tags to refresh colors after appearance change."""
+        if "Chat" in self._views:
+            self._views["Chat"].apply_theme_tags()
+        if "Benchmark" in self._views:
+            self._views["Benchmark"].apply_theme_tags()
 
     def update_server_url(self, url: str) -> None:
         """Recreate the client and manager when the server URL changes."""
@@ -223,12 +269,26 @@ class OllamaGUI(ctk.CTk):
         )
         self.monitor.start()
 
+        if self._current_view == "Models":
+            self._views["Models"].refresh()
+        elif self._current_view == "Chat":
+            self._views["Chat"].refresh_models()
+        elif self._current_view == "Benchmark":
+            self._views["Benchmark"].refresh_models()
+
     # ------------------------------------------------------------------
     # Cleanup
     # ------------------------------------------------------------------
 
     def _on_close(self) -> None:
-        """Clean shutdown."""
+        """Persist window size and shut down cleanly."""
+        try:
+            w = self.winfo_width()
+            h = self.winfo_height()
+            if w > 200 and h > 200:
+                config.save({"window_width": w, "window_height": h})
+        except Exception:
+            pass
         self.monitor.stop()
         self.destroy()
 

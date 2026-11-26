@@ -20,6 +20,9 @@ _DEFAULTS: dict[str, Any] = {
     "window_height": 700,
     "model_nicknames": {},        # model_name -> short nickname
     "model_context_windows": {},  # model_name -> preferred num_ctx
+    "model_configs": {},          # model_name -> dict of default runtime/sampling settings
+    "profiles": {},               # profile_name -> workspace profile dict
+    "startup_profile": "",        # profile_name to preload on startup
 }
 
 _lock = threading.Lock()
@@ -51,6 +54,12 @@ def load() -> dict[str, Any]:
             _config["model_nicknames"] = {}
         if "model_context_windows" not in _config or not isinstance(_config["model_context_windows"], dict):
             _config["model_context_windows"] = {}
+        if "model_configs" not in _config or not isinstance(_config["model_configs"], dict):
+            _config["model_configs"] = {}
+        if "profiles" not in _config or not isinstance(_config["profiles"], dict):
+            _config["profiles"] = {}
+        if not isinstance(_config.get("startup_profile"), str):
+            _config["startup_profile"] = ""
         return _config.copy()
 
 
@@ -113,7 +122,91 @@ def set_model_context(model_name: str, num_ctx: int) -> None:
         ctx_map[model_name] = int(num_ctx)
     else:
         ctx_map.pop(model_name, None)
-    save({"model_context_windows": ctx_map})
+    updates: dict[str, Any] = {"model_context_windows": ctx_map}
+    all_cfgs = dict(get_all_model_configs())
+    if model_name in all_cfgs and isinstance(all_cfgs[model_name], dict):
+        entry = dict(all_cfgs[model_name])
+        if num_ctx > 0:
+            entry["num_ctx"] = int(num_ctx)
+        else:
+            entry.pop("num_ctx", None)
+        all_cfgs[model_name] = entry
+        updates["model_configs"] = all_cfgs
+    save(updates)
+
+
+def get_all_model_configs() -> dict[str, dict[str, Any]]:
+    """Return mapping of model names to their saved default configurations."""
+    return get("model_configs") or {}
+
+
+def get_model_config(model_name: str) -> dict[str, Any]:
+    """Return a copy of the saved configuration dict for *model_name*."""
+    all_cfgs = get_all_model_configs()
+    entry = all_cfgs.get(model_name)
+    cfg = dict(entry) if isinstance(entry, dict) else {}
+    if "num_ctx" not in cfg:
+        ctx_map = get_all_context_windows()
+        if model_name in ctx_map:
+            cfg["num_ctx"] = int(ctx_map[model_name])
+    return cfg
+
+
+def set_model_config(model_name: str, cfg: dict[str, Any]) -> None:
+    """Persist the complete configuration dict for *model_name*."""
+    cleaned = {k: v for k, v in cfg.items() if v is not None and v != ""}
+    all_cfgs = dict(get_all_model_configs())
+    if cleaned:
+        all_cfgs[model_name] = cleaned
+    else:
+        all_cfgs.pop(model_name, None)
+
+    ctx_map = dict(get_all_context_windows())
+    if "num_ctx" in cleaned:
+        try:
+            ctx_val = int(cleaned["num_ctx"])
+            if ctx_val > 0:
+                ctx_map[model_name] = ctx_val
+        except (TypeError, ValueError):
+            pass
+    save({"model_configs": all_cfgs, "model_context_windows": ctx_map})
+
+
+def update_model_config(model_name: str, partial: dict[str, Any]) -> None:
+    """Merge *partial* keys into the existing config for *model_name*."""
+    current = get_model_config(model_name)
+    for k, v in partial.items():
+        if v is None or v == "":
+            current.pop(k, None)
+        else:
+            current[k] = v
+    set_model_config(model_name, current)
+
+
+def get_profiles() -> dict[str, dict[str, Any]]:
+    """Return all saved workspace profiles."""
+    raw = get("profiles") or {}
+    return {k: dict(v) for k, v in raw.items() if isinstance(v, dict)}
+
+
+def save_profile(name: str, profile: dict[str, Any]) -> None:
+    """Create or update a named workspace profile."""
+    clean_name = name.strip()
+    if not clean_name:
+        return
+    profiles = get_profiles()
+    profiles[clean_name] = dict(profile)
+    save({"profiles": profiles})
+
+
+def delete_profile(name: str) -> None:
+    """Delete a saved workspace profile (and clear startup_profile if it matched)."""
+    profiles = get_profiles()
+    profiles.pop(name, None)
+    updates: dict[str, Any] = {"profiles": profiles}
+    if get("startup_profile") == name:
+        updates["startup_profile"] = ""
+    save(updates)
 
 
 def reset() -> None:

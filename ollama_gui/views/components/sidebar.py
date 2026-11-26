@@ -8,6 +8,8 @@ from typing import Callable
 import customtkinter as ctk
 from PIL import Image
 
+from ollama_gui.utils import theme
+
 
 class NavButton(ctk.CTkFrame):
     """A sidebar button with a fixed-width icon, aligned label, and right-aligned count pill."""
@@ -25,13 +27,14 @@ class NavButton(ctk.CTkFrame):
             master,
             height=42,
             corner_radius=8,
-            fg_color="#2563eb" if is_active else "transparent",
+            fg_color=theme.NAV_ACTIVE_BG if is_active else "transparent",
             cursor="hand2",
             **kwargs,
         )
         self.pack_propagate(False)
         self._command = command
         self._is_active = is_active
+        self._count = 0
 
         # Fixed width icon slot for guaranteed vertical icon alignment
         self.icon_lbl = ctk.CTkLabel(
@@ -40,7 +43,7 @@ class NavButton(ctk.CTkFrame):
             width=28,
             anchor="center",
             font=ctk.CTkFont(size=14),
-            text_color="#ffffff" if is_active else "#94a3b8",
+            text_color=theme.NAV_ACTIVE_TEXT if is_active else theme.TEXT_DIM,
         )
         self.icon_lbl.pack(side="left", padx=(12, 6))
 
@@ -49,7 +52,7 @@ class NavButton(ctk.CTkFrame):
             self,
             text=label,
             font=ctk.CTkFont(size=13, weight="bold"),
-            text_color="#ffffff" if is_active else "#94a3b8",
+            text_color=theme.NAV_ACTIVE_TEXT if is_active else theme.TEXT_DIM,
             anchor="w",
         )
         self.text_lbl.pack(side="left")
@@ -63,7 +66,7 @@ class NavButton(ctk.CTkFrame):
             corner_radius=10,
             fg_color="transparent",
             font=ctk.CTkFont(size=10, weight="bold"),
-            text_color="#94a3b8",
+            text_color=theme.TEXT_DIM,
         )
         self.badge.pack(side="right", padx=12)
 
@@ -75,26 +78,26 @@ class NavButton(ctk.CTkFrame):
 
     def _on_enter(self) -> None:
         if not self._is_active:
-            self.configure(fg_color="#1e293b")
-            self.text_lbl.configure(text_color="#f8fafc")
-            self.icon_lbl.configure(text_color="#f8fafc")
+            self.configure(fg_color=theme.SURFACE_HOVER)
+            self.text_lbl.configure(text_color=theme.TEXT)
+            self.icon_lbl.configure(text_color=theme.TEXT)
 
     def _on_leave(self) -> None:
         if not self._is_active:
             self.configure(fg_color="transparent")
-            self.text_lbl.configure(text_color="#94a3b8")
-            self.icon_lbl.configure(text_color="#94a3b8")
+            self.text_lbl.configure(text_color=theme.TEXT_DIM)
+            self.icon_lbl.configure(text_color=theme.TEXT_DIM)
 
     def set_active(self, active: bool) -> None:
         self._is_active = active
-        self.configure(fg_color="#2563eb" if active else "transparent")
-        color = "#ffffff" if active else "#94a3b8"
+        self.configure(fg_color=theme.NAV_ACTIVE_BG if active else "transparent")
+        color = theme.NAV_ACTIVE_TEXT if active else theme.TEXT_DIM
         self.text_lbl.configure(text_color=color)
         self.icon_lbl.configure(text_color=color)
-        if hasattr(self, "_count") and self._count > 0:
+        if self._count > 0:
             self.badge.configure(
-                fg_color="#1d4ed8" if active else "#1e293b",
-                text_color="#ffffff" if active else "#94a3b8",
+                fg_color=theme.NAV_ACTIVE_BADGE_BG if active else theme.SURFACE,
+                text_color=theme.NAV_ACTIVE_TEXT if active else theme.TEXT_DIM,
             )
 
     def set_badge(self, count: int) -> None:
@@ -102,8 +105,8 @@ class NavButton(ctk.CTkFrame):
         if count > 0:
             self.badge.configure(
                 text=str(count),
-                fg_color="#1d4ed8" if self._is_active else "#1e293b",
-                text_color="#ffffff" if self._is_active else "#94a3b8",
+                fg_color=theme.NAV_ACTIVE_BADGE_BG if self._is_active else theme.SURFACE,
+                text_color=theme.NAV_ACTIVE_TEXT if self._is_active else theme.TEXT_DIM,
             )
         else:
             self.badge.configure(text="", fg_color="transparent")
@@ -112,14 +115,15 @@ class NavButton(ctk.CTkFrame):
 class Sidebar(ctk.CTkFrame):
     """Fixed-width navigation sidebar with icon-labeled buttons and count badges."""
 
-    BG = "#0b0f19"
-    BORDER = "#1f2937"
+    BG = theme.SIDEBAR_BG
+    BORDER = theme.BORDER
 
     NAV_ITEMS = [
         ("📊", "Dashboard"),
         ("📦", "Models"),
         ("⚡", "Running"),
         ("💬", "Chat"),
+        ("⚖️", "Benchmark"),
         ("⚙️", "Settings"),
     ]
 
@@ -167,7 +171,7 @@ class Sidebar(ctk.CTkFrame):
             text_box,
             text="Ollama GUI",
             font=ctk.CTkFont(size=18, weight="bold"),
-            text_color="#ffffff",
+            text_color=theme.TEXT,
             anchor="w",
         ).pack(anchor="w")
 
@@ -175,7 +179,7 @@ class Sidebar(ctk.CTkFrame):
             text_box,
             text="Local LLM Studio",
             font=ctk.CTkFont(size=11),
-            text_color="#3b82f6",
+            text_color=theme.BLUE,
             anchor="w",
         ).pack(anchor="w")
 

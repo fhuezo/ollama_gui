@@ -1,44 +1,44 @@
-"""Dashboard view — landing page with server status, model summary, and quick actions."""
+"""Dashboard view — landing page with server status, GPU telemetry, profiles, and quick actions."""
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import customtkinter as ctk
 
 from ollama_gui.models.data_models import ServerStatus
-from ollama_gui.utils import config
-from ollama_gui.utils.formatting import format_bytes
+from ollama_gui.utils import config, theme
+from ollama_gui.utils.formatting import format_bytes, format_ctx_short
 from ollama_gui.utils.threading_utils import run_in_thread
-from ollama_gui.views.components.model_card import _get_model_icon
 
 if TYPE_CHECKING:
     from ollama_gui.app import OllamaGUI
 
 
 class DashboardView(ctk.CTkFrame):
-    """Birds-eye overview: server health, model counts, VRAM usage, and active models."""
+    """Birds-eye overview: server health, model counts, VRAM usage, and workspace profiles."""
 
-    BG = "#0b0f19"
-    CARD_BG = "#111827"
-    BORDER = "#1f2937"
-    TEXT = "#f8fafc"
-    TEXT_DIM = "#94a3b8"
-    GREEN = "#10b981"
-    RED = "#ef4444"
-    BLUE = "#3b82f6"
-    AMBER = "#f59e0b"
+    BG = theme.BG
+    CARD_BG = theme.CARD_BG
+    BORDER = theme.BORDER
+    TEXT = theme.TEXT
+    TEXT_DIM = theme.TEXT_DIM
+    GREEN = theme.GREEN
+    RED = theme.RED
+    BLUE = theme.BLUE
+    AMBER = theme.AMBER
 
     def __init__(self, master, app: "OllamaGUI", **kwargs) -> None:
         super().__init__(master, fg_color=self.BG, **kwargs)
         self._app = app
+        self._last_signature: Any = None
+        self._last_status: ServerStatus | None = None
         self._build()
 
     def _build(self) -> None:
         self.grid_columnconfigure(0, weight=1)
         self.grid_columnconfigure(1, weight=1)
 
-        # Header
         header_frame = ctk.CTkFrame(self, fg_color="transparent")
         header_frame.grid(row=0, column=0, columnspan=2, sticky="ew", padx=24, pady=(24, 16))
 
@@ -57,20 +57,17 @@ class DashboardView(ctk.CTkFrame):
             height=32,
             corner_radius=8,
             font=ctk.CTkFont(size=12),
-            fg_color="#1e293b",
-            hover_color="#334155",
+            fg_color=theme.SURFACE,
+            hover_color=theme.SURFACE_HOVER,
+            text_color=self.TEXT,
             command=lambda: self._app.refresh_status(),
         ).pack(side="right")
 
-        # Row 1: Server Status + Models Summary
         self._server_card = self._create_card(self, row=1, col=0)
         self._models_card = self._create_card(self, row=1, col=1)
-
-        # Row 2: Running & Memory + Quick Actions
         self._running_card = self._create_card(self, row=2, col=0)
         self._actions_card = self._create_card(self, row=2, col=1)
 
-        # Default content
         self._populate_offline()
         self._populate_quick_actions()
 
@@ -91,77 +88,253 @@ class DashboardView(ctk.CTkFrame):
             w.destroy()
 
     def _populate_offline(self) -> None:
-        """Show offline state for server and empty cards."""
         self._clear_card(self._server_card)
         ctk.CTkLabel(
-            self._server_card, text="🖥️  Server Status",
-            font=ctk.CTkFont(size=16, weight="bold"), text_color=self.TEXT,
+            self._server_card,
+            text="🖥️  Server Status",
+            font=ctk.CTkFont(size=16, weight="bold"),
+            text_color=self.TEXT,
         ).pack(anchor="w", padx=20, pady=(18, 4))
         ctk.CTkLabel(
-            self._server_card, text="●  Offline",
-            font=ctk.CTkFont(size=14, weight="bold"), text_color=self.RED,
+            self._server_card,
+            text="●  Offline",
+            font=ctk.CTkFont(size=14, weight="bold"),
+            text_color=self.RED,
         ).pack(anchor="w", padx=20, pady=(0, 4))
         ctk.CTkLabel(
-            self._server_card, text=f"Target: {config.get('server_url')}\nMake sure Ollama is running (`ollama serve`).",
-            font=ctk.CTkFont(size=12), text_color=self.TEXT_DIM, wraplength=320,
+            self._server_card,
+            text=f"Target: {config.get('server_url')}\nMake sure Ollama is running (`ollama serve`).",
+            font=ctk.CTkFont(size=12),
+            text_color=self.TEXT_DIM,
+            wraplength=320,
             justify="left",
         ).pack(anchor="w", padx=20, pady=(0, 18))
 
         self._clear_card(self._models_card)
         ctk.CTkLabel(
-            self._models_card, text="📦  Installed Models",
-            font=ctk.CTkFont(size=16, weight="bold"), text_color=self.TEXT,
+            self._models_card,
+            text="📦  Installed Models",
+            font=ctk.CTkFont(size=16, weight="bold"),
+            text_color=self.TEXT,
         ).pack(anchor="w", padx=20, pady=(18, 4))
         ctk.CTkLabel(
-            self._models_card, text="—",
-            font=ctk.CTkFont(size=14), text_color=self.TEXT_DIM,
+            self._models_card,
+            text="—",
+            font=ctk.CTkFont(size=14),
+            text_color=self.TEXT_DIM,
         ).pack(anchor="w", padx=20, pady=(0, 18))
 
         self._clear_card(self._running_card)
         ctk.CTkLabel(
-            self._running_card, text="⚡  Memory & Running Models",
-            font=ctk.CTkFont(size=16, weight="bold"), text_color=self.TEXT,
+            self._running_card,
+            text="⚡  Memory & Running Models",
+            font=ctk.CTkFont(size=16, weight="bold"),
+            text_color=self.TEXT,
         ).pack(anchor="w", padx=20, pady=(18, 4))
         ctk.CTkLabel(
-            self._running_card, text="No models loaded in memory",
-            font=ctk.CTkFont(size=12), text_color=self.TEXT_DIM,
+            self._running_card,
+            text="No models loaded in memory",
+            font=ctk.CTkFont(size=12),
+            text_color=self.TEXT_DIM,
         ).pack(anchor="w", padx=20, pady=(0, 18))
 
     def _populate_quick_actions(self) -> None:
         self._clear_card(self._actions_card)
         ctk.CTkLabel(
-            self._actions_card, text="⚡  Quick Actions",
-            font=ctk.CTkFont(size=16, weight="bold"), text_color=self.TEXT,
-        ).pack(anchor="w", padx=20, pady=(18, 12))
+            self._actions_card,
+            text="⚡  Quick Actions & Profiles",
+            font=ctk.CTkFont(size=16, weight="bold"),
+            text_color=self.TEXT,
+        ).pack(anchor="w", padx=20, pady=(18, 10))
 
         ctk.CTkButton(
-            self._actions_card, text="📦  Manage Models (Launch & Nicknames)",
-            height=36, corner_radius=8, font=ctk.CTkFont(size=12, weight="bold"),
-            fg_color=self.BLUE, hover_color="#2563eb",
+            self._actions_card,
+            text="📦  Manage Models (Launch & Nicknames)",
+            height=34,
+            corner_radius=8,
+            font=ctk.CTkFont(size=12, weight="bold"),
+            fg_color=self.BLUE,
+            hover_color=theme.BLUE_HOVER,
             command=lambda: self._app.navigate("Models"),
-        ).pack(fill="x", padx=20, pady=4)
+        ).pack(fill="x", padx=20, pady=3)
 
         ctk.CTkButton(
-            self._actions_card, text="💬  Test Model in Chat",
-            height=36, corner_radius=8, font=ctk.CTkFont(size=12),
-            fg_color="#1e293b", hover_color="#334155",
+            self._actions_card,
+            text="🧬  Create Custom Model Variant",
+            height=34,
+            corner_radius=8,
+            font=ctk.CTkFont(size=12),
+            fg_color=theme.SURFACE,
+            hover_color=theme.SURFACE_HOVER,
+            text_color=self.TEXT,
+            command=lambda: self._app.open_create_model_dialog(),
+        ).pack(fill="x", padx=20, pady=3)
+
+        row_btns = ctk.CTkFrame(self._actions_card, fg_color="transparent")
+        row_btns.pack(fill="x", padx=20, pady=3)
+        row_btns.grid_columnconfigure(0, weight=1)
+        row_btns.grid_columnconfigure(1, weight=1)
+
+        ctk.CTkButton(
+            row_btns,
+            text="💬  Test in Chat",
+            height=32,
+            corner_radius=8,
+            font=ctk.CTkFont(size=12),
+            fg_color=theme.SURFACE,
+            hover_color=theme.SURFACE_HOVER,
+            text_color=self.TEXT,
             command=lambda: self._app.navigate("Chat"),
-        ).pack(fill="x", padx=20, pady=4)
+        ).grid(row=0, column=0, sticky="ew", padx=(0, 4))
 
         ctk.CTkButton(
-            self._actions_card, text="⚡  View Memory & Context Usage",
-            height=36, corner_radius=8, font=ctk.CTkFont(size=12),
-            fg_color="#1e293b", hover_color="#334155",
-            command=lambda: self._app.navigate("Running"),
-        ).pack(fill="x", padx=20, pady=(4, 18))
+            row_btns,
+            text="⚖️  A/B Benchmark",
+            height=32,
+            corner_radius=8,
+            font=ctk.CTkFont(size=12),
+            fg_color=theme.SURFACE,
+            hover_color=theme.SURFACE_HOVER,
+            text_color=self.TEXT,
+            command=lambda: self._app.navigate("Benchmark"),
+        ).grid(row=0, column=1, sticky="ew", padx=(4, 0))
+
+        # Workspace Profiles section
+        ctk.CTkFrame(self._actions_card, height=1, fg_color=self.BORDER).pack(fill="x", padx=20, pady=(10, 8))
+
+        prof_hdr = ctk.CTkFrame(self._actions_card, fg_color="transparent")
+        prof_hdr.pack(fill="x", padx=20, pady=(0, 6))
+
+        ctk.CTkLabel(
+            prof_hdr,
+            text="Workspace Profiles",
+            font=ctk.CTkFont(size=12, weight="bold"),
+            text_color=self.TEXT,
+        ).pack(side="left")
+
+        ctk.CTkButton(
+            prof_hdr,
+            text="Manage...",
+            width=82,
+            height=24,
+            corner_radius=6,
+            font=ctk.CTkFont(size=11),
+            fg_color=theme.SURFACE,
+            hover_color=theme.SURFACE_HOVER,
+            text_color=self.TEXT,
+            command=self._open_profiles_dialog,
+        ).pack(side="right")
+
+        profiles = config.get_profiles()
+        self._profile_status_lbl = ctk.CTkLabel(
+            self._actions_card,
+            text="",
+            font=ctk.CTkFont(size=10),
+            text_color=self.GREEN,
+        )
+        if not profiles:
+            ctk.CTkLabel(
+                self._actions_card,
+                text="No profiles yet. Save model + num_ctx combos for one-click preload.",
+                font=ctk.CTkFont(size=11),
+                text_color=self.TEXT_DIM,
+                wraplength=320,
+                justify="left",
+            ).pack(anchor="w", padx=20, pady=(0, 14))
+        else:
+            p_row = ctk.CTkFrame(self._actions_card, fg_color="transparent")
+            p_row.pack(fill="x", padx=20, pady=(0, 4))
+            for pname in list(profiles.keys())[:4]:
+                ctk.CTkButton(
+                    p_row,
+                    text=f"🚀 {pname}",
+                    height=28,
+                    corner_radius=6,
+                    font=ctk.CTkFont(size=11, weight="bold"),
+                    fg_color=theme.SURFACE,
+                    hover_color=self.BLUE,
+                    text_color=self.TEXT,
+                    command=lambda n=pname: self._activate_profile(n),
+                ).pack(side="left", padx=(0, 6), pady=2)
+            self._profile_status_lbl.pack(anchor="w", padx=20, pady=(0, 10))
+
+    def refresh_profiles(self) -> None:
+        """Rebuild the Quick Actions & Profiles card."""
+        self._last_signature = None
+        self._populate_quick_actions()
+
+    def _open_profiles_dialog(self) -> None:
+        from ollama_gui.views.components.profile_dialog import ProfileDialog
+
+        models = self._last_status.all_models if self._last_status else []
+        ProfileDialog(
+            self,
+            manager=self._app.model_manager,
+            available_models=models,
+            on_profiles_changed=self.refresh_profiles,
+            on_activated=lambda _: self._app.refresh_status(),
+        )
+
+    def _activate_profile(self, name: str) -> None:
+        if hasattr(self, "_profile_status_lbl") and self._profile_status_lbl.winfo_exists():
+            self._profile_status_lbl.configure(text=f"⚡ Loading profile '{name}'...", text_color=self.BLUE)
+
+        def _work():
+            self._app.model_manager.apply_profile(name)
+
+        def _done(_):
+            if self.winfo_exists():
+                self.after(0, lambda: self._on_profile_done(name))
+
+        def _err(exc):
+            if self.winfo_exists():
+                self.after(
+                    0,
+                    lambda: hasattr(self, "_profile_status_lbl")
+                    and self._profile_status_lbl.winfo_exists()
+                    and self._profile_status_lbl.configure(text=f"❌ {exc}", text_color=self.RED),
+                )
+
+        run_in_thread(_work, on_success=_done, on_error=_err)
+
+    def _on_profile_done(self, name: str) -> None:
+        if hasattr(self, "_profile_status_lbl") and self._profile_status_lbl.winfo_exists():
+            self._profile_status_lbl.configure(text=f"✅ Profile '{name}' loaded!", text_color=self.GREEN)
+        self._app.refresh_status()
+
+    def _compute_signature(self, status: ServerStatus) -> tuple:
+        running_sig = tuple(
+            (rm.name, rm.nickname, rm.active_context_length, rm.vram_size, rm.processor)
+            for rm in status.running_models
+        )
+        gpu_sig = tuple((g.name, g.vram_used_mb, g.vram_total_mb) for g in (status.gpu_info or []))
+        prof_sig = tuple(sorted(config.get_profiles().keys()))
+        return (
+            status.is_online,
+            status.version,
+            status.model_count,
+            status.total_disk_usage,
+            config.get("server_url"),
+            running_sig,
+            gpu_sig,
+            prof_sig,
+        )
 
     def update_status(self, status: ServerStatus) -> None:
-        """Called by the app whenever the StatusMonitor fires."""
+        """Called by the app whenever StatusMonitor fires; skips redraw when unchanged."""
+        self._last_status = status
+        sig = self._compute_signature(status)
+        if sig == self._last_signature:
+            return
+        self._last_signature = sig
+
         # --- 1. Server Card ---
         self._clear_card(self._server_card)
         ctk.CTkLabel(
-            self._server_card, text="🖥️  Server Status",
-            font=ctk.CTkFont(size=16, weight="bold"), text_color=self.TEXT,
+            self._server_card,
+            text="🖥️  Server Status",
+            font=ctk.CTkFont(size=16, weight="bold"),
+            text_color=self.TEXT,
         ).pack(anchor="w", padx=20, pady=(18, 4))
 
         if status.is_online:
@@ -169,61 +342,106 @@ class DashboardView(ctk.CTkFrame):
             row_on.pack(fill="x", padx=20, pady=(0, 4))
 
             ctk.CTkLabel(
-                row_on, text="●  Online",
-                font=ctk.CTkFont(size=15, weight="bold"), text_color=self.GREEN,
+                row_on,
+                text="●  Online",
+                font=ctk.CTkFont(size=15, weight="bold"),
+                text_color=self.GREEN,
             ).pack(side="left")
 
             ver = f"v{status.version}" if status.version else ""
             if ver:
                 ctk.CTkLabel(
-                    row_on, text=f"({ver})",
-                    font=ctk.CTkFont(size=12), text_color=self.TEXT_DIM,
+                    row_on,
+                    text=f"({ver})",
+                    font=ctk.CTkFont(size=12),
+                    text_color=self.TEXT_DIM,
                 ).pack(side="left", padx=8)
 
             ctk.CTkLabel(
-                self._server_card, text=f"Endpoint: {config.get('server_url')}\nReady for local and VSCode requests.",
-                font=ctk.CTkFont(size=12), text_color=self.TEXT_DIM, justify="left",
+                self._server_card,
+                text=f"Endpoint: {config.get('server_url')}\nReady for local, VSCode, and CLI requests.",
+                font=ctk.CTkFont(size=12),
+                text_color=self.TEXT_DIM,
+                justify="left",
             ).pack(anchor="w", padx=20, pady=(0, 18))
         else:
             ctk.CTkLabel(
-                self._server_card, text="●  Offline",
-                font=ctk.CTkFont(size=14, weight="bold"), text_color=self.RED,
+                self._server_card,
+                text="●  Offline",
+                font=ctk.CTkFont(size=14, weight="bold"),
+                text_color=self.RED,
             ).pack(anchor="w", padx=20, pady=(0, 4))
             ctk.CTkLabel(
-                self._server_card, text=f"Target: {config.get('server_url')}\nServer unreachable. Start Ollama with `ollama serve`.",
-                font=ctk.CTkFont(size=12), text_color=self.TEXT_DIM, wraplength=320,
+                self._server_card,
+                text=f"Target: {config.get('server_url')}\nServer unreachable. Start Ollama with `ollama serve`.",
+                font=ctk.CTkFont(size=12),
+                text_color=self.TEXT_DIM,
+                wraplength=320,
                 justify="left",
             ).pack(anchor="w", padx=20, pady=(0, 18))
 
         # --- 2. Models Summary Card ---
         self._clear_card(self._models_card)
         ctk.CTkLabel(
-            self._models_card, text="📦  Installed Models",
-            font=ctk.CTkFont(size=16, weight="bold"), text_color=self.TEXT,
+            self._models_card,
+            text="📦  Installed Models",
+            font=ctk.CTkFont(size=16, weight="bold"),
+            text_color=self.TEXT,
         ).pack(anchor="w", padx=20, pady=(18, 4))
 
         if status.is_online:
             count_text = f"{status.model_count} model{'s' if status.model_count != 1 else ''} available"
             ctk.CTkLabel(
-                self._models_card, text=count_text,
-                font=ctk.CTkFont(size=18, weight="bold"), text_color=self.TEXT,
+                self._models_card,
+                text=count_text,
+                font=ctk.CTkFont(size=18, weight="bold"),
+                text_color=self.TEXT,
             ).pack(anchor="w", padx=20, pady=(0, 4))
             ctk.CTkLabel(
-                self._models_card, text=f"Total disk storage: {status.total_disk_usage}",
-                font=ctk.CTkFont(size=12), text_color=self.TEXT_DIM,
+                self._models_card,
+                text=f"Total disk storage: {status.total_disk_usage}",
+                font=ctk.CTkFont(size=12),
+                text_color=self.TEXT_DIM,
             ).pack(anchor="w", padx=20, pady=(0, 18))
         else:
             ctk.CTkLabel(
-                self._models_card, text="—",
-                font=ctk.CTkFont(size=14), text_color=self.TEXT_DIM,
+                self._models_card,
+                text="—",
+                font=ctk.CTkFont(size=14),
+                text_color=self.TEXT_DIM,
             ).pack(anchor="w", padx=20, pady=(0, 18))
 
         # --- 3. Running Models & Memory Card ---
         self._clear_card(self._running_card)
         ctk.CTkLabel(
-            self._running_card, text="⚡  Memory & Running Models",
-            font=ctk.CTkFont(size=16, weight="bold"), text_color=self.TEXT,
+            self._running_card,
+            text="⚡  Memory & Running Models",
+            font=ctk.CTkFont(size=16, weight="bold"),
+            text_color=self.TEXT,
         ).pack(anchor="w", padx=20, pady=(18, 6))
+
+        # Optional Live GPU VRAM telemetry bar
+        if status.gpu_info:
+            for gpu in status.gpu_info[:2]:
+                gpu_box = ctk.CTkFrame(self._running_card, fg_color=theme.SURFACE, corner_radius=6)
+                gpu_box.pack(fill="x", padx=20, pady=(0, 6))
+                used_gb = gpu.vram_used_mb / 1024.0
+                tot_gb = gpu.vram_total_mb / 1024.0
+                ctk.CTkLabel(
+                    gpu_box,
+                    text=f"🎮 {gpu.name}: {used_gb:.1f} / {tot_gb:.1f} GB ({gpu.usage_percent:.0f}%)",
+                    font=ctk.CTkFont(size=11, weight="bold"),
+                    text_color=self.TEXT,
+                ).pack(anchor="w", padx=10, pady=(6, 2))
+                bar = ctk.CTkProgressBar(
+                    gpu_box,
+                    height=8,
+                    corner_radius=4,
+                    progress_color=self.AMBER if gpu.usage_percent > 88 else self.BLUE,
+                    fg_color=theme.BORDER_STRONG,
+                )
+                bar.pack(fill="x", padx=10, pady=(0, 6))
+                bar.set(gpu.usage_percent / 100.0)
 
         if status.is_online and status.running_models:
             total_vram = sum(rm.vram_size or 0 for rm in status.running_models)
@@ -231,46 +449,77 @@ class DashboardView(ctk.CTkFrame):
             ctk.CTkLabel(
                 self._running_card,
                 text=f"{len(status.running_models)} loaded  ·  {vram_txt} VRAM",
-                font=ctk.CTkFont(size=13, weight="bold"), text_color=self.GREEN,
+                font=ctk.CTkFont(size=13, weight="bold"),
+                text_color=self.GREEN,
             ).pack(anchor="w", padx=20, pady=(0, 6))
 
-            # Show list of running models with context window
             for rm in status.running_models[:3]:
-                row = ctk.CTkFrame(self._running_card, fg_color="#1e293b", corner_radius=6)
+                row = ctk.CTkFrame(self._running_card, fg_color=theme.SURFACE, corner_radius=6)
                 row.pack(fill="x", padx=20, pady=2)
 
                 disp_name = rm.nickname or rm.name
                 ctx_info = ""
                 if rm.active_context_length:
-                    ctx_k = rm.active_context_length // 1024
-                    ctx_info = f" · {ctx_k}k ctx"
+                    ctx_k = format_ctx_short(rm.active_context_length)
+                    ctx_info = f" · {ctx_k} ctx"
 
                 ctk.CTkLabel(
-                    row, text=f"⚡ {disp_name}{ctx_info}",
-                    font=ctk.CTkFont(size=11, weight="bold"), text_color=self.TEXT,
+                    row,
+                    text=f"⚡ {disp_name}{ctx_info}",
+                    font=ctk.CTkFont(size=11, weight="bold"),
+                    text_color=self.TEXT,
                 ).pack(side="left", padx=8, pady=4)
 
                 ctk.CTkButton(
-                    row, text="Stop", width=46, height=22,
-                    corner_radius=4, font=ctk.CTkFont(size=10),
-                    fg_color="#334155", hover_color=self.RED,
+                    row,
+                    text="Stop",
+                    width=46,
+                    height=22,
+                    corner_radius=4,
+                    font=ctk.CTkFont(size=10),
+                    fg_color=theme.SURFACE_HOVER,
+                    hover_color=self.RED,
+                    text_color=self.TEXT,
                     command=lambda n=rm.name: self._stop_model(n),
                 ).pack(side="right", padx=6, pady=4)
 
-            ctk.CTkLabel(self._running_card, text="", height=4).pack()
+            if len(status.running_models) > 3:
+                extra = len(status.running_models) - 3
+                ctk.CTkButton(
+                    self._running_card,
+                    text=f"+{extra} more → View all",
+                    height=24,
+                    fg_color="transparent",
+                    hover_color=theme.SURFACE,
+                    text_color=self.BLUE,
+                    font=ctk.CTkFont(size=11, weight="bold"),
+                    anchor="w",
+                    command=lambda: self._app.navigate("Running"),
+                ).pack(anchor="w", padx=16, pady=(4, 12))
+            else:
+                ctk.CTkLabel(self._running_card, text="", height=6).pack()
         else:
             ctk.CTkLabel(
-                self._running_card, text="No models currently loaded in memory",
-                font=ctk.CTkFont(size=12), text_color=self.TEXT_DIM,
+                self._running_card,
+                text="No models currently loaded in memory",
+                font=ctk.CTkFont(size=12),
+                text_color=self.TEXT_DIM,
             ).pack(anchor="w", padx=20, pady=(0, 4))
             ctk.CTkLabel(
-                self._running_card, text="Tip: Launch a model from the Models tab to preload it for VSCode.",
-                font=ctk.CTkFont(size=11), text_color=self.BLUE, wraplength=300, justify="left",
+                self._running_card,
+                text="Tip: Launch a model from Models or activate a Profile to preload it for VSCode.",
+                font=ctk.CTkFont(size=11),
+                text_color=self.BLUE,
+                wraplength=320,
+                justify="left",
             ).pack(anchor="w", padx=20, pady=(0, 18))
 
     def _stop_model(self, name: str) -> None:
         def _stop():
             self._app.model_manager.stop_model(name)
+
         def _on_done(_):
-            self.after(0, self._app.refresh_status)
+            if self.winfo_exists():
+                self.after(0, self._app.refresh_status)
+
         run_in_thread(_stop, on_success=_on_done)

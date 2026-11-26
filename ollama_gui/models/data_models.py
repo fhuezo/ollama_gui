@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from typing import Any
 
 
 @dataclass
@@ -42,6 +43,11 @@ class ModelDetails:
     format: str = ""
     parent_model: str = ""
     context_length: int | None = None
+    parameters: dict[str, Any] = field(default_factory=dict)
+    capabilities: list[str] = field(default_factory=list)
+    thinking_levels: list[str] = field(default_factory=list)
+    default_thinking: str | bool | None = None
+    kv_bytes_per_token: int | None = None
 
 
 @dataclass
@@ -64,3 +70,15 @@ class ServerStatus:
     running_count: int = 0
     total_disk_usage: str = "0 B"
     running_models: list[LocalModel] = field(default_factory=list)
+    all_models: list[LocalModel] = field(default_factory=list)
+    gpu_info: list[Any] = field(default_factory=list)
+
+
+@dataclass
+class ChatMessage:
+    """Single message in a multi-turn conversation."""
+
+    role: str
+    content: str
+    thinking: str = ""
+    meta: dict[str, Any] | None = None

@@ -9,6 +9,7 @@ from ollama_gui.models.data_models import LocalModel, ServerStatus
 from ollama_gui.services.ollama_client import OllamaClient
 from ollama_gui.services.model_manager import ModelManager
 from ollama_gui.utils import config
+from ollama_gui.utils.hardware import get_gpu_info
 
 
 class StatusMonitor:
@@ -72,9 +73,10 @@ class StatusMonitor:
 
     def _poll(self) -> None:
         try:
+            gpu_info = get_gpu_info()
             is_online = self.client.check_health()
             if not is_online:
-                status = ServerStatus(is_online=False)
+                status = ServerStatus(is_online=False, gpu_info=gpu_info)
             else:
                 version = self.client.get_version()
                 models = self._manager.refresh_models()
@@ -87,6 +89,8 @@ class StatusMonitor:
                     running_count=len(running),
                     total_disk_usage=disk_usage,
                     running_models=running,
+                    all_models=models,
+                    gpu_info=gpu_info,
                 )
         except Exception:
             status = ServerStatus(is_online=False)

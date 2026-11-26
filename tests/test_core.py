@@ -1,18 +1,38 @@
-"""Core unit tests for Ollama GUI models, services, and configuration."""
+"""Core unit tests for Ollama GUI models, services, configuration, utilities, and GUI lifecycle."""
 
 from __future__ import annotations
 
+import json
+import tempfile
+import threading
 import unittest
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-from ollama_gui.models.data_models import LocalModel, ModelDetails, ServerStatus
-from ollama_gui.services.ollama_client import OllamaClient, OllamaError
-from ollama_gui.services.model_manager import ModelManager
-from ollama_gui.utils import config
+from ollama_gui.models.data_models import LocalModel, ModelDetails
+from ollama_gui.services.model_manager import ModelManager, prepare_effort_overrides
+from ollama_gui.services.ollama_client import OllamaClient, parse_modelfile_to_payload
+from ollama_gui.utils import config, formatting, hardware, theme
 
 
 class TestConfig(unittest.TestCase):
-    """Test configuration management and nickname/context persistence."""
+    """Test configuration management, model configs, and workspace profiles in isolation."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self._orig_dir = config._CONFIG_DIR
+        self._orig_file = config._CONFIG_FILE
+        self._orig_cache = config._config
+        config._CONFIG_DIR = Path(self._tmp.name)
+        config._CONFIG_FILE = Path(self._tmp.name) / "config.json"
+        config._config = None
+
+    def tearDown(self) -> None:
+        config._CONFIG_DIR = self._orig_dir
+        config._CONFIG_FILE = self._orig_file
+        config._config = self._orig_cache
+        self._tmp.cleanup()
 
     def test_nickname_persistence(self) -> None:
         model_name = "test/mock-model:q4"
@@ -21,7 +41,6 @@ class TestConfig(unittest.TestCase):
         config.set_nickname(model_name, test_nick)
         self.assertEqual(config.get_nickname(model_name), test_nick)
 
-        # Clear nickname
         config.set_nickname(model_name, "")
         self.assertEqual(config.get_nickname(model_name), "")
 
@@ -31,9 +50,115 @@ class TestConfig(unittest.TestCase):
 
         config.set_model_context(model_name, test_ctx)
         self.assertEqual(config.get_model_context(model_name), test_ctx)
-
-        # Default fallback
         self.assertEqual(config.get_model_context("unknown-model", default=8192), 8192)
+
+    def test_model_config_crud(self) -> None:
+        model_name = "qwen3:8b"
+        config.set_model_config(
+            model_name,
+            {"num_ctx": 16384, "temperature": 0.2, "think": "off", "keep_alive": "4h"},
+        )
+        loaded = config.get_model_config(model_name)
+        self.assertEqual(loaded["num_ctx"], 16384)
+        self.assertEqual(loaded["think"], "off")
+        self.assertEqual(config.get_model_context(model_name), 16384)
+
+        config.update_model_config(model_name, {"think": "high", "temperature": None})
+        updated = config.get_model_config(model_name)
+        self.assertEqual(updated["think"], "high")
+        self.assertNotIn("temperature", updated)
+
+    def test_profiles_crud(self) -> None:
+        prof = {
+            "models": [{"name": "qwen3:8b", "num_ctx": 32768, "keep_alive": "1h", "think": "off"}],
+            "unload_others": True,
+        }
+        config.save_profile("VSCode Daily", prof)
+        config.save({"startup_profile": "VSCode Daily"})
+        profiles = config.get_profiles()
+        self.assertIn("VSCode Daily", profiles)
+        self.assertTrue(profiles["VSCode Daily"]["unload_others"])
+
+        config.delete_profile("VSCode Daily")
+        self.assertNotIn("VSCode Daily", config.get_profiles())
+        self.assertEqual(config.get("startup_profile"), "")
+
+
+class TestFormattingAndHardware(unittest.TestCase):
+    """Test formatting helpers, VRAM estimator, Modelfile parameter parser, and GPU probe."""
+
+    def test_format_ctx_short(self) -> None:
+        self.assertEqual(formatting.format_ctx_short(None), "")
+        self.assertEqual(formatting.format_ctx_short(512), "512")
+        self.assertEqual(formatting.format_ctx_short(8192), "8k")
+        self.assertEqual(formatting.format_ctx_short(6000), "5.9k")
+
+    def test_format_time_until(self) -> None:
+        self.assertEqual(formatting.format_time_until(None), "—")
+        self.assertEqual(formatting.format_time_until("2399-01-01T00:00:00Z"), "Indefinite")
+        future = (datetime.now(timezone.utc) + timedelta(minutes=45, seconds=10)).isoformat()
+        res = formatting.format_time_until(future)
+        self.assertTrue(res.startswith("in 4"))
+
+    def test_estimate_vram_bytes(self) -> None:
+        base = 5 * 1024**3
+        est_8k = formatting.estimate_vram_bytes(base, 8192, "8B")
+        est_32k = formatting.estimate_vram_bytes(base, 32768, "8B")
+        self.assertGreater(est_8k, base)
+        self.assertGreater(est_32k, est_8k)
+
+        # 26.9B / 11.8 GiB model realistic GQA bounds (~12.9 GB at 8k, ~22.9 GB at 120k)
+        qwen_27b_bytes = int(11.8 * 1024**3)
+        est_27b_8k = formatting.estimate_vram_bytes(qwen_27b_bytes, 8192, "26.9B")
+        est_27b_120k = formatting.estimate_vram_bytes(qwen_27b_bytes, 122880, "26.9B")
+        self.assertGreaterEqual(est_27b_8k, int(12.0 * 1024**3))
+        self.assertLessEqual(est_27b_8k, int(14.5 * 1024**3))
+        self.assertGreaterEqual(est_27b_120k, int(20.0 * 1024**3))
+        self.assertLessEqual(est_27b_120k, int(26.0 * 1024**3))
+
+    def test_compute_kv_bytes_per_token(self) -> None:
+        # Standard GQA model (e.g. 64 blocks, 4 KV heads, 128 key/val dim -> 64*4*256*2 = 131,072 B/tok)
+        gqa_info = {
+            "qwen3.block_count": 64,
+            "qwen3.attention.head_count_kv": 4,
+            "qwen3.attention.key_length": 128,
+            "qwen3.attention.value_length": 128,
+        }
+        self.assertEqual(formatting.compute_kv_bytes_per_token(gqa_info), 131072)
+
+        # Hybrid attention model (e.g. 64 blocks, full_attention_interval=4 -> 16 full attn layers, 4 KV heads, 256 dim -> 16*4*512*2 = 65,536 B/tok)
+        hybrid_info = {
+            "qwen35.block_count": 64,
+            "qwen35.full_attention_interval": 4,
+            "qwen35.attention.head_count_kv": 4,
+            "qwen35.attention.key_length": 256,
+            "qwen35.attention.value_length": 256,
+        }
+        self.assertEqual(formatting.compute_kv_bytes_per_token(hybrid_info), 65536)
+        self.assertIsNone(formatting.compute_kv_bytes_per_token({}))
+
+    def test_parse_modelfile_parameters(self) -> None:
+        raw = 'temperature 0.25\nnum_ctx 16384\nstop "<|im_end|>"\nstop "USER:"\n'
+        parsed = formatting.parse_modelfile_parameters(raw)
+        self.assertEqual(parsed["temperature"], 0.25)
+        self.assertEqual(parsed["num_ctx"], 16384)
+        self.assertEqual(parsed["stop"], ["<|im_end|>", "USER:"])
+
+    def test_gpu_info_fallback_and_parse(self) -> None:
+        with patch.object(hardware, "_NVIDIA_SMI_CHECKED", True), patch.object(hardware, "_NVIDIA_SMI_PATH", None):
+            self.assertEqual(hardware.get_gpu_info(), [])
+
+        mock_proc = MagicMock(returncode=0, stdout="NVIDIA GeForce RTX 4090, 4096, 24576\n")
+        with (
+            patch.object(hardware, "_NVIDIA_SMI_CHECKED", True),
+            patch.object(hardware, "_NVIDIA_SMI_PATH", "nvidia-smi"),
+            patch("ollama_gui.utils.hardware.subprocess.run", return_value=mock_proc),
+        ):
+            gpus = hardware.get_gpu_info()
+            self.assertEqual(len(gpus), 1)
+            self.assertEqual(gpus[0].name, "NVIDIA GeForce RTX 4090")
+            self.assertEqual(gpus[0].vram_used_mb, 4096)
+            self.assertEqual(gpus[0].vram_total_mb, 24576)
 
 
 class TestDataModels(unittest.TestCase):
@@ -65,9 +190,114 @@ class TestDataModels(unittest.TestCase):
         self.assertEqual(details.context_length, 32768)
         self.assertEqual(details.family, "qwen2")
 
+    def test_model_card_copy_name(self) -> None:
+        import customtkinter as ctk
+        from ollama_gui.views.components.model_card import ModelCard, _get_model_icon
 
-class TestModelManager(unittest.TestCase):
-    """Test higher-level model manager logic and metadata enrichment."""
+        vision_model = LocalModel(
+            name="robit/inkling-2-mini:orin-iq4-xs",
+            size=1000,
+            size_display="1.0 GB",
+            digest="abc",
+            modified_at="",
+            capabilities=["vision", "tools", "thinking"],
+        )
+        sym, _, _ = _get_model_icon(vision_model)
+        self.assertNotIn("\ufe0f", sym)
+
+        root = ctk.CTk()
+        try:
+            model = LocalModel(
+                name="hf.co/test/model:Q4_K_M",
+                size=1000,
+                size_display="1.0 GB",
+                digest="abc",
+                modified_at="",
+            )
+            card = ModelCard(root, model=model)
+            self.assertEqual(card._copy_btn.cget("text"), "📋")
+            card._copy_model_name()
+            self.assertEqual(card._copy_btn.cget("text"), "✓")
+        finally:
+            root.destroy()
+
+
+class TestOllamaClientAndManager(unittest.TestCase):
+    """Test OllamaClient structured /api/create, /api/chat, blob upload, and ModelManager logic."""
+
+    def test_parse_modelfile_to_payload(self) -> None:
+        mf = 'FROM qwen3:8b\nPARAMETER num_ctx 32768\nPARAMETER temperature 0.2\nPARAMETER think false\nSYSTEM """\nYou are a coder.\n"""\n'
+        payload = parse_modelfile_to_payload("qwen3:coder", mf)
+        self.assertEqual(payload["model"], "qwen3:coder")
+        self.assertEqual(payload["from"], "qwen3:8b")
+        self.assertEqual(payload["parameters"], {"num_ctx": 32768, "temperature": 0.2})
+        self.assertEqual(payload["system"], "You are a coder.")
+        self.assertNotIn("modelfile", payload)
+
+    def test_create_model_structured_json(self) -> None:
+        client = OllamaClient("http://localhost:11434")
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_resp.iter_lines.return_value = [json.dumps({"status": "success"}).encode("utf-8")]
+
+        with patch.object(client._session, "post", return_value=mock_resp) as mock_post:
+            client.create_model(
+                "my-coder:latest",
+                from_model="qwen3:8b",
+                system="Be concise.",
+                parameters={"num_ctx": 16384, "think": "off"},
+            )
+            sent_json = mock_post.call_args.kwargs["json"]
+            self.assertEqual(sent_json["model"], "my-coder:latest")
+            self.assertEqual(sent_json["from"], "qwen3:8b")
+            self.assertEqual(sent_json["parameters"], {"num_ctx": 16384})
+            self.assertNotIn("modelfile", sent_json)
+
+    def test_chat_streaming_thinking_and_stop(self) -> None:
+        client = OllamaClient("http://localhost:11434")
+        lines = [
+            json.dumps({"message": {"thinking": "step 1 "}, "done": False}).encode("utf-8"),
+            json.dumps({"message": {"content": "hello"}, "done": False}).encode("utf-8"),
+            json.dumps({"message": {"content": " world"}, "done": True, "eval_count": 2}).encode("utf-8"),
+        ]
+        mock_resp = MagicMock(status_code=200)
+        mock_resp.iter_lines.return_value = lines
+
+        with patch.object(client._session, "post", return_value=mock_resp):
+            res = client.chat(
+                model="qwen3:8b",
+                messages=[{"role": "user", "content": "hi"}],
+                think=True,
+            )
+        self.assertEqual(res["thinking"], "step 1 ")
+        self.assertEqual(res["content"], "hello world")
+        self.assertFalse(res["aborted"])
+
+        # Stop event aborts cleanly
+        stop_ev = threading.Event()
+        stop_ev.set()
+        mock_resp2 = MagicMock(status_code=200)
+        mock_resp2.iter_lines.return_value = lines
+        with patch.object(client._session, "post", return_value=mock_resp2):
+            res2 = client.chat("qwen3:8b", [{"role": "user", "content": "hi"}], stop_event=stop_ev)
+        self.assertTrue(res2["aborted"])
+
+    def test_upload_blob_skips_if_exists(self) -> None:
+        client = OllamaClient("http://localhost:11434")
+        with tempfile.NamedTemporaryFile(delete=False) as tf:
+            tf.write(b"gguf-bytes")
+            path = tf.name
+        try:
+            with (
+                patch.object(client._session, "head", return_value=MagicMock(status_code=200)) as mock_head,
+                patch.object(client._session, "post") as mock_post,
+            ):
+                digest = client.upload_blob(path)
+                self.assertTrue(digest.startswith("sha256:"))
+                mock_head.assert_called_once()
+                mock_post.assert_not_called()
+        finally:
+            Path(path).unlink(missing_ok=True)
 
     @patch("ollama_gui.services.ollama_client.OllamaClient")
     def test_refresh_models_enrichment(self, mock_client_cls: MagicMock) -> None:
@@ -108,6 +338,119 @@ class TestModelManager(unittest.TestCase):
         self.assertEqual(model.parameter_size, "8B")
         self.assertEqual(model.processor, "100% GPU")
         self.assertIn("tools", model.capabilities)
+
+    def test_get_model_details_and_effort_baking(self) -> None:
+        mock_client = MagicMock()
+        mock_client.show_model.return_value = {
+            "details": {"family": "gpt-oss", "parameter_size": "20B", "quantization_level": "MXFP4"},
+            "parameters": "temperature 0.8\nnum_ctx 8192",
+            "capabilities": ["completion", "thinking"],
+            "template": "System: {{ .System }}\nReasoning: medium\n",
+            "system": "Base prompt",
+        }
+        manager = ModelManager(client=mock_client)
+        details = manager.get_model_details("gpt-oss:20b")
+        self.assertEqual(details.parameters["num_ctx"], 8192)
+        self.assertEqual(details.thinking_levels, ["off", "low", "medium", "high"])
+
+        new_sys, new_tpl = prepare_effort_overrides(details, "high", None, None)
+        self.assertIn("Reasoning: high", new_tpl or "")
+
+        qwen_details = ModelDetails(name="qwen3:8b", family="qwen3", parameter_size="8B", quantization="Q4_K_M")
+        q_sys, _ = prepare_effort_overrides(qwen_details, "off", "You are helpful.", None)
+        self.assertTrue((q_sys or "").startswith("/no_think"))
+
+
+class TestHeadlessGUISmoke(unittest.TestCase):
+    """Headless lifecycle smoke test across all views and modals."""
+
+    def test_app_views_and_dialogs(self) -> None:
+        from ollama_gui.app import OllamaGUI
+        from ollama_gui.views.components.clone_dialog import CloneDialog
+        from ollama_gui.views.components.create_model_dialog import CreateModelDialog
+        from ollama_gui.views.components.launch_dialog import LaunchDialog
+        from ollama_gui.views.components.profile_dialog import ProfileDialog
+        from ollama_gui.views.components.tooltip import ToolTip
+        from ollama_gui.views.components.vscode_dialog import VSCodeDialog
+
+        sample_model = LocalModel(
+            name="qwen3:8b",
+            size=5_000_000_000,
+            size_display="4.7 GB",
+            digest="abc123",
+            modified_at="2026-10-01T00:00:00Z",
+            parameter_size="8B",
+            quantization="Q4_K_M",
+            family="qwen3",
+            max_context_length=32768,
+            capabilities=["completion", "thinking"],
+        )
+
+        with (
+            patch("ollama_gui.app.StatusMonitor.start", return_value=None),
+            patch("ollama_gui.app.StatusMonitor.force_refresh", return_value=None),
+            patch("ollama_gui.services.model_manager.ModelManager.refresh_models", return_value=[sample_model]),
+            patch(
+                "ollama_gui.services.model_manager.ModelManager.get_model_details",
+                return_value=ModelDetails(
+                    name="qwen3:8b",
+                    family="qwen3",
+                    parameter_size="8B",
+                    quantization="Q4_K_M",
+                    context_length=32768,
+                    thinking_levels=["off", "on"],
+                ),
+            ),
+        ):
+            app = OllamaGUI()
+            try:
+                left, top, right, bottom = theme.get_monitor_work_area(app, 0, 0)
+                self.assertGreater(right, left)
+                self.assertGreater(bottom, top)
+
+                # Verify tooltip stays on simulated secondary monitors (right & left)
+                tip = ToolTip(app, "Sample tooltip")
+                with (
+                    patch.object(app, "winfo_rootx", return_value=2400),
+                    patch.object(app, "winfo_rooty", return_value=200),
+                    patch.object(app, "winfo_width", return_value=20),
+                    patch.object(app, "winfo_height", return_value=20),
+                    patch("ollama_gui.utils.theme.get_monitor_work_area", return_value=(1920, 0, 3840, 1040)),
+                ):
+                    tip._show()
+                    app.update()
+                    self.assertGreaterEqual(tip.tip_window.winfo_x(), 1920)
+                    tip._hide()
+
+                with (
+                    patch.object(app, "winfo_rootx", return_value=-900),
+                    patch.object(app, "winfo_rooty", return_value=200),
+                    patch.object(app, "winfo_width", return_value=20),
+                    patch.object(app, "winfo_height", return_value=20),
+                    patch("ollama_gui.utils.theme.get_monitor_work_area", return_value=(-1920, 0, 0, 1040)),
+                ):
+                    tip._show()
+                    app.update()
+                    self.assertLess(tip.tip_window.winfo_x(), 0)
+                    tip._hide()
+
+                for view_name in ("Dashboard", "Models", "Running", "Chat", "Benchmark", "Settings"):
+                    app.navigate(view_name)
+                    app.update()
+                app.show_model_detail("qwen3:8b")
+                app.update()
+
+                for dlg in (
+                    LaunchDialog(app, "qwen3:8b", app.model_manager, max_context=32768, model_size=sample_model.size, parameter_size="8B"),
+                    CreateModelDialog(app, app.model_manager, [sample_model], base_model="qwen3:8b"),
+                    VSCodeDialog(app, "qwen3:8b", all_models=[sample_model]),
+                    ProfileDialog(app, app.model_manager, [sample_model]),
+                    CloneDialog(app, "qwen3:8b", app.model_manager),
+                ):
+                    dlg.update()
+                    dlg.destroy()
+            finally:
+                app._on_close()
 
 
 if __name__ == "__main__":
