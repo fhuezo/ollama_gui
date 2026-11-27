@@ -6,7 +6,7 @@
 
 <p align="center">
   <b>A sleek, developer-oriented desktop studio for local Ollama models.</b><br>
-  Preload weights for VSCode, control context windows, assign persistent nicknames, track VRAM usage, and test completions without terminal friction.
+  Preload weights for IDEs, tune per-model defaults &amp; reasoning effort, bake custom model variants, track VRAM, benchmark A/B outputs, and test multi-turn chats without terminal friction.
 </p>
 
 <p align="center">
@@ -30,11 +30,15 @@
 - [Key Features](#key-features)
   - [🚀 Launch & Warm Preloading for VSCode](#-launch--warm-preloading-for-vscode)
   - [🎛️ Context Window (`num_ctx`) Control & Live Monitoring](#️-context-window-num_ctx-control--live-monitoring)
+  - [⚙️ Per-Model Configuration & Reasoning Effort](#️-per-model-configuration--reasoning-effort)
+  - [🧬 Custom Model Variant Builder & GGUF Import](#-custom-model-variant-builder--gguf-import)
+  - [🗂️ Workspace Profiles](#️-workspace-profiles)
   - [🏷️ Persistent Model Nicknames](#️-persistent-model-nicknames)
-  - [⚡ VSCode & Continue.dev Integration Helper](#-vscode--continuedev-integration-helper)
-  - [💬 Interactive Test Chat with Token Metrics](#-interactive-test-chat-with-token-metrics)
-  - [📊 Real-Time Memory & Running Monitor](#-real-time-memory--running-monitor)
-  - [📦 Local Model Library & Pulling](#-local-model-library--pulling)
+  - [⚡ VSCode, Continue.dev & CLI Integration Helper](#-vscode-continuedev--cli-integration-helper)
+  - [💬 Multi-Turn Test Chat with Thinking Traces](#-multi-turn-test-chat-with-thinking-traces)
+  - [⚖️ Side-by-Side A/B Model & Effort Benchmark](#️-side-by-side-ab-model--effort-benchmark)
+  - [📊 Real-Time Memory, VRAM & Running Monitor](#-real-time-memory-vram--running-monitor)
+  - [📦 Local Model Library, Inspector & Adaptive Themes](#-local-model-library-inspector--adaptive-themes)
 - [Installation](#installation)
 - [Quick Start](#quick-start)
 - [Configuration Reference](#configuration-reference)
@@ -52,9 +56,9 @@ Ollama is fantastic for running LLMs locally, but working with long model tags (
 
 - **Cold-start delays in VSCode**: Calling an unloaded model from extensions like [Continue](https://continue.dev/) or [Cline](https://github.com/cline/cline) often times out while weights load into VRAM.
 - **Context window limits**: By default, Ollama initializes models with a 2,048 token window unless specified, truncating large codebase prompts even when models support 32k, 128k, or 256k tokens.
-- **Unfriendly model tags**: Cryptic GGUF quantization strings make selecting models in IDEs confusing.
+- **Unfriendly model tags & repeated tuning**: Cryptic GGUF quantization strings make selecting models in IDEs confusing, and tuning sampling or reasoning parameters per session gets repetitive.
 
-**Ollama GUI** solves these problems with a clean, dark-mode desktop interface tailored for developers and AI-assisted workflows.
+**Ollama GUI** solves these problems with an adaptive-theme (Dark, Light, or System) desktop studio tailored for developers and AI-assisted coding workflows.
 
 ---
 
@@ -62,7 +66,8 @@ Ollama is fantastic for running LLMs locally, but working with long model tags (
 
 ### 🚀 Launch & Warm Preloading for VSCode
 - **Instant Readiness**: Click **`▶ Launch`** on any model card to prime weights into VRAM before opening your editor.
-- **Configurable Keep-Alive**: Choose how long the model stays loaded (e.g., *1 hour*, *4 hours*, or *Indefinite / Always Loaded* for all-day coding sessions).
+- **Live VRAM Estimation**: Preview estimated model + KV-cache memory requirements (`format_bytes` / GGUF-aware estimation) before loading a chosen context window.
+- **Configurable Keep-Alive**: Choose how long the model stays loaded (e.g., *5m*, *30m*, *1 hour*, *4 hours*, *24h*, or *Indefinite / `-1`* for all-day coding sessions).
 - **Two Launch Modes**:
   - **`⚡ Load for VSCode`**: Preloads the model into memory silently in the background with zero initial tokens generated.
   - **`💬 Launch & Chat`**: Preloads the model and immediately navigates to the interactive Chat tab.
@@ -73,6 +78,7 @@ Ollama is fantastic for running LLMs locally, but working with long model tags (
 
 ### 🎛️ Context Window (`num_ctx`) Control & Live Monitoring
 - **Choose Your Context**: Configure the exact context window (e.g., `2,048`, `4,096`, `8,192`, `16,384`, `32,768`, `65,536`, `131,072`, or custom) when launching.
+- **GGUF-Aware KV-Cache Estimation**: Estimates VRAM impact from model architecture metadata (`compute_kv_bytes_per_token()` when available, with parameter-based fallback) as you adjust `num_ctx`.
 - **Persistent Defaults**: Save preferred context window defaults per model in your local config.
 - **Real-Time Context Visibility**:
   - **Bottom Status Bar**: Permanently displays the active model and context window (`⚡ Active: Work Horse (64k ctx)`) from **every screen**.
@@ -84,48 +90,70 @@ Ollama is fantastic for running LLMs locally, but working with long model tags (
   <img src="docs/screenshots/03_running_monitor.png" alt="Running Models and Context Window Monitor" width="850" />
 </p>
 
+### ⚙️ Per-Model Configuration & Reasoning Effort
+- Open any model's **Model Detail** view to tune and save persistent per-model defaults under the **Configuration** tab:
+  - **Runtime & Context**: Default `num_ctx`, `keep_alive`, and `think` reasoning effort (`Auto / Inherit`, `Off`, `On`, `Low`, `Medium`, `High`).
+  - **Sampling Parameters**: `temperature`, `top_p`, `top_k`, `min_p`, `repeat_penalty`, `presence_penalty`, `num_predict`, and `seed`.
+  - **System Prompt**: Save a per-model default system prompt used across Chat and baked exports.
+- **Inline Help Tooltips (`ⓘ`)**: Hover over `ⓘ` icons next to parameters in **Model Detail** and the **Create Variant** dialog for concise explanations of each setting.
+
+### 🧬 Custom Model Variant Builder & GGUF Import
+- **Guided & Raw Modelfile Builder**: Create or edit custom Ollama model variants using `POST /api/create` directly from the UI (**Create Custom Model Variant** / **Save as New Model Variant**) without manually hand-crafting Modelfiles.
+- **Bake Defaults Directly**: Freeze `num_ctx`, sampling parameters, template overrides, and system prompts into a standalone local model tag (e.g., `work_horse:dev`) so IDE clients and CLI tools inherit them automatically.
+- **Local GGUF Import**: Browse and import a local `.gguf` weights file directly into Ollama.
+
+### 🗂️ Workspace Profiles
+- **Multi-Model Stacks**: Group multiple models into named **Workspace Profiles** (each entry specifying its own model, `num_ctx`, `keep_alive`, and reasoning effort).
+- **One-Click Preload & Startup Profile**: Activate a whole workspace stack at once or set a `startup_profile` to automatically preload your coding models when Ollama GUI opens.
+
 ### 🏷️ Persistent Model Nicknames
 - Give complex GGUF and HuggingFace tags clean, human-friendly names (e.g., turn `hf.co/ISTA-DASLab/Qwen3.8-27B-GSQ-RCO-GGUF:IQ3_S` into **`Work Horse`**).
 - Click the inline **`✎`** button on any card or header to edit nicknames at any time.
 - Saved permanently in `~/.ollama_gui/config.json`.
-- Nicknames appear across the Dashboard, Model list, Running view, and Chat dropdowns, and are fully searchable in the filter bar.
+- Nicknames appear across the Dashboard, Model list, Running view, Benchmark, and Chat dropdowns, and are fully searchable in the filter bar.
 
 <p align="center">
   <img src="docs/screenshots/02_models_library.png" alt="Local Model Library with Nicknames and Architecture Badges" width="850" />
 </p>
 
-### ⚡ VSCode & Continue.dev Integration Helper
-- Open **`⚡ VSCode Config`** on any model to view and copy ready-to-use JSON snippets for:
-  - **Continue** (`~/.continue/config.json`)
-  - **Cline / Roo Code / OpenAI-compatible local endpoints**
-- Automatically includes your custom nickname, model tag, server URL, and configured context length.
+### ⚡ VSCode, Continue.dev & CLI Integration Helper
+- Open **`⚡ IDE & CLI Integration Helper`** on any model to view and copy ready-to-use snippets across four tabs:
+  - **Continue (YAML)** (`~/.continue/config.yaml`, with an **`Export all local models`** toggle)
+  - **Continue (JSON)** (legacy `~/.continue/config.json`)
+  - **Cline / Roo Code** (OpenAI-compatible local endpoint settings)
+  - **CLI (Aider / OpenCode)** (ready-to-run terminal/config snippets)
+- Automatically populates your custom nickname, model tag, server URL, configured context length, and saved sampling defaults.
 
 <p align="center">
   <img src="docs/screenshots/07_vscode_dialog.png" alt="VSCode / Continue Integration Dialog" width="460" />
 </p>
 
-### 💬 Interactive Test Chat with Token Metrics
-- Lightweight developer testing sandbox to verify coding capabilities before deploying in your IDE.
+### 💬 Multi-Turn Test Chat with Thinking Traces
+- Stateful multi-turn developer testing workspace powered by `/api/chat` with live streaming and an in-flight **Stop** abort button.
+- **Thinking Traces & Reasoning Effort**: Displays collapsible model thinking/reasoning blocks separately from the final response, with quick Effort selection (`Auto`, `Off`, `On`, `Low`, `Medium`, `High`).
 - Adjust **Temperature**, **Max Output Tokens (`num_predict`)**, and **Context Window (`num_ctx`)**.
-- Built-in presets: *Default*, *Coding*, *Reasoning*, and *Creative Writing*.
-- Expandable system prompt configuration.
-- Real-time token speed (`tok/s`) and context consumption analytics.
+- Built-in presets (*Default*, *Coding*, *Reasoning*, *Creative Writing*), expandable system prompt, and real-time token speed (`tok/s`) and context consumption analytics.
 
 <p align="center">
   <img src="docs/screenshots/04_chat_playground.png" alt="Interactive Test Chat with Token Speed Metrics" width="850" />
 </p>
 
-### 📊 Real-Time Memory & Running Monitor
+### ⚖️ Side-by-Side A/B Model & Effort Benchmark
+- Compare two models, custom variants, or reasoning effort levels on the same prompt in **Benchmark**.
+- Runs **Model A** then **Model B** sequentially (eliminating VRAM contention) and displays live streaming output alongside **TTFT** (time to first token), generation speed (`tok/s`), and token counts.
+
+### 📊 Real-Time Memory, VRAM & Running Monitor
 - Live background polling via Ollama's `/api/ps`.
 - Shows each running model with its family avatar, nickname, allocated context window, VRAM usage, and processor allocation (% GPU / % CPU).
+- Optional NVIDIA GPU VRAM telemetry via `nvidia-smi` when available on the host.
 - One-click **`⏹ Stop`** or **`⏹ Stop All`** to free up VRAM on demand.
 
-### 📦 Local Model Library & Metadata Inspector
+### 📦 Local Model Library, Inspector & Adaptive Themes
 - Search and filter across installed models by full name or nickname.
 - Rich metadata badges: Parameter Size (`27B`, `9B`), Quantization (`Q4_K_M`), Max Architecture Context (`262k max ctx`), and Capabilities (`Tools`, `Vision`, `Thinking`).
 - Pull new models from [ollama.com](https://ollama.com/) with real-time byte progress tracking.
-- Inspect full Modelfiles, system prompts, templates, and license terms.
-- Clone / duplicate models with custom tags.
+- Inspect full Modelfiles, system prompts, templates, and license terms, or clone/duplicate models with custom tags.
+- **Adaptive Themes & Multi-Monitor Support**: Switch between **Dark**, **Light**, and **System** appearance modes in Settings, with monitor-aware window centering and tooltip placement across multi-display setups.
 
 <p align="center">
   <img src="docs/screenshots/05_model_details.png" alt="Model Detail and Context Inspection" width="850" />
@@ -209,7 +237,10 @@ Configuration is stored in `~/.ollama_gui/config.json`. You can edit settings in
   "model_context_windows": {
     "hf.co/ISTA-DASLab/Qwen3.8-27B-GSQ-RCO-GGUF:IQ3_S": 65536,
     "hf.co/Ruler97/Godoter-27B-GGUF:q4_k_m": 32768
-  }
+  },
+  "model_configs": {},
+  "profiles": {},
+  "startup_profile": ""
 }
 ```
 
@@ -219,8 +250,12 @@ Configuration is stored in `~/.ollama_gui/config.json`. You can edit settings in
 | `theme` | `string` | `"dark"` | UI appearance: `"dark"`, `"light"`, or `"system"` |
 | `refresh_interval` | `int` | `5` | Background status polling frequency in seconds |
 | `connect_timeout` | `int` | `5` | HTTP connection timeout in seconds |
+| `read_timeout` | `int` | `30` | HTTP read timeout in seconds |
 | `model_nicknames` | `object` | `{}` | Map of full model tags to persistent nicknames |
 | `model_context_windows` | `object` | `{}` | Map of model tags to default `num_ctx` tokens |
+| `model_configs` | `object` | `{}` | Map of model tags to saved sampling, `keep_alive`, `think` effort, and prompt defaults |
+| `profiles` | `object` | `{}` | Named workspace profiles defining multi-model preload stacks |
+| `startup_profile` | `string` | `""` | Optional workspace profile name to preload on startup |
 
 ---
 
@@ -242,29 +277,34 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for sequence diagrams and system flows.
 
 ```
 ollama_gui/
-├── assets/                  # App icons (app_icon.ico, app_icon.png, app_icon_64.png)
+├── app.py                   # Main CTk shell, window configuration, taskbar AppUserModelID
+├── assets/                  # App icons (app_icon.ico, app_icon.png, app_icon_32.png, app_icon_64.png)
 ├── models/
-│   └── data_models.py       # Dataclasses: LocalModel, ModelDetails, ServerStatus, PullProgress
+│   └── data_models.py       # Dataclasses: LocalModel, ModelDetails, ServerStatus, ChatMessage, etc.
 ├── services/
 │   ├── ollama_client.py     # Low-level REST API client wrapping Ollama HTTP endpoints
-│   ├── model_manager.py     # Business logic: CRUD, preloading, metadata enrichment
+│   ├── model_manager.py     # Business logic: CRUD, preloading, variants, metadata enrichment
 │   └── status_monitor.py    # Background threaded health and memory monitor
 ├── utils/
-│   ├── config.py            # Local JSON settings & nickname persistence
-│   ├── formatting.py        # Byte and relative time formatting helpers
+│   ├── config.py            # Local JSON settings, nicknames, model configs & profile persistence
+│   ├── formatting.py        # Byte, KV-cache/VRAM estimation, and time formatting helpers
+│   ├── hardware.py          # Optional local NVIDIA GPU telemetry via nvidia-smi
+│   ├── theme.py             # Adaptive Dark/Light palette & multi-monitor centering helpers
 │   └── threading_utils.py   # Background thread runner with main-thread UI marshaling
 └── views/
-    ├── app.py               # Main CTk shell, window configuration, taskbar AppUserModelID
-    ├── dashboard_view.py    # Overview metric cards & quick actions
-    ├── models_view.py       # Model list, filter, launch, and nickname management
-    ├── model_detail_view.py # Full model metadata, VSCode & context tab, license, modelfile
+    ├── dashboard_view.py    # Overview metric cards, profiles & quick actions
+    ├── models_view.py       # Model list, filter, variant creation, launch & nicknames
+    ├── model_detail_view.py # Model inspection, per-model config/effort tab, license & modelfile
     ├── running_view.py      # Unified live memory table with active context allocations
-    ├── chat_view.py         # Testing playground with live context & token analytics
-    ├── settings_view.py     # Server endpoint, polling, and appearance controls
-    └── components/          # Reusable widgets (ModelCard, LaunchDialog, NicknameDialog, etc.)
+    ├── chat_view.py         # Multi-turn chat playground with thinking traces, abort & analytics
+    ├── benchmark_view.py    # Sequential side-by-side A/B model & effort benchmark
+    ├── pull_dialog.py       # Model pull modal with byte-level progress bar
+    ├── settings_view.py     # Server endpoint, polling, startup profile, and appearance controls
+    └── components/          # Reusable widgets & modals (ModelCard, LaunchDialog, CreateModelDialog,
+                             # CloneDialog, ProfileDialog, VSCodeDialog, NicknameDialog, ToolTip, etc.)
 ```
 
-- **Frontend**: [CustomTkinter](https://github.com/TomSchimansky/CustomTkinter) for dark-mode desktop styling.
+- **Frontend**: [CustomTkinter](https://github.com/TomSchimansky/CustomTkinter) with adaptive Dark, Light, and System themes.
 - **Image Processing**: [Pillow](https://python-pillow.org/) for multi-resolution `.ico` and `.png` asset management.
 - **Networking**: `requests` for REST calls with streaming line parsing.
 - **Threading**: Background workers marshal updates to Tkinter's main thread via `widget.after(0, ...)`.
