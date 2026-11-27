@@ -154,7 +154,7 @@ class Sidebar(ctk.CTkFrame):
         title_frame.pack(fill="x", padx=16, pady=(20, 10))
 
         # App icon
-        icon_path = Path(__file__).resolve().parent.parent.parent / "assets" / "app_icon_64.png"
+        icon_path = theme.get_assets_dir() / "app_icon_64.png"
         if icon_path.exists():
             try:
                 pil_img = Image.open(icon_path)

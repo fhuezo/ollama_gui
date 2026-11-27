@@ -53,7 +53,7 @@ class OllamaGUI(ctk.CTk):
         ctk.set_appearance_mode(cfg.get("theme", "dark"))
         ctk.set_default_color_theme("blue")
 
-        assets_dir = Path(__file__).parent / "assets"
+        assets_dir = theme.get_assets_dir()
         icon_ico = assets_dir / "app_icon.ico"
         icon_png = assets_dir / "app_icon.png"
 

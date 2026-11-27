@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 from ctypes import wintypes
+from pathlib import Path
 import sys
 
 import customtkinter as ctk
@@ -37,6 +38,16 @@ THINK_TEXT = ("#64748b", "#94a3b8")
 NAV_ACTIVE_BG = ("#2563eb", "#2563eb")
 NAV_ACTIVE_BADGE_BG = ("#1d4ed8", "#1d4ed8")
 NAV_ACTIVE_TEXT = ("#ffffff", "#ffffff")
+
+
+def get_assets_dir() -> Path:
+    """Return the package assets directory, working both from source and PyInstaller bundles."""
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        bundled = Path(meipass) / "ollama_gui" / "assets"
+        if bundled.exists():
+            return bundled
+    return Path(__file__).resolve().parent.parent / "assets"
 
 
 def get_tk_color(token: str | tuple[str, str]) -> str:
