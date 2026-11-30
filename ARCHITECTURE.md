@@ -13,8 +13,8 @@ graph TD
     subgraph UI Layer [CustomTkinter UI Layer]
         App[OllamaGUI App Shell]
         Nav[Sidebar Navigation]
-        Views[Views: Dashboard, Models, Running, Chat, Settings]
-        Dialogs[Dialogs: Launch, Nickname, VSCode, Pull]
+        Views[Views: Dashboard, Models, ModelDetail, Running, Chat, Benchmark, Settings]
+        Dialogs[Dialogs: Launch, CreateModel, Clone, Profile, VSCode, Nickname, Pull]
     end
 
     subgraph Service Layer [Services & Domain Logic]
@@ -23,13 +23,16 @@ graph TD
         Monitor[StatusMonitor Background Worker]
     end
 
-    subgraph Persistence [State & Persistence]
+    subgraph Utilities [Theme, Config & Telemetry]
         Config[config.py / ~/.ollama_gui/config.json]
+        Theme[theme.py Adaptive Tokens & Assets]
+        Hardware[hardware.py / nvidia-smi]
+        Formatting[formatting.py KV/VRAM & Units]
     end
 
     subgraph External [External Processes]
         OllamaServer[Local Ollama Daemon :11434]
-        VSCode[VSCode / Continue / Cline]
+        IDE[VSCode / Continue / Cline / CLI]
     end
 
     App --> Nav
@@ -37,33 +40,41 @@ graph TD
     Views --> Dialogs
     Views --> MM
     Views --> Config
+    Views --> Theme
     MM --> Client
     MM --> Config
     Monitor --> Client
+    Monitor --> Hardware
     Monitor --> App
     Client -->|HTTP REST / Stream| OllamaServer
-    VSCode -->|HTTP REST| OllamaServer
+    IDE -->|HTTP REST| OllamaServer
 ```
 
 ---
 
 ## 2. Component Responsibilities
 
-### UI Layer (`ollama_gui/views/`)
-- **`app.py` (`OllamaGUI`)**: Top-level `customtkinter.CTk` window. Manages sidebar navigation, view switching via `.pack(fill="both", expand=True)` / `.pack_forget()`, global status bar polling updates, and Windows OS integration (`AppUserModelID`).
-- **`models_view.py`**: Local model library. Implements instant debounced search (by model tag or custom nickname), model cards container, filter chips, and action routing (Launch, Details, Nickname, Delete).
+### UI Layer (`ollama_gui/app.py` & `ollama_gui/views/`)
+- **`ollama_gui/app.py` (`OllamaGUI`)**: Top-level `customtkinter.CTk` window. Manages sidebar navigation, view switching via `.pack(fill="both", expand=True)` / `.pack_forget()`, global status bar updates, optional `startup_profile` preloading, and Windows taskbar `AppUserModelID`.
+- **`dashboard_view.py`**: System overview metric cards, workspace profile activation, and quick actions.
+- **`models_view.py`**: Local model library with debounced search (by tag or nickname), sort/filter chips, variant creation, and action routing.
+- **`model_detail_view.py`**: Full model inspection, **Configuration** tab (persistent per-model defaults, `think` reasoning effort, system prompt, and `ⓘ` tooltips), **Save as New Model Variant**, IDE export, license, and Modelfile view.
 - **`running_view.py`**: Real-time process monitor for models active in VRAM. Uses a unified single-frame grid table ensuring headers and data rows stay strictly column-aligned regardless of name length.
-- **`chat_view.py`**: Quick testing playground. Executes streaming completions and calculates realtime speed (`tok/s`), prompt eval metrics, and percentage of active context consumed.
-- **`components/`**: Reusable widgets (`ModelCard`, `LaunchDialog`, `NicknameDialog`, `VSCodeDialog`, etc.).
+- **`chat_view.py`**: Multi-turn testing playground powered by `/api/chat`. Supports collapsible thinking traces, Reasoning Effort override, live Stop generation abort, presets, and realtime `tok/s` / context usage metrics.
+- **`benchmark_view.py`**: Sequential A/B comparison runner executing Model A then Model B with zero VRAM contention and reporting TTFT, `tok/s`, and token counts.
+- **`settings_view.py`**: Endpoint URL, polling intervals, appearance mode, and startup workspace profile configuration.
+- **`components/`**: Reusable widgets and modals (`ModelCard`, `LaunchDialog`, `CreateModelDialog`, `CloneDialog`, `ProfileDialog`, `VSCodeDialog`, `NicknameDialog`, `ToolTip`, `Sidebar`, `StatusBadge`, etc.).
 
 ### Service Layer (`ollama_gui/services/`)
-- **`ollama_client.py` (`OllamaClient`)**: Pure HTTP REST abstraction layer. Communicates with the Ollama server (`http://localhost:11434`) using `requests`. Implements endpoints for `tags`, `ps`, `show`, `generate`, `pull`, `delete`, and `copy`. Handles streaming JSON chunks for downloads and completions.
-- **`model_manager.py` (`ModelManager`)**: Domain coordinator. Combines raw catalog data from `/api/tags` with live process data from `/api/ps` and persistent nicknames/context window defaults from `config.py` into enriched `LocalModel` objects.
-- **`status_monitor.py` (`StatusMonitor`)**: Daemon thread polling server availability, active models, and memory allocations every `refresh_interval` seconds.
+- **`ollama_client.py` (`OllamaClient`)**: Pure HTTP REST abstraction layer (`tags`, `ps`, `show`, `generate`, `chat`, `create`, `blobs`, `pull`, `delete`, `copy`) handling NDJSON streaming and generation abort events.
+- **`model_manager.py` (`ModelManager`)**: Domain coordinator combining `/api/tags`, `/api/ps`, and persistent `config.py` metadata (`model_nicknames`, `model_configs`, `profiles`), plus custom variant baking (`create_custom_model`, `prepare_effort_overrides`) and multi-model `apply_profile()`.
+- **`status_monitor.py` (`StatusMonitor`)**: Daemon timer polling server health, active models, memory allocations, and optional `get_gpu_info()` telemetry every `refresh_interval` seconds.
 
-### Persistence Layer (`ollama_gui/utils/config.py`)
-- Reads and writes application state to `~/.ollama_gui/config.json`.
-- Safely manages server connection endpoints, UI theme selection, polling frequency, persistent model nicknames, and custom context window assignments.
+### Persistence & Utilities (`ollama_gui/utils/`)
+- **`config.py`**: Reads and writes `~/.ollama_gui/config.json` (connection endpoints, adaptive `theme`, polling intervals, `model_nicknames`, `model_context_windows`, `model_configs`, `profiles`, and `startup_profile`).
+- **`theme.py`**: Centralized adaptive `(light, dark)` color tokens, `get_assets_dir()` (source + PyInstaller `_MEIPASS` safe), `get_monitor_work_area()`, and monitor-clamped `center_window()`.
+- **`formatting.py`**: Human-readable byte/duration helpers plus GGUF-aware `compute_kv_bytes_per_token()` and `estimate_vram_bytes()`.
+- **`hardware.py`**: Optional local NVIDIA GPU VRAM probing via `nvidia-smi` (non-blocking fallback when absent).
 
 ---
 
@@ -172,26 +183,33 @@ To provide human ergonomics without breaking backend model references:
 
 ## 6. Design System & Tokens
 
-Ollama GUI adheres to a dark developer aesthetic inspired by modern IDE interfaces:
+Ollama GUI uses centralized adaptive `(light, dark)` palette tuples in [`ollama_gui/utils/theme.py`](ollama_gui/utils/theme.py) supporting **Dark**, **Light**, and **System** appearance modes. Dark-mode reference tokens:
 
-| Token | Hex Value | Usage |
-|---|---|---|
-| **BG Canvas** | `#0b0f19` | Deep slate window background |
-| **Card Surface** | `#111827` | Model cards, table container, dialog panels |
-| **Border Dark** | `#1f2937` | Subtle 1px dividers and borders |
-| **Border Active** | `#374151` | Hover and active border highlights |
-| **Primary Accent** | `#3b82f6` | Primary action buttons, selection indicators |
-| **Primary Hover** | `#2563eb` | Hover state for primary buttons |
-| **Success / Warm** | `#10b981` | Running status pills, warm memory indicators |
-| **Warning / Notice** | `#f59e0b` | High context warnings, reload notices |
-| **Danger / Stop** | `#ef4444` | Stop model, delete model buttons |
-| **Text Primary** | `#f8fafc` | Headings, model names, values |
-| **Text Secondary** | `#94a3b8` | Metadata labels, subtitles, tags |
-| **Text Muted** | `#64748b` | Timestamps, digest hashes |
+| Token | Name in `theme.py` | Dark Hex | Usage |
+|---|---|---|---|
+| **BG Canvas** | `BG` | `#0b0f19` | Deep slate window background |
+| **Card Surface** | `CARD_BG` | `#111827` | Model cards, table container, dialog panels |
+| **Border Dark** | `BORDER` | `#1f2937` | Subtle 1px dividers and borders |
+| **Border Active** | `BORDER_STRONG` | `#334155` | Hover and active border highlights |
+| **Primary Accent** | `BLUE` | `#3b82f6` | Primary action buttons, selection indicators |
+| **Primary Hover** | `BLUE_HOVER` | `#2563eb` | Hover state for primary buttons |
+| **Success / Warm** | `GREEN` | `#10b981` | Running status pills, warm memory indicators |
+| **Warning / Notice** | `AMBER` | `#f59e0b` | High context warnings, reload notices |
+| **Danger / Stop** | `RED` | `#ef4444` | Stop model, delete model buttons |
+| **Text Primary** | `TEXT` | `#f8fafc` | Headings, model names, values |
+| **Text Secondary** | `TEXT_DIM` | `#94a3b8` | Metadata labels, subtitles, tags |
 
 ---
 
-## 7. Error Handling & Recovery
+## 7. Packaging & Distribution
+
+- **Python Package (`pyproject.toml`)**: Standard PEP 517 metadata (`setuptools.build_meta`) exposing the `ollama-gui` console script and bundling `ollama_gui/assets/*` for cross-platform installation via `pip`, `pipx`, or `uv tool`.
+- **Windows Frozen Bundle (`packaging/ollama_gui.spec`)**: PyInstaller `--onedir` spec collecting `customtkinter` assets and application icons (`app_icon.ico`, `app_icon_64.png`). Runtime icon lookups resolve via `theme.get_assets_dir()` (`sys._MEIPASS` when frozen).
+- **Windows Installer (`packaging/ollama_gui.iss` & `scripts/build_windows.ps1`)**: Compiles `dist/OllamaGUI/` into `dist/installer/OllamaGUI-Setup-<version>.exe` using Inno Setup 6 (`ISCC.exe`).
+
+---
+
+## 8. Error Handling & Recovery
 
 - **Connection Loss**: If Ollama crashes or stops, `StatusMonitor` catches network errors, updates `ServerStatus.is_online = False`, and marshals the status change to the UI. The header status dot switches to amber `● Offline` without crashing.
 - **Auto-Reconnection**: The background monitor continues polling and recovers automatically as soon as Ollama restarts.

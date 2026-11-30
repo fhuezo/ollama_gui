@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any
 
 import customtkinter as ctk
 
-from ollama_gui.utils import config, theme
+from ollama_gui.utils import theme
 from ollama_gui.utils.threading_utils import run_in_thread
 
 if TYPE_CHECKING:
@@ -370,11 +370,12 @@ class BenchmarkView(ctk.CTkFrame):
             if self.winfo_exists():
                 self.after(0, lambda: self._render_side_metrics(side))
         except Exception as exc:
+            err_msg = str(exc)
             if self.winfo_exists():
                 self.after(
                     0,
-                    lambda: self.winfo_exists()
-                    and self._panes[side]["metrics_lbl"].configure(text=f"❌ {exc}", text_color=theme.RED),
+                    lambda msg=err_msg: self.winfo_exists()
+                    and self._panes[side]["metrics_lbl"].configure(text=f"❌ {msg}", text_color=theme.RED),
                 )
 
     def _render_side_metrics(self, side: str) -> None:

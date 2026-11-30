@@ -5,7 +5,7 @@ from __future__ import annotations
 import threading
 from typing import Callable
 
-from ollama_gui.models.data_models import LocalModel, ServerStatus
+from ollama_gui.models.data_models import ServerStatus
 from ollama_gui.services.ollama_client import OllamaClient
 from ollama_gui.services.model_manager import ModelManager
 from ollama_gui.utils import config

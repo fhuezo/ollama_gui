@@ -163,11 +163,31 @@ Ollama is fantastic for running LLMs locally, but working with long model tags (
 
 ## Installation
 
-### Prerequisites
+### Option 1: Windows Installer (Recommended for Windows)
+1. Download `OllamaGUI-Setup-1.0.0.exe` from the [Releases](https://github.com/fhuezo/ollama_gui/releases) page (or build it yourself using [Building the Windows Installer](#building-the-windows-installer)).
+2. Run the installer — supports per-user or system-wide install with Start Menu and optional Desktop shortcuts.
+3. Ensure [Ollama](https://ollama.com/) is installed and running (`http://localhost:11434`).
+
+### Option 2: Cross-Platform Python Package (`pipx` / `uv` / `pip`)
+Requires **Python 3.10+** and **Ollama**:
+```bash
+# Install directly from GitHub into an isolated environment
+pipx install git+https://github.com/fhuezo/ollama_gui.git
+# or with uv
+uv tool install git+https://github.com/fhuezo/ollama_gui.git
+
+# Launch from anywhere
+ollama-gui
+```
+
+### Option 3: From Source
+
+#### Prerequisites
 - **Python 3.10+**
 - **Ollama** installed and running (`ollama serve` or Ollama background service)
+- On Linux, ensure Tkinter is installed (`sudo apt install python3-tk` on Debian/Ubuntu)
 
-### Windows
+#### Windows
 ```powershell
 # Clone the repository
 git clone https://github.com/fhuezo/ollama_gui.git
@@ -181,7 +201,7 @@ python -m venv venv
 pip install -r requirements.txt
 ```
 
-### macOS / Linux
+#### macOS / Linux
 ```bash
 # Clone the repository
 git clone https://github.com/fhuezo/ollama_gui.git
@@ -291,17 +311,22 @@ ollama_gui/
 │   ├── hardware.py          # Optional local NVIDIA GPU telemetry via nvidia-smi
 │   ├── theme.py             # Adaptive Dark/Light palette & multi-monitor centering helpers
 │   └── threading_utils.py   # Background thread runner with main-thread UI marshaling
-└── views/
-    ├── dashboard_view.py    # Overview metric cards, profiles & quick actions
-    ├── models_view.py       # Model list, filter, variant creation, launch & nicknames
-    ├── model_detail_view.py # Model inspection, per-model config/effort tab, license & modelfile
-    ├── running_view.py      # Unified live memory table with active context allocations
-    ├── chat_view.py         # Multi-turn chat playground with thinking traces, abort & analytics
-    ├── benchmark_view.py    # Sequential side-by-side A/B model & effort benchmark
-    ├── pull_dialog.py       # Model pull modal with byte-level progress bar
-    ├── settings_view.py     # Server endpoint, polling, startup profile, and appearance controls
-    └── components/          # Reusable widgets & modals (ModelCard, LaunchDialog, CreateModelDialog,
-                             # CloneDialog, ProfileDialog, VSCodeDialog, NicknameDialog, ToolTip, etc.)
+├── views/
+│   ├── dashboard_view.py    # Overview metric cards, profiles & quick actions
+│   ├── models_view.py       # Model list, filter, variant creation, launch & nicknames
+│   ├── model_detail_view.py # Model inspection, per-model config/effort tab, license & modelfile
+│   ├── running_view.py      # Unified live memory table with active context allocations
+│   ├── chat_view.py         # Multi-turn chat playground with thinking traces, abort & analytics
+│   ├── benchmark_view.py    # Sequential side-by-side A/B model & effort benchmark
+│   ├── pull_dialog.py       # Model pull modal with byte-level progress bar
+│   ├── settings_view.py     # Server endpoint, polling, startup profile, and appearance controls
+│   └── components/          # Reusable widgets & modals (ModelCard, LaunchDialog, CreateModelDialog,
+│                            # CloneDialog, ProfileDialog, VSCodeDialog, NicknameDialog, ToolTip, etc.)
+├── packaging/
+│   ├── ollama_gui.spec      # PyInstaller --onedir build specification
+│   └── ollama_gui.iss       # Inno Setup 6 Windows installer script
+└── scripts/
+    └── build_windows.ps1    # Builds PyInstaller bundle + Windows installer .exe
 ```
 
 - **Frontend**: [CustomTkinter](https://github.com/TomSchimansky/CustomTkinter) with adaptive Dark, Light, and System themes.
@@ -338,6 +363,13 @@ mypy ollama_gui/
 # Linting
 ruff check ollama_gui/
 ```
+
+### Building the Windows Installer
+Requires PyInstaller (`pip install -e ".[build]"`) and [Inno Setup 6](https://jrsoftware.org/isinfo.php):
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts/build_windows.ps1
+```
+Outputs a standalone bundle in `dist/OllamaGUI/` and a setup executable in `dist/installer/OllamaGUI-Setup-<version>.exe`.
 
 ---
 

@@ -35,6 +35,8 @@ Please review this guide before opening an issue or pull request.
 
 3. **Install dependencies**:
    ```bash
+   pip install -e ".[dev]"
+   # or install runtime + dev packages separately
    pip install -r requirements.txt
    pip install pytest mypy ruff
    ```
@@ -63,14 +65,9 @@ Before modifying code, please review:
    - Any long-running or network operation (calling `OllamaClient`) must run in a background thread using `run_in_thread()`.
    - Marshall all UI updates back to the main thread via `widget.after(0, callback)`.
 
-2. **Dark Developer Aesthetic**:
-   - All components must conform to the established color tokens:
-     - Background: `#0b0f19`
-     - Surface / Cards: `#111827`
-     - Borders: `#1f2937`
-     - Primary Accent: `#3b82f6`
-     - Success / Active: `#10b981`
-     - Danger: `#ef4444`
+2. **Adaptive Theme System**:
+   - Always import color tokens from `ollama_gui/utils/theme.py` (`theme.BG`, `theme.CARD_BG`, `theme.BORDER`, `theme.BLUE`, `theme.GREEN`, `theme.RED`, `theme.TEXT`, `theme.TEXT_DIM`, etc.) so both Light and Dark appearance modes stay consistent instead of hardcoding hex colors.
+   - Use `theme.get_assets_dir()` for bundled icons and `theme.center_window()` for modal placement across monitors.
 
 3. **Python Typing & Quality**:
    - Use Python 3.10+ type annotations: `from __future__ import annotations`.
@@ -96,6 +93,9 @@ python -m unittest discover -s tests -v
 
 # Verify headless application launch without window hang
 python -c "from ollama_gui.app import OllamaGUI; app = OllamaGUI(); app.update(); app.destroy()"
+
+# Optionally verify Windows PyInstaller + Inno Setup packaging
+powershell -ExecutionPolicy Bypass -File scripts/build_windows.ps1
 ```
 
 ---

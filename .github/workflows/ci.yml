@@ -33,6 +33,12 @@ jobs:
       run: |
         ruff check ollama_gui/
 
+    - name: Run tests with pytest (Linux)
+      if: runner.os == 'Linux'
+      run: |
+        xvfb-run -a pytest tests/ -v
+
     - name: Run tests with pytest
+      if: runner.os != 'Linux'
       run: |
         pytest tests/ -v

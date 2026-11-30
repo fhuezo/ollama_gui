@@ -21,6 +21,7 @@ Its primary target audience is developers using local LLMs for coding (particula
 
 ```
 ollama_gui/
+├── app.py                   # Main window application shell (OllamaGUI) & entry point
 ├── assets/                  # App icon assets (.ico and multi-res .png files)
 │   ├── app_icon.ico         # Multi-res Windows icon (16x16 up to 256x256)
 │   ├── app_icon.png         # High-res master icon (512x512)
@@ -28,38 +29,48 @@ ollama_gui/
 │   └── app_icon_32.png      # 32x32 icon
 ├── models/
 │   ├── __init__.py
-│   └── data_models.py       # Core dataclasses: LocalModel, ModelDetails, ServerStatus, PullProgress
+│   └── data_models.py       # Dataclasses: LocalModel, ModelDetails, ServerStatus, PullProgress, ChatMessage
 ├── services/
 │   ├── __init__.py
 │   ├── ollama_client.py     # Low-level HTTP client mapping 1-to-1 to Ollama REST endpoints
-│   ├── model_manager.py     # Domain logic: metadata extraction, preloading, CRUD orchestration
-│   └── status_monitor.py    # Background threaded polling service for server health
+│   ├── model_manager.py     # Domain logic: metadata, preloading, variants, profiles, CRUD
+│   └── status_monitor.py    # Background threaded polling service for health & GPU info
 ├── utils/
 │   ├── __init__.py
-│   ├── config.py            # Local JSON configuration & persistent nickname/context storage
-│   ├── formatting.py        # Formatting helpers (format_bytes, format_relative_time)
+│   ├── config.py            # Local JSON config, nicknames, model_configs & profiles
+│   ├── formatting.py        # Byte, time, Modelfile, and GGUF KV/VRAM estimation helpers
+│   ├── hardware.py          # Optional local NVIDIA GPU telemetry via nvidia-smi
+│   ├── theme.py             # Adaptive Dark/Light tokens, asset path lookup & dialog centering
 │   └── threading_utils.py   # Background thread helper (run_in_thread)
 └── views/
     ├── __init__.py
-    ├── app.py               # Main window application shell (OllamaGUI)
-    ├── dashboard_view.py    # High-level system overview cards & quick actions
-    ├── models_view.py       # Primary model library, search, launch, and deletion
-    ├── model_detail_view.py # Full metadata inspection, VSCode tab, modelfile, license
+    ├── dashboard_view.py    # System overview cards, profiles, and quick actions
+    ├── models_view.py       # Primary model library, search, variant creation, launch & delete
+    ├── model_detail_view.py # Metadata inspection, per-model config/effort tab, modelfile, license
     ├── running_view.py      # Unified live memory & active context window monitor
-    ├── chat_view.py         # Testing playground with live context token analytics
-    ├── settings_view.py     # Configuration view (server URL, polling interval, theme)
+    ├── chat_view.py         # Multi-turn chat playground with thinking traces, abort & analytics
+    ├── benchmark_view.py    # Sequential side-by-side A/B model & effort benchmark
+    ├── settings_view.py     # Settings view (server URL, polling, startup profile, theme)
     ├── pull_dialog.py       # Model download modal with byte-level progress bar
     └── components/          # Reusable UI widgets
         ├── __init__.py
+        ├── clone_dialog.py        # Model clone / tag duplication modal
         ├── confirmation_dialog.py # Danger confirmation modal
+        ├── create_model_dialog.py # Guided & raw variant builder + GGUF import
         ├── launch_dialog.py       # Context window & keep-alive launch modal
         ├── nickname_dialog.py     # Persistent model nickname editor
-        ├── vscode_dialog.py       # Continue.dev / Cline JSON config generator
+        ├── profile_dialog.py      # Workspace profile manager modal
+        ├── vscode_dialog.py       # Continue YAML/JSON, Cline & CLI config generator
         ├── model_card.py          # Individual model card with avatar, badges, and actions
         ├── sidebar.py             # Navigation sidebar with NavButton & count badges
         ├── status_badge.py        # Online/Offline connection status dot
         ├── progress_bar.py        # Progress bar widget with percentage label
-        └── tooltip.py             # Hover tooltip helper
+        └── tooltip.py             # Hover tooltip & inline help icon helper
+packaging/
+├── ollama_gui.spec          # PyInstaller --onedir build spec
+└── ollama_gui.iss           # Inno Setup 6 Windows installer script
+scripts/
+└── build_windows.ps1        # Windows bundle + installer build script
 ```
 
 ---
@@ -79,8 +90,9 @@ ollama_gui/
   - `family: str`: e.g. `"qwen35"`, `"llama"`
   - `capabilities: list[str]`: e.g. `["completion", "tools", "vision"]`
 
-- **`ModelDetails`**: Full metadata returned by `/api/show`. Includes `template`, `system_prompt`, `license`, `modelfile`, and `context_length`.
-- **`ServerStatus`**: Health snapshot including `is_online`, `version`, `model_count`, `running_count`, `total_disk_usage`, and `running_models`.
+- **`ModelDetails`**: Full metadata returned by `/api/show`. Includes `template`, `system_prompt`, `license`, `modelfile`, `context_length`, `thinking_levels`, `default_thinking`, and `kv_bytes_per_token`.
+- **`ServerStatus`**: Health snapshot including `is_online`, `version`, `model_count`, `running_count`, `total_disk_usage`, `running_models`, `all_models`, and `gpu_info`.
+- **`ChatMessage`**: Single turn in multi-turn conversations (`role`, `content`, `thinking`, `meta`).
 
 ---
 
@@ -93,39 +105,43 @@ Direct wrapper around the Ollama HTTP API (`http://localhost:11434`):
 - `show_model(name)`: `POST /api/show`
 - `load_model(name, num_ctx, keep_alive)`: `POST /api/generate` with `prompt: ""` and `stream: False`. Preloads model into memory with specific context window allocation.
 - `stop_model(name)`: `POST /api/generate` with `keep_alive: 0` to unload immediately.
-- `generate(model, prompt, system, options, callback)`: `POST /api/generate` with streaming. Delivers completion chunks and final performance metadata (`prompt_eval_count`, `eval_count`, `eval_duration`).
+- `chat(model, messages, options, keep_alive, think, callback, stop_event)`: `POST /api/chat` with streaming, thinking trace chunks, and `stop_event` abort support.
+- `generate(model, prompt, system, options, callback, stop_event)`: `POST /api/generate` with streaming. Delivers completion chunks and final performance metadata (`prompt_eval_count`, `eval_count`, `eval_duration`).
+- `create_model(...)`: `POST /api/create` using structured JSON fields (`model`, `from`, `parameters`, `system`, `template`, `license`) — keep `think` as a top-level runtime field on `/api/chat`/`/api/generate` rather than inside `parameters`.
+- `upload_blob(file_path, callback)`: Checks/pushes local GGUF blobs via `/api/blobs/sha256:...`.
 
 ### `ModelManager` (`services/model_manager.py`)
 - Enriches models from `/api/tags` with runtime state from `/api/ps`.
 - Merges persistent nicknames from `config.get_all_nicknames()`.
 - Computes aggregated disk usage efficiently without duplicate API calls.
+- Supports custom variant creation (`create_custom_model`, `prepare_effort_overrides`) and workspace stack activation (`apply_profile`).
 
 ### `StatusMonitor` (`services/status_monitor.py`)
 - Background polling timer (`threading.Timer`) running every `refresh_interval` seconds.
-- Dispatches status snapshots to `app._on_status_update` which marshals to the Tkinter main thread.
+- Dispatches status snapshots (including optional `get_gpu_info()`) to `app._on_status_update` which marshals to the Tkinter main thread.
 
 ---
 
 ## 5. UI Layer & Styling Rules
 
 ### Design Tokens
-Always use the established dark developer palette:
-- **Canvas Background**: `#0b0f19`
-- **Card Background**: `#111827`
-- **Card Borders**: `#1f2937` (`border_width=1`, `corner_radius=10`)
-- **Primary Accent Blue**: `#3b82f6` (hover: `#2563eb`)
-- **Success / Active Green**: `#10b981` (hover: `#059669`)
-- **Warning / Amber**: `#f59e0b`
-- **Danger / Red**: `#ef4444` (hover: `#dc2626`)
-- **Primary Text**: `#f8fafc`
-- **Muted / Secondary Text**: `#94a3b8`
+Always use the centralized adaptive `(light, dark)` tokens in `ollama_gui/utils/theme.py` instead of hardcoding colors (dark reference values):
+- **Canvas Background (`theme.BG`)**: `#0b0f19`
+- **Card Background (`theme.CARD_BG`)**: `#111827`
+- **Card Borders (`theme.BORDER`)**: `#1f2937` (`border_width=1`, `corner_radius=10`)
+- **Primary Accent Blue (`theme.BLUE`)**: `#3b82f6` (hover: `#2563eb`)
+- **Success / Active Green (`theme.GREEN`)**: `#10b981` (hover: `#059669`)
+- **Warning / Amber (`theme.AMBER`)**: `#f59e0b`
+- **Danger / Red (`theme.RED`)**: `#ef4444` (hover: `#dc2626`)
+- **Primary Text (`theme.TEXT`)**: `#f8fafc`
+- **Muted / Secondary Text (`theme.TEXT_DIM`)**: `#94a3b8`
 
 ### UI Architecture Rules
 1. **Thread Safety**: Tkinter widgets must **NEVER** be updated from background threads. Always use `self.after(0, callback)` or `run_in_thread(worker, on_success, on_error)`.
 2. **Table Alignment**: In multi-column views like `RunningView`, avoid separate `CTkFrame` rows with independent column weights because long text values desynchronize columns. Use a **single unified `CTkFrame` table container** with grid rows.
-3. **Icon Placement**: In fixed-size containers (e.g. 44x44 avatar frames), use `.place(relx=0.5, rely=0.5, anchor="center")` with explicit width/height to guarantee vertical and horizontal centering across platforms.
+3. **Icon & Asset Placement**: Resolve bundled assets via `theme.get_assets_dir()` so both source checkouts and PyInstaller `_MEIPASS` builds find icons. In fixed-size avatar containers, use `.place(relx=0.5, rely=0.5, anchor="center")` with explicit width/height.
 4. **Sidebar Navigation**: Navigation buttons use `NavButton` (`ollama_gui/views/components/sidebar.py`) with fixed `28px` icon slots and right-aligned count badge pills to ensure consistent vertical alignment.
-5. **Windows Taskbar Integration**: In `app.py`, always maintain `ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("ollamagui.desktop.app.1.0")` before window initialization so Windows groups the app under its custom icon.
+5. **Windows Taskbar Integration & Multi-Monitor Dialogs**: Maintain `ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("ollamagui.desktop.app.1.0")` in `ollama_gui/app.py`, and use `theme.center_window()` / `theme.get_monitor_work_area()` so dialogs and tooltips clamp to the active display.
 
 ---
 
@@ -134,10 +150,10 @@ Always use the established dark developer palette:
 Configuration is persisted to `~/.ollama_gui/config.json`.
 - Access configuration via `config.get(key)` and `config.save(updates)`.
 - Use specialized helper functions:
-  - `config.get_nickname(model_name: str) -> str`
-  - `config.set_nickname(model_name: str, nickname: str) -> None`
-  - `config.get_model_context(model_name: str, default: int = 8192) -> int`
-  - `config.set_model_context(model_name: str, num_ctx: int) -> None`
+  - `config.get_nickname(model_name: str) -> str` / `config.set_nickname(model_name: str, nickname: str) -> None`
+  - `config.get_model_context(model_name: str, default: int = 8192) -> int` / `config.set_model_context(model_name: str, num_ctx: int) -> None`
+  - `config.get_model_config(model_name: str) -> dict[str, Any]` / `config.set_model_config(...)` / `config.update_model_config(...)` (`model_configs`)
+  - `config.get_profiles() -> dict[str, dict[str, Any]]` / `config.save_profile(...)` / `config.delete_profile(...)` (`profiles`, plus `startup_profile`)
 
 ---
 
@@ -157,22 +173,20 @@ When working on context-related features, understand the lifecycle:
 ### Recipe 1: Adding a New View
 1. Create `ollama_gui/views/my_new_view.py`:
    - Inherit from `customtkinter.CTkFrame`.
-   - Accept `(parent, model_manager: ModelManager, on_navigate=None)`.
-   - Apply standard styling (`fg_color="#0b0f19"`).
-2. Register in `ollama_gui/views/app.py`:
-   - Import `MyNewView`.
-   - Instantiate in `_setup_views()`.
-   - Add view ID to `self.views["my_view"] = self.my_new_view`.
+   - Accept `(master, app, **kwargs)`.
+   - Apply adaptive theme styling (`fg_color=theme.BG`).
+2. Register in `ollama_gui/app.py`:
+   - Import `MyNewView` and register it in `self._views["MyView"] = MyNewView(...)`.
 3. Add navigation button in `ollama_gui/views/components/sidebar.py`:
-   - Add `("my_view", "Icon", "Display Label")` to navigation items.
+   - Add `("Icon", "Display Label")` to `NAV_ITEMS`.
 
 ### Recipe 2: Adding a New Configuration Setting
 1. Open `ollama_gui/utils/config.py`:
-   - Add default key-value pair to `DEFAULT_CONFIG`.
+   - Add default key-value pair to `_DEFAULTS`.
    - Add a getter/setter helper if it involves nested structures.
 2. Add UI controls in `ollama_gui/views/settings_view.py`:
    - Add entry/switch widget inside the settings scrollable frame.
-   - Wire widget value into `self.config.save({key: value})`.
+   - Wire widget value into `config.save({key: value})`.
 3. Add a unit test in `tests/test_core.py` verifying persistence and defaults.
 
 ### Recipe 3: Calling Ollama REST Endpoints
@@ -192,13 +206,8 @@ When working on context-related features, understand the lifecycle:
    self.grab_set()  # Make modal
    self.focus_force()
    ```
-3. Set dark styling (`fg_color="#111827"`).
-4. Center on parent window:
-   ```python
-   x = parent.winfo_x() + (parent.winfo_width() - width) // 2
-   y = parent.winfo_y() + (parent.winfo_height() - height) // 2
-   self.geometry(f"{width}x{height}+{x}+{y}")
-   ```
+3. Set adaptive styling (`fg_color=theme.BG` or `theme.CARD_BG`).
+4. Center on parent monitor using `theme.center_window(self, parent, width, height)`.
 
 ---
 

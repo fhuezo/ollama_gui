@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from pathlib import Path
 from typing import Callable
 
 import customtkinter as ctk
@@ -193,7 +192,7 @@ class Sidebar(ctk.CTkFrame):
                 self,
                 icon=icon,
                 label=label,
-                command=lambda l=label: self._navigate(l),
+                command=lambda name=label: self._navigate(name),
                 is_active=(label == "Dashboard"),
             )
             btn.pack(fill="x", padx=12, pady=3)

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import tempfile
 import threading
+import tkinter as tk
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -402,7 +403,10 @@ class TestHeadlessGUISmoke(unittest.TestCase):
                 ),
             ),
         ):
-            app = OllamaGUI()
+            try:
+                app = OllamaGUI()
+            except tk.TclError as exc:
+                self.skipTest(f"Tk display unavailable: {exc}")
             try:
                 left, top, right, bottom = theme.get_monitor_work_area(app, 0, 0)
                 self.assertGreater(right, left)

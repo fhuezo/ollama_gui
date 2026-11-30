@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "ollama-gui"
 version = "1.0.0"
-description = "A clean, modern desktop GUI for managing local Ollama models"
+description = "Developer-focused desktop studio for managing local Ollama models, context windows, custom variants, profiles, and IDE workflows"
 readme = "README.md"
 requires-python = ">= 3.10"
 license = {text = "MIT"}
@@ -14,6 +14,11 @@ dependencies = [
     "requests >= 2.31",
     "Pillow >= 10.0",
 ]
+
+[project.urls]
+Homepage = "https://github.com/fhuezo/ollama_gui"
+Repository = "https://github.com/fhuezo/ollama_gui"
+Issues = "https://github.com/fhuezo/ollama_gui/issues"
 
 [project.optional-dependencies]
 dev = [
@@ -33,3 +38,6 @@ include = ["ollama_gui*"]
 
 [tool.setuptools.package-data]
 ollama_gui = ["assets/*.png", "assets/*.ico"]
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F"]
