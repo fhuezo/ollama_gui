@@ -438,7 +438,7 @@ class TestHeadlessGUISmoke(unittest.TestCase):
                     self.assertLess(tip.tip_window.winfo_x(), 0)
                     tip._hide()
 
-                for view_name in ("Dashboard", "Models", "Running", "Chat", "Benchmark", "Settings"):
+                for view_name in ("Dashboard", "Models", "Running", "Chat", "Benchmark", "Remote", "Settings"):
                     app.navigate(view_name)
                     app.update()
                 app.show_model_detail("qwen3:8b")
@@ -455,6 +455,120 @@ class TestHeadlessGUISmoke(unittest.TestCase):
                     dlg.destroy()
             finally:
                 app._on_close()
+
+
+class TestAPIProxy(unittest.TestCase):
+    """Tests for the built-in authenticated API Gateway reverse proxy."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self._orig_dir = config._CONFIG_DIR
+        self._orig_file = config._CONFIG_FILE
+        config._CONFIG_DIR = Path(self._tmp.name)
+        config._CONFIG_FILE = config._CONFIG_DIR / "config.json"
+        config._config = None
+
+    def tearDown(self) -> None:
+        config._CONFIG_DIR = self._orig_dir
+        config._CONFIG_FILE = self._orig_file
+        config._config = None
+        self._tmp.cleanup()
+
+    def test_proxy_api_key_generation_and_local_ips(self) -> None:
+        from ollama_gui.services.api_proxy import get_local_ip_addresses
+
+        k1 = config.get_or_create_proxy_api_key()
+        self.assertTrue(k1.startswith("ogui_"))
+        self.assertEqual(config.get_or_create_proxy_api_key(), k1)
+
+        ips = get_local_ip_addresses()
+        self.assertGreaterEqual(len(ips), 1)
+        self.assertTrue(any(ip == "127.0.0.1" for _, ip in ips))
+
+    def test_proxy_auth_forwarding_and_streaming(self) -> None:
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        import requests
+        from ollama_gui.services.api_proxy import APIProxyServer
+
+        seen_headers: list[dict[str, str]] = []
+
+        class _MockUpstream(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.0"
+
+            def log_message(self, format: str, *args) -> None:  # noqa: A002
+                return
+
+            def do_GET(self) -> None:  # noqa: N802
+                seen_headers.append({k.lower(): v for k, v in self.headers.items()})
+                payload = json.dumps({"path": self.path, "ok": True}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def do_POST(self) -> None:  # noqa: N802
+                length = int(self.headers.get("Content-Length", "0") or 0)
+                _ = self.rfile.read(length)
+                self.send_response(200)
+                self.send_header("Content-Type", "application/x-ndjson")
+                self.end_headers()
+                self.wfile.write(b'{"chunk":1}\n')
+                self.wfile.flush()
+                self.wfile.write(b'{"chunk":2,"done":true}\n')
+                self.wfile.flush()
+
+        upstream = ThreadingHTTPServer(("127.0.0.1", 0), _MockUpstream)
+        u_port = upstream.server_address[1]
+        u_thread = threading.Thread(target=upstream.serve_forever, daemon=True)
+        u_thread.start()
+
+        logs = []
+        proxy = APIProxyServer(
+            target_url_getter=lambda: f"http://127.0.0.1:{u_port}",
+            on_log=logs.append,
+        )
+        try:
+            proxy.start("127.0.0.1", 0, require_auth=True, api_key="ogui_secret_test")
+            base = f"http://127.0.0.1:{proxy.port}"
+
+            # 1. Missing / invalid key -> 401
+            r_unauth = requests.get(f"{base}/api/tags", timeout=5)
+            self.assertEqual(r_unauth.status_code, 401)
+            r_wrong = requests.get(f"{base}/api/tags", headers={"Authorization": "Bearer wrong"}, timeout=5)
+            self.assertEqual(r_wrong.status_code, 401)
+
+            # 2. Valid Bearer token -> 200 and auth header stripped before upstream
+            r_ok = requests.get(f"{base}/api/tags", headers={"Authorization": "Bearer ogui_secret_test"}, timeout=5)
+            self.assertEqual(r_ok.status_code, 200)
+            self.assertEqual(r_ok.json(), {"path": "/api/tags", "ok": True})
+            self.assertNotIn("authorization", seen_headers[-1])
+
+            # 3. Valid X-API-Key + streaming POST
+            r_stream = requests.post(
+                f"{base}/api/chat",
+                headers={"X-API-Key": "ogui_secret_test"},
+                json={"model": "test"},
+                stream=True,
+                timeout=5,
+            )
+            self.assertEqual(r_stream.status_code, 200)
+            lines = [line.decode("utf-8") for line in r_stream.iter_lines() if line]
+            self.assertEqual(len(lines), 2)
+
+            # 4. CORS preflight
+            r_opt = requests.options(f"{base}/v1/chat/completions", timeout=5)
+            self.assertEqual(r_opt.status_code, 204)
+
+            # 5. Live auth toggle off
+            proxy.update_auth(False, "ogui_secret_test")
+            r_open = requests.get(f"{base}/api/version", timeout=5)
+            self.assertEqual(r_open.status_code, 200)
+            self.assertGreaterEqual(len(logs), 5)
+        finally:
+            proxy.stop()
+            upstream.shutdown()
+            upstream.server_close()
 
 
 if __name__ == "__main__":

@@ -9,6 +9,7 @@ import customtkinter as ctk
 from PIL import Image, ImageTk
 
 from ollama_gui.models.data_models import ServerStatus
+from ollama_gui.services.api_proxy import APIProxyServer, ProxyLogEntry
 from ollama_gui.services.model_manager import ModelManager
 from ollama_gui.services.ollama_client import OllamaClient
 from ollama_gui.services.status_monitor import StatusMonitor
@@ -23,6 +24,7 @@ from ollama_gui.views.components.status_badge import StatusBadge
 from ollama_gui.views.dashboard_view import DashboardView
 from ollama_gui.views.model_detail_view import ModelDetailView
 from ollama_gui.views.models_view import ModelsView
+from ollama_gui.views.remote_view import RemoteView
 from ollama_gui.views.running_view import RunningView
 from ollama_gui.views.settings_view import SettingsView
 
@@ -70,6 +72,11 @@ class OllamaGUI(ctk.CTk):
 
         self.client = OllamaClient(cfg["server_url"])
         self.model_manager = ModelManager(self.client)
+        self.api_proxy = APIProxyServer(
+            target_url_getter=lambda: config.get("server_url"),
+            on_log=self._on_proxy_log,
+            on_state_change=self._on_proxy_state,
+        )
         self.monitor = StatusMonitor(
             client=self.client,
             on_status=self._on_status_update,
@@ -110,12 +117,27 @@ class OllamaGUI(ctk.CTk):
         self._views["Running"] = RunningView(self._content, app=self)
         self._views["Chat"] = ChatView(self._content, app=self)
         self._views["Benchmark"] = BenchmarkView(self._content, app=self)
+        self._views["Remote"] = RemoteView(self._content, app=self)
         self._views["Settings"] = SettingsView(self._content, app=self)
 
         self._current_view: str = ""
         self.navigate("Dashboard")
 
         self.monitor.start()
+        if cfg.get("proxy_auto_start"):
+            proxy_host = str(cfg.get("proxy_host") or "0.0.0.0")
+            proxy_port = int(cfg.get("proxy_port") or 11435)
+            proxy_auth = bool(cfg.get("proxy_require_auth", True))
+            proxy_key = config.get_or_create_proxy_api_key()
+            run_in_thread(
+                lambda: self.api_proxy.start(
+                    host=proxy_host,
+                    port=proxy_port,
+                    require_auth=proxy_auth,
+                    api_key=proxy_key,
+                ),
+                on_error=lambda exc: self.winfo_exists() and self._on_proxy_state(False, str(exc)),
+            )
         self.protocol("WM_DELETE_WINDOW", self._on_close)
 
     # ------------------------------------------------------------------
@@ -141,12 +163,14 @@ class OllamaGUI(ctk.CTk):
                 self._views["Chat"].refresh_models()
             elif target == "Benchmark":
                 self._views["Benchmark"].refresh_models()
+            elif target == "Remote":
+                self._views["Remote"].refresh_models()
             elif target == "Settings":
                 self._views["Settings"].refresh_profiles()
             elif target == "Dashboard":
                 self._views["Dashboard"].refresh_profiles()
 
-        if view_name in ("Dashboard", "Models", "Running", "Chat", "Benchmark", "Settings"):
+        if view_name in ("Dashboard", "Models", "Running", "Chat", "Benchmark", "Remote", "Settings"):
             self._sidebar._set_active(view_name)
 
     def show_model_detail(self, name: str) -> None:
@@ -220,6 +244,9 @@ class OllamaGUI(ctk.CTk):
             else:
                 info = f"{status.model_count} models   ·   0 running   ·   {status.total_disk_usage}   ·   {ver}"
 
+            if self.api_proxy.is_running:
+                info = f"🌐 API :{self.api_proxy.port}   |   {info}"
+
             self._status_info.configure(text=info)
 
             if not self._startup_profile_applied:
@@ -232,7 +259,10 @@ class OllamaGUI(ctk.CTk):
                     )
         else:
             self._status_badge.set_status("offline", "Offline")
-            self._status_info.configure(text="Ollama server not reachable")
+            if self.api_proxy.is_running:
+                self._status_info.configure(text=f"🌐 API :{self.api_proxy.port}   |   Ollama server not reachable")
+            else:
+                self._status_info.configure(text="Ollama server not reachable")
 
         if "Dashboard" in self._views:
             self._views["Dashboard"].update_status(status)
@@ -240,6 +270,25 @@ class OllamaGUI(ctk.CTk):
             self._views["Running"].update_status(status)
         if "Chat" in self._views:
             self._views["Chat"].on_status_update(status)
+
+    def _on_proxy_log(self, entry: ProxyLogEntry) -> None:
+        """Called from proxy worker thread — marshal log entry to main thread."""
+        if self.winfo_exists():
+            self.after(0, lambda: self.winfo_exists() and "Remote" in self._views and self._views["Remote"].on_proxy_log(entry))
+
+    def _on_proxy_state(self, running: bool, error: str = "") -> None:
+        """Called from proxy lifecycle — marshal state change to main thread."""
+        def _apply() -> None:
+            if not self.winfo_exists():
+                return
+            if "Remote" in self._views:
+                self._views["Remote"].on_proxy_state(running, error)
+            last = getattr(self.monitor, "last_status", None)
+            if last is not None:
+                self._apply_status(last)
+
+        if self.winfo_exists():
+            self.after(0, _apply)
 
     def refresh_status(self) -> None:
         """Force an immediate status refresh."""
@@ -288,6 +337,7 @@ class OllamaGUI(ctk.CTk):
                 config.save({"window_width": w, "window_height": h})
         except Exception:
             pass
+        self.api_proxy.stop()
         self.monitor.stop()
         self.destroy()
 

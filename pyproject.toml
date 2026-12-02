@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ollama-gui"
-version = "1.0.0"
+version = "1.1.0"
 description = "Developer-focused desktop studio for managing local Ollama models, context windows, custom variants, profiles, and IDE workflows"
 readme = "README.md"
 requires-python = ">= 3.10"

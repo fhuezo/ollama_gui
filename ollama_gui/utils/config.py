@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import secrets
 import threading
 from pathlib import Path
 from typing import Any
@@ -23,6 +24,11 @@ _DEFAULTS: dict[str, Any] = {
     "model_configs": {},          # model_name -> dict of default runtime/sampling settings
     "profiles": {},               # profile_name -> workspace profile dict
     "startup_profile": "",        # profile_name to preload on startup
+    "proxy_host": "0.0.0.0",      # bind interface for the built-in API gateway
+    "proxy_port": 11435,          # listen port for the built-in API gateway
+    "proxy_require_auth": True,   # require Bearer / X-API-Key header on proxy requests
+    "proxy_api_key": "",          # persistent Bearer token (ogui_...)
+    "proxy_auto_start": False,    # start API gateway automatically when app launches
 }
 
 _lock = threading.Lock()
@@ -207,6 +213,21 @@ def delete_profile(name: str) -> None:
     if get("startup_profile") == name:
         updates["startup_profile"] = ""
     save(updates)
+
+
+def generate_api_key() -> str:
+    """Return a newly generated Bearer token for the API gateway."""
+    return f"ogui_{secrets.token_urlsafe(32)}"
+
+
+def get_or_create_proxy_api_key() -> str:
+    """Return the persisted proxy API key, generating and saving one if empty."""
+    existing = str(get("proxy_api_key") or "").strip()
+    if existing:
+        return existing
+    new_key = generate_api_key()
+    save({"proxy_api_key": new_key})
+    return new_key
 
 
 def reset() -> None:

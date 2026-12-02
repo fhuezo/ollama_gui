@@ -37,6 +37,7 @@
   - [⚡ VSCode, Continue.dev & CLI Integration Helper](#-vscode-continuedev--cli-integration-helper)
   - [💬 Multi-Turn Test Chat with Thinking Traces](#-multi-turn-test-chat-with-thinking-traces)
   - [⚖️ Side-by-Side A/B Model & Effort Benchmark](#️-side-by-side-ab-model--effort-benchmark)
+  - [🌐 API Gateway & Remote / VM Access](#-api-gateway--remote--vm-access)
   - [📊 Real-Time Memory, VRAM & Running Monitor](#-real-time-memory-vram--running-monitor)
   - [📦 Local Model Library, Inspector & Adaptive Themes](#-local-model-library-inspector--adaptive-themes)
 - [Installation](#installation)
@@ -142,6 +143,12 @@ Ollama is fantastic for running LLMs locally, but working with long model tags (
 - Compare two models, custom variants, or reasoning effort levels on the same prompt in **Benchmark**.
 - Runs **Model A** then **Model B** sequentially (eliminating VRAM contention) and displays live streaming output alongside **TTFT** (time to first token), generation speed (`tok/s`), and token counts.
 
+### 🌐 API Gateway & Remote / VM Access
+- **Built-In Authenticated Reverse Proxy**: Safely expose your local Ollama instance to Virtual Machines or LAN devices without restarting Ollama or setting `OLLAMA_HOST`.
+- **Bearer API Key Authentication**: Automatically generates persistent `ogui_...` keys validated via `Authorization: Bearer <key>` or `X-API-Key` (with one-click copy, mask/reveal, and key rotation).
+- **VM Adapter Detection & Snippets**: Detects your host LAN / VM adapter IPv4 addresses and provides ready-to-paste configs for **OpenAI Python SDK (`/v1`)**, **cURL**, **Continue / Cline**, plus **Windows Firewall** & **SSH tunnel** commands.
+- **Live Request Log & Instant Kill Switch**: Monitor incoming VM/LAN requests in real time (`HTTP status`, path, latency) and shut off access with one click.
+
 ### 📊 Real-Time Memory, VRAM & Running Monitor
 - Live background polling via Ollama's `/api/ps`.
 - Shows each running model with its family avatar, nickname, allocated context window, VRAM usage, and processor allocation (% GPU / % CPU).
@@ -164,7 +171,7 @@ Ollama is fantastic for running LLMs locally, but working with long model tags (
 ## Installation
 
 ### Option 1: Windows Installer (Recommended for Windows)
-1. Download `OllamaGUI-Setup-1.0.0.exe` from the [Releases](https://github.com/fhuezo/ollama_gui/releases) page (or build it yourself using [Building the Windows Installer](#building-the-windows-installer)).
+1. Download `OllamaGUI-Setup-1.1.0.exe` from the [Releases](https://github.com/fhuezo/ollama_gui/releases) page (or build it yourself using [Building the Windows Installer](#building-the-windows-installer)).
 2. Run the installer — supports per-user or system-wide install with Start Menu and optional Desktop shortcuts.
 3. Ensure [Ollama](https://ollama.com/) is installed and running (`http://localhost:11434`).
 
@@ -260,7 +267,12 @@ Configuration is stored in `~/.ollama_gui/config.json`. You can edit settings in
   },
   "model_configs": {},
   "profiles": {},
-  "startup_profile": ""
+  "startup_profile": "",
+  "proxy_host": "0.0.0.0",
+  "proxy_port": 11435,
+  "proxy_require_auth": true,
+  "proxy_api_key": "",
+  "proxy_auto_start": false
 }
 ```
 
@@ -276,6 +288,11 @@ Configuration is stored in `~/.ollama_gui/config.json`. You can edit settings in
 | `model_configs` | `object` | `{}` | Map of model tags to saved sampling, `keep_alive`, `think` effort, and prompt defaults |
 | `profiles` | `object` | `{}` | Named workspace profiles defining multi-model preload stacks |
 | `startup_profile` | `string` | `""` | Optional workspace profile name to preload on startup |
+| `proxy_host` | `string` | `"0.0.0.0"` | Bind interface IP for the built-in API Gateway |
+| `proxy_port` | `int` | `11435` | Listen port for the built-in API Gateway |
+| `proxy_require_auth` | `bool` | `true` | Require `Bearer` / `X-API-Key` authentication on proxy requests |
+| `proxy_api_key` | `string` | `""` | Auto-generated persistent API key (`ogui_...`) |
+| `proxy_auto_start` | `bool` | `false` | Automatically start the API Gateway on app launch |
 
 ---
 
@@ -302,6 +319,7 @@ ollama_gui/
 ├── models/
 │   └── data_models.py       # Dataclasses: LocalModel, ModelDetails, ServerStatus, ChatMessage, etc.
 ├── services/
+│   ├── api_proxy.py         # Built-in authenticated reverse proxy for VM / remote access
 │   ├── ollama_client.py     # Low-level REST API client wrapping Ollama HTTP endpoints
 │   ├── model_manager.py     # Business logic: CRUD, preloading, variants, metadata enrichment
 │   └── status_monitor.py    # Background threaded health and memory monitor
@@ -318,6 +336,7 @@ ollama_gui/
 │   ├── running_view.py      # Unified live memory table with active context allocations
 │   ├── chat_view.py         # Multi-turn chat playground with thinking traces, abort & analytics
 │   ├── benchmark_view.py    # Sequential side-by-side A/B model & effort benchmark
+│   ├── remote_view.py       # Authenticated API Gateway, VM snippets & live request log
 │   ├── pull_dialog.py       # Model pull modal with byte-level progress bar
 │   ├── settings_view.py     # Server endpoint, polling, startup profile, and appearance controls
 │   └── components/          # Reusable widgets & modals (ModelCard, LaunchDialog, CreateModelDialog,
