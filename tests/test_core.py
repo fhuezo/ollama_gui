@@ -5,8 +5,12 @@ from __future__ import annotations
 import json
 import tempfile
 import threading
-import tkinter as tk
 import unittest
+
+try:
+    import tkinter as tk
+except Exception:
+    tk = None  # type: ignore[assignment]
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -366,6 +370,8 @@ class TestHeadlessGUISmoke(unittest.TestCase):
     """Headless lifecycle smoke test across all views and modals."""
 
     def test_app_views_and_dialogs(self) -> None:
+        if tk is None:
+            self.skipTest("tkinter unavailable in this Python environment")
         from ollama_gui.app import OllamaGUI
         from ollama_gui.views.components.clone_dialog import CloneDialog
         from ollama_gui.views.components.create_model_dialog import CreateModelDialog
