@@ -168,11 +168,14 @@ class OllamaClient:
     # Model details
     # ------------------------------------------------------------------
 
-    def show_model(self, name: str) -> dict[str, Any]:
+    def show_model(self, name: str, verbose: bool = False) -> dict[str, Any]:
         """POST /api/show — return full model details."""
+        payload: dict[str, Any] = {"name": name}
+        if verbose:
+            payload["verbose"] = True
         r = self._session.post(
             f"{self.base_url}/api/show",
-            json={"name": name},
+            json=payload,
             timeout=self._timeout,
         )
         self._check(r)

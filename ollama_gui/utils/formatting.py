@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 import shlex
 from datetime import datetime, timezone
@@ -198,14 +199,84 @@ def compute_kv_bytes_per_token(
     return int(total_kv_heads * (k_dim + v_dim) * bytes_per_elem)
 
 
+GGML_BYTES_PER_ELEMENT: dict[str, float] = {
+    "F32": 4.0,
+    "F16": 2.0,
+    "BF16": 2.0,
+    "Q8_0": 34.0 / 32.0,
+    "Q8_1": 36.0 / 32.0,
+    "Q8_K": 292.0 / 256.0,
+    "Q6_K": 210.0 / 256.0,
+    "Q5_K": 176.0 / 256.0,
+    "Q5_0": 22.0 / 32.0,
+    "Q5_1": 24.0 / 32.0,
+    "Q4_K": 144.0 / 256.0,
+    "Q4_0": 18.0 / 32.0,
+    "Q4_1": 20.0 / 32.0,
+    "Q3_K": 110.0 / 256.0,
+    "Q2_K": 84.0 / 256.0,
+    "IQ4_XS": 136.0 / 256.0,
+    "IQ4_NL": 18.0 / 32.0,
+    "IQ3_S": 110.0 / 256.0,
+    "IQ3_XXS": 98.0 / 256.0,
+    "IQ2_S": 82.0 / 256.0,
+    "IQ2_XS": 74.0 / 256.0,
+    "IQ2_XXS": 66.0 / 256.0,
+    "IQ1_S": 50.0 / 256.0,
+    "IQ1_M": 56.0 / 256.0,
+    "MXFP4": 17.0 / 32.0,
+}
+
+
+def has_cpu_resident_embeddings(model_info: dict[str, Any] | None) -> bool:
+    """Return True if *model_info* indicates large CPU-resident PLE/n-gram embeddings."""
+    if not model_info or not isinstance(model_info, dict):
+        return False
+    return any(
+        isinstance(k, str)
+        and (k.endswith(".embedding_length_per_layer_input") or k.endswith(".ple.head_vocab_sizes"))
+        for k in model_info
+    )
+
+
+def compute_cpu_resident_bytes(tensors: list[dict[str, Any]] | None) -> int:
+    """Compute total byte size of CPU-resident per-layer embedding tensors."""
+    if not tensors or not isinstance(tensors, list):
+        return 0
+    total = 0
+    for tensor in tensors:
+        if not isinstance(tensor, dict):
+            continue
+        name = str(tensor.get("name", "")).lower()
+        if "per_layer_token_embd" not in name:
+            continue
+        shape = tensor.get("shape")
+        dtype = str(tensor.get("type", "")).upper()
+        bpe = GGML_BYTES_PER_ELEMENT.get(dtype)
+        if not bpe or not isinstance(shape, (list, tuple)) or not shape:
+            continue
+        try:
+            dims = [int(d) for d in shape]
+            if any(d <= 0 for d in dims):
+                continue
+            elems = math.prod(dims)
+        except (TypeError, ValueError):
+            continue
+        total += int(elems * bpe)
+    return total
+
+
 def estimate_vram_bytes(
     model_size_bytes: int,
     num_ctx: int,
     parameter_size: str = "",
     kv_bytes_per_token: int | None = None,
+    cpu_resident_bytes: int = 0,
 ) -> int:
-    """Estimate total VRAM (weights + KV cache + runtime buffer) in bytes."""
+    """Estimate total VRAM (GPU weights + KV cache + runtime buffer) in bytes."""
     base = max(0, int(model_size_bytes or 0))
+    cpu_bytes = max(0, int(cpu_resident_bytes or 0))
+    gpu_base = max(0, base - cpu_bytes)
     ctx = max(0, int(num_ctx or 0))
     if kv_bytes_per_token is not None and kv_bytes_per_token > 0:
         kv_bytes = int(kv_bytes_per_token * ctx)
@@ -214,9 +285,9 @@ def estimate_vram_bytes(
         if params_b > 0:
             kv_bytes = int((params_b ** 0.5) * 18_000 * ctx)
         else:
-            kv_bytes = int(max(base, 1_000_000_000) * 0.012 * (ctx / 8192))
-    buffer_bytes = 400 * 1024 * 1024 if base > 0 else 0
-    return base + kv_bytes + buffer_bytes
+            kv_bytes = int(max(gpu_base, 1_000_000_000) * 0.012 * (ctx / 8192))
+    buffer_bytes = 400 * 1024 * 1024 if gpu_base > 0 else 0
+    return gpu_base + kv_bytes + buffer_bytes
 
 
 def _coerce_param_value(raw_val: str) -> Any:

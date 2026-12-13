@@ -65,11 +65,35 @@ class LaunchDialog(ctk.CTkToplevel):
         self._on_launched = on_launched
         self._launching = False
         self._gpu_vram_mb: int | None = None
+        self._kv_bytes_per_token: int | None = None
+        self._cpu_resident_bytes: int = 0
 
         self._saved_cfg = config.get_model_config(model_name)
         self._build()
         theme.center_window(self, master, 560, 620)
         self._probe_gpu_async()
+        self._probe_details_async()
+
+    def _probe_details_async(self) -> None:
+        def _probe():
+            return self._manager.get_model_details(self._model_name)
+
+        def _done(details):
+            if not details or not self.winfo_exists():
+                return
+
+            def _apply():
+                if not self.winfo_exists():
+                    return
+                self._kv_bytes_per_token = details.kv_bytes_per_token
+                self._cpu_resident_bytes = details.cpu_resident_bytes
+                if not self._max_context and details.context_length:
+                    self._max_context = details.context_length
+                self._update_vram_estimate()
+
+            self.after(0, _apply)
+
+        run_in_thread(_probe, on_success=_done)
 
     def _probe_gpu_async(self) -> None:
         def _probe():
@@ -365,8 +389,16 @@ class LaunchDialog(ctk.CTkToplevel):
             warnings.append(f"exceeds max {self._max_context:,}")
 
         if self._model_size > 0:
-            est_bytes = estimate_vram_bytes(self._model_size, num_ctx, self._parameter_size)
+            est_bytes = estimate_vram_bytes(
+                self._model_size,
+                num_ctx,
+                self._parameter_size,
+                kv_bytes_per_token=self._kv_bytes_per_token,
+                cpu_resident_bytes=self._cpu_resident_bytes,
+            )
             est_str = f"~{format_bytes(est_bytes)} est. VRAM"
+            if self._cpu_resident_bytes > 0:
+                est_str += f" (+ ~{format_bytes(self._cpu_resident_bytes)} CPU RAM)"
             if self._gpu_vram_mb and est_bytes > self._gpu_vram_mb * 1024 * 1024:
                 warnings.append(f"may spill to CPU (GPU: {self._gpu_vram_mb / 1024:.1f} GB)")
         else:

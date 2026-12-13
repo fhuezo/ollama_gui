@@ -142,6 +142,37 @@ class TestFormattingAndHardware(unittest.TestCase):
         self.assertEqual(formatting.compute_kv_bytes_per_token(hybrid_info), 65536)
         self.assertIsNone(formatting.compute_kv_bytes_per_token({}))
 
+    def test_cpu_resident_embeddings_and_vram_estimate(self) -> None:
+        self.assertTrue(formatting.has_cpu_resident_embeddings({"qwen4exp.ple.head_vocab_sizes": [1000]}))
+        self.assertTrue(formatting.has_cpu_resident_embeddings({"qwen4exp.embedding_length_per_layer_input": 128}))
+        self.assertFalse(formatting.has_cpu_resident_embeddings({"qwen3.block_count": 64}))
+        self.assertFalse(formatting.has_cpu_resident_embeddings(None))
+
+        bf16_tensors = [
+            {"name": "per_layer_token_embd.weight", "type": "BF16", "shape": [128, 160003584]},
+            {"name": "output.weight", "type": "Q6_K", "shape": [2048, 248320]},
+        ]
+        self.assertEqual(formatting.compute_cpu_resident_bytes(bf16_tensors), 40_960_917_504)
+
+        q5_tensors = [
+            {"name": "per_layer_token_embd.weight", "type": "Q5_0", "shape": [128, 160003584]},
+            {"name": "bad", "type": "Q5_0", "shape": []},
+        ]
+        self.assertEqual(formatting.compute_cpu_resident_bytes(q5_tensors), 14_080_315_392)
+        self.assertEqual(formatting.compute_cpu_resident_bytes(None), 0)
+
+        # Qwen4-35B-A3B IQ3_XXS (~57.4 GB total on disk, ~40.96 GB PLE in CPU RAM, ~20,480 B/tok KV)
+        total_bytes = 57_401_653_888
+        est_32k = formatting.estimate_vram_bytes(
+            total_bytes,
+            32768,
+            "56.4B",
+            kv_bytes_per_token=20480,
+            cpu_resident_bytes=40_960_917_504,
+        )
+        self.assertGreaterEqual(est_32k, int(15.0 * 1024**3))
+        self.assertLessEqual(est_32k, int(17.5 * 1024**3))
+
     def test_parse_modelfile_parameters(self) -> None:
         raw = 'temperature 0.25\nnum_ctx 16384\nstop "<|im_end|>"\nstop "USER:"\n'
         parsed = formatting.parse_modelfile_parameters(raw)
@@ -364,6 +395,35 @@ class TestOllamaClientAndManager(unittest.TestCase):
         qwen_details = ModelDetails(name="qwen3:8b", family="qwen3", parameter_size="8B", quantization="Q4_K_M")
         q_sys, _ = prepare_effort_overrides(qwen_details, "off", "You are helpful.", None)
         self.assertTrue((q_sys or "").startswith("/no_think"))
+
+    def test_get_model_details_verbose_only_for_cpu_embeddings(self) -> None:
+        mock_client = MagicMock()
+        mock_client.show_model.return_value = {
+            "details": {"family": "qwen3", "parameter_size": "8B", "quantization_level": "Q4_K_M"},
+            "model_info": {"qwen3.block_count": 36},
+        }
+        manager = ModelManager(client=mock_client)
+        details = manager.get_model_details("qwen3:8b")
+        self.assertEqual(details.cpu_resident_bytes, 0)
+        mock_client.show_model.assert_called_once_with("qwen3:8b")
+
+        mock_client.reset_mock()
+        mock_client.show_model.side_effect = [
+            {
+                "details": {"family": "qwen4exp", "parameter_size": "56.4B", "quantization_level": "IQ3_XXS"},
+                "model_info": {"qwen4exp.embedding_length_per_layer_input": 128, "qwen4exp.block_count": 41},
+            },
+            {
+                "tensors": [
+                    {"name": "per_layer_token_embd.weight", "type": "BF16", "shape": [128, 160003584]},
+                ]
+            },
+        ]
+        ple_details = manager.get_model_details("qwen4-35b-a3b-ista:iq3_xxs")
+        self.assertEqual(ple_details.cpu_resident_bytes, 40_960_917_504)
+        self.assertEqual(mock_client.show_model.call_count, 2)
+        self.assertEqual(mock_client.show_model.call_args_list[0].args, ("qwen4-35b-a3b-ista:iq3_xxs",))
+        self.assertEqual(mock_client.show_model.call_args_list[1].kwargs, {"verbose": True})
 
 
 class TestHeadlessGUISmoke(unittest.TestCase):

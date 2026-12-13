@@ -9,8 +9,10 @@ from ollama_gui.models.data_models import LocalModel, ModelDetails, PullProgress
 from ollama_gui.services.ollama_client import OllamaClient
 from ollama_gui.utils import config
 from ollama_gui.utils.formatting import (
+    compute_cpu_resident_bytes,
     compute_kv_bytes_per_token,
     format_bytes,
+    has_cpu_resident_embeddings,
     parse_modelfile_parameters,
 )
 
@@ -204,6 +206,14 @@ class ModelManager:
             ):
                 thinking_levels = ["off", "on"]
 
+        tensors = raw.get("tensors")
+        if not tensors and has_cpu_resident_embeddings(model_info):
+            try:
+                verbose_raw = self.client.show_model(name, verbose=True)
+                tensors = verbose_raw.get("tensors")
+            except Exception:
+                tensors = None
+
         return ModelDetails(
             name=name,
             family=family,
@@ -221,6 +231,7 @@ class ModelManager:
             thinking_levels=thinking_levels,
             default_thinking=default_thinking,
             kv_bytes_per_token=compute_kv_bytes_per_token(model_info),
+            cpu_resident_bytes=compute_cpu_resident_bytes(tensors),
         )
 
     # ------------------------------------------------------------------
