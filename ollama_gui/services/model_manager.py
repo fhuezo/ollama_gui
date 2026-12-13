@@ -101,6 +101,12 @@ class ModelManager:
         for rm in running_raw:
             running_map[rm.get("name", "")] = rm
 
+        if running_map:
+            config.record_models_used(list(running_map.keys()), min_interval_seconds=60)
+
+        favorites = set(config.get_favorites())
+        last_used_map = config.get_all_last_used()
+
         models: list[LocalModel] = []
         for m in raw_models:
             name = m.get("name", m.get("model", ""))
@@ -151,6 +157,8 @@ class ModelManager:
                     quantization=quant,
                     family=family,
                     capabilities=caps,
+                    is_favorite=name in favorites,
+                    last_used_at=last_used_map.get(name, ""),
                 )
             )
         return models
@@ -246,7 +254,9 @@ class ModelManager:
         options: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Launch/preload a model into memory with the specified context window and keep-alive."""
-        return self.client.load_model(name=name, num_ctx=num_ctx, keep_alive=keep_alive, options=options)
+        res = self.client.load_model(name=name, num_ctx=num_ctx, keep_alive=keep_alive, options=options)
+        config.record_model_used(name)
+        return res
 
     # ------------------------------------------------------------------
     # Custom Model Creation & Profiles
@@ -415,6 +425,7 @@ class ModelManager:
     def delete_model(self, name: str) -> None:
         """Delete a model from local storage."""
         self.client.delete_model(name)
+        config.cleanup_deleted_model(name)
 
     def copy_model(self, source: str, destination: str) -> None:
         """Duplicate a model under a new name."""

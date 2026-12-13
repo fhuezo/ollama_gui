@@ -26,6 +26,8 @@ class LocalModel:
     quantization: str = ""                    # e.g. "Q4_K_M"
     family: str = ""                          # e.g. "qwen35", "llama"
     capabilities: list[str] = field(default_factory=list)
+    is_favorite: bool = False
+    last_used_at: str = ""
 
 
 @dataclass

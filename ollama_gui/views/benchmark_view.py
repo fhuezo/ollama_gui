@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any
 
 import customtkinter as ctk
 
-from ollama_gui.utils import theme
+from ollama_gui.utils import config, theme
 from ollama_gui.utils.threading_utils import run_in_thread
 
 if TYPE_CHECKING:
@@ -344,6 +344,7 @@ class BenchmarkView(ctk.CTkFrame):
             self.after(0, _append)
 
         try:
+            config.record_model_used(model_name, min_interval_seconds=30)
             res = self._app.client.chat(
                 model=model_name,
                 messages=[{"role": "user", "content": prompt}],

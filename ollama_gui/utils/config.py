@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import secrets
 import threading
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -29,6 +30,9 @@ _DEFAULTS: dict[str, Any] = {
     "proxy_require_auth": True,   # require Bearer / X-API-Key header on proxy requests
     "proxy_api_key": "",          # persistent Bearer token (ogui_...)
     "proxy_auto_start": False,    # start API gateway automatically when app launches
+    "model_favorites": [],        # ordered list of favorited model names
+    "model_last_used": {},        # model_name -> ISO 8601 UTC timestamp string
+    "models_sort_order": "Running First",  # last selected sort option in ModelsView
 }
 
 _lock = threading.Lock()
@@ -66,6 +70,18 @@ def load() -> dict[str, Any]:
             _config["profiles"] = {}
         if not isinstance(_config.get("startup_profile"), str):
             _config["startup_profile"] = ""
+        if "model_favorites" not in _config or not isinstance(_config["model_favorites"], list):
+            _config["model_favorites"] = []
+        else:
+            _config["model_favorites"] = [str(x) for x in _config["model_favorites"] if x]
+        if "model_last_used" not in _config or not isinstance(_config["model_last_used"], dict):
+            _config["model_last_used"] = {}
+        else:
+            _config["model_last_used"] = {
+                str(k): str(v) for k, v in _config["model_last_used"].items() if k and v
+            }
+        if not isinstance(_config.get("models_sort_order"), str) or not _config["models_sort_order"]:
+            _config["models_sort_order"] = "Running First"
         return _config.copy()
 
 
@@ -228,6 +244,93 @@ def get_or_create_proxy_api_key() -> str:
     new_key = generate_api_key()
     save({"proxy_api_key": new_key})
     return new_key
+
+
+def get_favorites() -> list[str]:
+    """Return the list of favorited model names."""
+    raw = get("model_favorites") or []
+    return [str(x) for x in raw if x] if isinstance(raw, list) else []
+
+
+def is_favorite(model_name: str) -> bool:
+    """Return True if *model_name* is marked as a favorite."""
+    return model_name in get_favorites()
+
+
+def toggle_favorite(model_name: str) -> bool:
+    """Toggle *model_name* in persistent favorites and return its new state."""
+    favs = get_favorites()
+    if model_name in favs:
+        favs = [f for f in favs if f != model_name]
+        state = False
+    else:
+        favs.append(model_name)
+        state = True
+    save({"model_favorites": favs})
+    return state
+
+
+def get_all_last_used() -> dict[str, str]:
+    """Return a mapping of model names to their last-used ISO 8601 timestamps."""
+    raw = get("model_last_used") or {}
+    return {str(k): str(v) for k, v in raw.items() if k and v} if isinstance(raw, dict) else {}
+
+
+def get_model_last_used(model_name: str) -> str:
+    """Return the last-used ISO timestamp for *model_name*, or empty string."""
+    return get_all_last_used().get(model_name, "")
+
+
+def _parse_iso_utc(iso_str: str) -> datetime | None:
+    if not iso_str:
+        return None
+    try:
+        dt = datetime.fromisoformat(iso_str.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt
+    except (ValueError, TypeError):
+        return None
+
+
+def record_models_used(model_names: list[str], min_interval_seconds: int = 60) -> None:
+    """Update last-used timestamps for *model_names*, throttling frequent writes."""
+    clean_names = [n.strip() for n in model_names if n and n.strip()]
+    if not clean_names:
+        return
+    now = datetime.now(timezone.utc)
+    now_iso = now.isoformat()
+    last_used = dict(get_all_last_used())
+    changed = False
+    for name in clean_names:
+        prev_dt = _parse_iso_utc(last_used.get(name, ""))
+        if prev_dt is not None and min_interval_seconds > 0:
+            if (now - prev_dt).total_seconds() < min_interval_seconds:
+                continue
+        last_used[name] = now_iso
+        changed = True
+    if changed:
+        save({"model_last_used": last_used})
+
+
+def record_model_used(model_name: str, min_interval_seconds: int = 0) -> str:
+    """Record *model_name* as used now and return its stored ISO timestamp."""
+    record_models_used([model_name], min_interval_seconds=min_interval_seconds)
+    return get_model_last_used(model_name)
+
+
+def cleanup_deleted_model(model_name: str) -> None:
+    """Remove favorites and last-used metadata for a deleted model."""
+    updates: dict[str, Any] = {}
+    favs = get_favorites()
+    if model_name in favs:
+        updates["model_favorites"] = [f for f in favs if f != model_name]
+    last_used = dict(get_all_last_used())
+    if model_name in last_used:
+        last_used.pop(model_name, None)
+        updates["model_last_used"] = last_used
+    if updates:
+        save(updates)
 
 
 def reset() -> None:

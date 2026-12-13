@@ -751,6 +751,7 @@ class ChatView(ctk.CTkFrame):
         )
 
         def _chat_worker():
+            config.record_model_used(model, min_interval_seconds=30)
             return self._client.chat(
                 model=model,
                 messages=api_messages,

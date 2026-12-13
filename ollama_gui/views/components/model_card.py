@@ -58,6 +58,7 @@ class ModelCard(ctk.CTkFrame):
         on_stop: Callable[[str], None] | None = None,
         on_edit_nickname: Callable[[str], None] | None = None,
         on_fork: Callable[[LocalModel], None] | None = None,
+        on_toggle_favorite: Callable[[str], None] | None = None,
         **kwargs,
     ) -> None:
         super().__init__(
@@ -78,6 +79,7 @@ class ModelCard(ctk.CTkFrame):
         self._on_stop = on_stop
         self._on_edit_nickname = on_edit_nickname
         self._on_fork = on_fork
+        self._on_toggle_favorite = on_toggle_favorite
 
         self._build()
 
@@ -122,6 +124,21 @@ class ModelCard(ctk.CTkFrame):
         is_truncated = short_name != self._model.name
 
         clickable_widgets: list = [self, avatar, icon_lbl, center, top_row]
+
+        fav_btn = ctk.CTkButton(
+            top_row,
+            text="★" if self._model.is_favorite else "☆",
+            width=24,
+            height=22,
+            corner_radius=4,
+            fg_color="transparent",
+            hover_color=theme.SURFACE_HOVER,
+            font=ctk.CTkFont(size=14),
+            text_color=self.AMBER if self._model.is_favorite else self.TEXT_DIM,
+            command=lambda: self._on_toggle_favorite and self._on_toggle_favorite(self._model.name),
+        )
+        fav_btn.pack(side="left", padx=(0, 4))
+        ToolTip(fav_btn, "Remove from favorites" if self._model.is_favorite else "Add to favorites")
 
         if self._model.nickname:
             nick_lbl = ctk.CTkLabel(
@@ -211,14 +228,19 @@ class ModelCard(ctk.CTkFrame):
             run_lbl.pack(padx=8, pady=2)
             clickable_widgets.extend([run_pill, run_lbl])
         else:
-            mod_text = format_relative_time(self._model.modified_at)
+            used_text = (
+                f"Used {format_relative_time(self._model.last_used_at)}"
+                if self._model.last_used_at
+                else "Never used"
+            )
             mod_lbl = ctk.CTkLabel(
                 badge_row,
-                text=mod_text,
+                text=used_text,
                 font=ctk.CTkFont(size=11),
                 text_color=self.TEXT_DIM,
             )
             mod_lbl.pack(side="left", padx=(0, 8))
+            ToolTip(mod_lbl, f"Downloaded/modified {format_relative_time(self._model.modified_at)}")
             clickable_widgets.append(mod_lbl)
 
         size_lbl = ctk.CTkLabel(

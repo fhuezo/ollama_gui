@@ -88,6 +88,29 @@ class TestConfig(unittest.TestCase):
         self.assertNotIn("VSCode Daily", config.get_profiles())
         self.assertEqual(config.get("startup_profile"), "")
 
+    def test_favorites_last_used_and_cleanup(self) -> None:
+        m = "qwen4-35b-a3b-ista:iq3_xxs"
+        self.assertFalse(config.is_favorite(m))
+        self.assertTrue(config.toggle_favorite(m))
+        self.assertTrue(config.is_favorite(m))
+        self.assertEqual(config.get_favorites(), [m])
+        self.assertFalse(config.toggle_favorite(m))
+        self.assertEqual(config.get_favorites(), [])
+
+        config.toggle_favorite(m)
+        ts1 = config.record_model_used(m)
+        self.assertTrue(ts1)
+        self.assertEqual(config.get_model_last_used(m), ts1)
+
+        # Throttled call within min_interval_seconds keeps original timestamp
+        with patch("ollama_gui.utils.config.save") as mock_save:
+            config.record_models_used([m], min_interval_seconds=3600)
+            mock_save.assert_not_called()
+
+        config.cleanup_deleted_model(m)
+        self.assertFalse(config.is_favorite(m))
+        self.assertEqual(config.get_model_last_used(m), "")
+
 
 class TestFormattingAndHardware(unittest.TestCase):
     """Test formatting helpers, VRAM estimator, Modelfile parameter parser, and GPU probe."""
@@ -363,17 +386,66 @@ class TestOllamaClientAndManager(unittest.TestCase):
         ]
 
         manager = ModelManager(client=mock_client)
-        models = manager.refresh_models()
+        with (
+            patch("ollama_gui.utils.config.record_models_used") as mock_rec,
+            patch("ollama_gui.utils.config.get_favorites", return_value=["mock:latest"]),
+            patch(
+                "ollama_gui.utils.config.get_all_last_used",
+                return_value={"mock:latest": "2026-12-13T10:00:00+00:00"},
+            ),
+        ):
+            models = manager.refresh_models()
 
+        mock_rec.assert_called_once_with(["mock:latest"], min_interval_seconds=60)
         self.assertEqual(len(models), 1)
         model = models[0]
         self.assertEqual(model.name, "mock:latest")
         self.assertTrue(model.is_running)
+        self.assertTrue(model.is_favorite)
+        self.assertEqual(model.last_used_at, "2026-12-13T10:00:00+00:00")
         self.assertEqual(model.active_context_length, 65536)
         self.assertEqual(model.max_context_length, 131072)
         self.assertEqual(model.parameter_size, "8B")
         self.assertEqual(model.processor, "100% GPU")
         self.assertIn("tools", model.capabilities)
+
+    def test_models_view_sorting_favorites_and_last_used(self) -> None:
+        from ollama_gui.views.models_view import ModelsView
+
+        dummy = MagicMock()
+        m_never = LocalModel("alpha:q4", 100, "100 B", "a", "2026-10-01T00:00:00Z", is_favorite=False, last_used_at="")
+        m_old = LocalModel(
+            "bravo:q4",
+            100,
+            "100 B",
+            "b",
+            "2026-10-01T00:00:00Z",
+            is_favorite=True,
+            last_used_at="2026-12-01T12:00:00+00:00",
+        )
+        m_recent = LocalModel(
+            "charlie:q4",
+            100,
+            "100 B",
+            "c",
+            "2026-10-01T00:00:00Z",
+            is_running=True,
+            is_favorite=False,
+            last_used_at="2026-12-13T12:00:00+00:00",
+        )
+        items = [m_never, m_old, m_recent]
+
+        dummy._sort_var.get.return_value = "Favorites First"
+        self.assertEqual([m.name for m in ModelsView._sort_models(dummy, items)], ["bravo:q4", "charlie:q4", "alpha:q4"])
+
+        dummy._sort_var.get.return_value = "Last Used (Recent)"
+        self.assertEqual([m.name for m in ModelsView._sort_models(dummy, items)], ["charlie:q4", "bravo:q4", "alpha:q4"])
+
+        dummy._sort_var.get.return_value = "Least Used (Stale)"
+        self.assertEqual([m.name for m in ModelsView._sort_models(dummy, items)], ["alpha:q4", "bravo:q4", "charlie:q4"])
+
+        dummy._sort_var.get.return_value = "Running First"
+        self.assertEqual([m.name for m in ModelsView._sort_models(dummy, items)], ["charlie:q4", "bravo:q4", "alpha:q4"])
 
     def test_get_model_details_and_effort_baking(self) -> None:
         mock_client = MagicMock()

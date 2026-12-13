@@ -8,7 +8,7 @@ import customtkinter as ctk
 
 from ollama_gui.models.data_models import LocalModel
 from ollama_gui.services.model_manager import ModelManager
-from ollama_gui.utils import theme
+from ollama_gui.utils import config, theme
 from ollama_gui.utils.threading_utils import run_in_thread
 from ollama_gui.views.components.confirmation_dialog import ConfirmationDialog
 from ollama_gui.views.components.launch_dialog import LaunchDialog
@@ -28,13 +28,22 @@ class ModelsView(ctk.CTkFrame):
     TEXT_DIM = theme.TEXT_DIM
     BLUE = theme.BLUE
 
-    SORT_OPTIONS = ["Running First", "Name", "Size (Largest)", "Modified (Newest)"]
+    SORT_OPTIONS = [
+        "Running First",
+        "Favorites First",
+        "Last Used (Recent)",
+        "Least Used (Stale)",
+        "Name",
+        "Size (Largest)",
+        "Modified (Newest)",
+    ]
 
     def __init__(self, master, app: "OllamaGUI", **kwargs) -> None:
         super().__init__(master, fg_color=self.BG, **kwargs)
         self._app = app
         self._models: list[LocalModel] = []
         self._filter_text = ""
+        self._favorites_only = False
         self._load_error: str | None = None
         self._loading = False
         self._build()
@@ -93,12 +102,30 @@ class ModelsView(ctk.CTkFrame):
         right_ctrls = ctk.CTkFrame(top, fg_color="transparent")
         right_ctrls.grid(row=0, column=2, sticky="e")
 
-        self._sort_var = ctk.StringVar(value="Running First")
+        self._fav_filter_btn = ctk.CTkButton(
+            right_ctrls,
+            text="☆ Favorites",
+            width=102,
+            height=36,
+            corner_radius=8,
+            fg_color=theme.CARD_BG,
+            hover_color=theme.SURFACE_HOVER,
+            border_width=1,
+            border_color=theme.BORDER,
+            text_color=self.TEXT_DIM,
+            font=ctk.CTkFont(size=12),
+            command=self._toggle_favorites_filter,
+        )
+        self._fav_filter_btn.pack(side="left", padx=(0, 6))
+
+        saved_sort = config.get("models_sort_order")
+        initial_sort = saved_sort if saved_sort in self.SORT_OPTIONS else "Running First"
+        self._sort_var = ctk.StringVar(value=initial_sort)
         ctk.CTkOptionMenu(
             right_ctrls,
             variable=self._sort_var,
             values=self.SORT_OPTIONS,
-            width=140,
+            width=165,
             height=36,
             corner_radius=8,
             fg_color=theme.CARD_BG,
@@ -106,7 +133,7 @@ class ModelsView(ctk.CTkFrame):
             button_hover_color=theme.SURFACE_HOVER,
             text_color=self.TEXT,
             font=ctk.CTkFont(size=12),
-            command=lambda _: self._apply_filter(),
+            command=self._on_sort_changed,
         ).pack(side="left", padx=(0, 6))
 
         ctk.CTkButton(
@@ -219,8 +246,44 @@ class ModelsView(ctk.CTkFrame):
         self._models = []
         self._apply_filter()
 
+    def _on_sort_changed(self, value: str) -> None:
+        config.save({"models_sort_order": value})
+        self._apply_filter()
+
+    def _toggle_favorites_filter(self) -> None:
+        self._favorites_only = not self._favorites_only
+        if self._favorites_only:
+            self._fav_filter_btn.configure(
+                text="★ Favorites",
+                fg_color=theme.SURFACE,
+                border_color=theme.AMBER,
+                text_color=theme.AMBER,
+            )
+        else:
+            self._fav_filter_btn.configure(
+                text="☆ Favorites",
+                fg_color=theme.CARD_BG,
+                border_color=theme.BORDER,
+                text_color=self.TEXT_DIM,
+            )
+        self._apply_filter()
+
+    def _toggle_favorite(self, name: str) -> None:
+        new_state = config.toggle_favorite(name)
+        for m in self._models:
+            if m.name == name:
+                m.is_favorite = new_state
+        self._apply_filter()
+
     def _sort_models(self, items: list[LocalModel]) -> list[LocalModel]:
         mode = self._sort_var.get()
+        if mode == "Favorites First":
+            return sorted(items, key=lambda m: (not m.is_favorite, not m.is_running, (m.nickname or m.name).lower()))
+        if mode == "Last Used (Recent)":
+            by_name = sorted(items, key=lambda m: (m.nickname or m.name).lower())
+            return sorted(by_name, key=lambda m: (bool(m.last_used_at), m.last_used_at or ""), reverse=True)
+        if mode == "Least Used (Stale)":
+            return sorted(items, key=lambda m: (bool(m.last_used_at), m.last_used_at or "", (m.nickname or m.name).lower()))
         if mode == "Name":
             return sorted(items, key=lambda m: (m.nickname or m.name).lower())
         if mode == "Size (Largest)":
@@ -228,7 +291,7 @@ class ModelsView(ctk.CTkFrame):
         if mode == "Modified (Newest)":
             return sorted(items, key=lambda m: m.modified_at or "", reverse=True)
         # Running First
-        return sorted(items, key=lambda m: (not m.is_running, (m.nickname or m.name).lower()))
+        return sorted(items, key=lambda m: (not m.is_running, not m.is_favorite, (m.nickname or m.name).lower()))
 
     def _apply_filter(self) -> None:
         self._filter_text = self._search_var.get().lower().strip()
@@ -284,10 +347,21 @@ class ModelsView(ctk.CTkFrame):
             if self._filter_text
             else list(self._models)
         )
+        if self._favorites_only:
+            filtered = [m for m in filtered if m.is_favorite]
         filtered = self._sort_models(filtered)
 
         if not filtered:
-            msg = "No matching models found." if self._filter_text else "No models installed. Pull one to get started!"
+            if self._favorites_only:
+                msg = (
+                    "No matching favorite models found."
+                    if self._filter_text
+                    else "No favorite models yet. Click ☆ on any model to star it!"
+                )
+            elif self._filter_text:
+                msg = "No matching models found."
+            else:
+                msg = "No models installed. Pull one to get started!"
             ctk.CTkLabel(
                 self._scroll,
                 text=msg,
@@ -307,6 +381,7 @@ class ModelsView(ctk.CTkFrame):
                 on_stop=self._stop_model,
                 on_edit_nickname=self._open_nickname_dialog,
                 on_fork=self._open_fork_dialog,
+                on_toggle_favorite=self._toggle_favorite,
             )
             card.pack(fill="x", pady=4, padx=4)
 
