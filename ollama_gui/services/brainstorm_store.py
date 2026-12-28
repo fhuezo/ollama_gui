@@ -1,0 +1,499 @@
+"""Local project discovery, file scanning, and persistent conversation threads for Brainstorm."""
+
+from __future__ import annotations
+
+import json
+import os
+import threading
+import uuid
+from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+BRAINSTORM_THREADS_FILE = Path.home() / ".ollama_gui" / "brainstorm" / "threads.json"
+
+_IGNORED_DIRS = {
+    ".git",
+    "node_modules",
+    "venv",
+    ".venv",
+    "__pycache__",
+    "dist",
+    "build",
+    ".godot",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    ".idea",
+    ".vscode",
+    "target",
+    "bin",
+    "obj",
+}
+
+_BINARY_EXTS = {
+    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".ico", ".svg", ".psd",
+    ".exe", ".dll", ".so", ".dylib", ".pyd", ".pyc", ".pyo", ".o", ".a", ".lib",
+    ".gguf", ".onnx", ".bin", ".safetensors", ".ckpt", ".pt", ".pth", ".qvp",
+    ".wav", ".mp3", ".ogg", ".flac", ".m4a", ".mp4", ".webm", ".mov", ".avi",
+    ".zip", ".tar", ".gz", ".7z", ".rar", ".pdf", ".ttf", ".otf", ".woff", ".woff2",
+    ".db", ".sqlite", ".sqlite3", ".lock",
+}
+
+_PRIORITY_DOCS = [
+    "AGENTS.md",
+    "CLAUDE.md",
+    "README.md",
+    "ARCHITECTURE.md",
+    "DESIGN.md",
+    "pyproject.toml",
+    "package.json",
+    "project.godot",
+    "Cargo.toml",
+]
+
+
+@dataclass
+class ProjectEntry:
+    """Represents a local folder/repository shown in the Brainstorm navigator."""
+
+    name: str
+    path: str
+    icon: str = "📁"
+    git_branch: str = ""
+    pinned: bool = False
+
+
+@dataclass
+class BrainstormThread:
+    """Persistent conversation thread scoped to a project (or General)."""
+
+    id: str
+    project_path: str = ""
+    title: str = "New Brainstorm"
+    created_at: str = ""
+    updated_at: str = ""
+    pinned: bool = False
+    model: str = ""
+    pinned_files: list[str] = field(default_factory=list)
+    messages: list[dict[str, Any]] = field(default_factory=list)
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _norm_path(path_str: str) -> str:
+    raw = (path_str or "").strip()
+    if not raw:
+        return ""
+    try:
+        return os.path.normcase(str(Path(raw).expanduser().resolve()))
+    except OSError:
+        return os.path.normcase(raw)
+
+
+def detect_project_icon(path: Path) -> str:
+    """Pick a concise icon matching the project's primary stack."""
+    try:
+        if (path / "project.godot").exists():
+            return "🎮"
+        if (path / "pyproject.toml").exists() or (path / "requirements.txt").exists() or (path / "setup.py").exists():
+            return "🐍"
+        if (path / "package.json").exists():
+            return "📦"
+        if (path / "Cargo.toml").exists():
+            return "🦀"
+    except OSError:
+        pass
+    return "📁"
+
+
+def detect_git_branch(path: Path) -> str:
+    """Read the current Git branch (or short detached SHA) without spawning a subprocess."""
+    head_file = path / ".git" / "HEAD"
+    try:
+        if not head_file.is_file():
+            return ""
+        content = head_file.read_text(encoding="utf-8", errors="ignore").strip()
+        if content.startswith("ref: refs/heads/"):
+            return content[len("ref: refs/heads/") :].strip()
+        if content.startswith("ref: "):
+            return content.rsplit("/", 1)[-1].strip()
+        if len(content) >= 7:
+            return content[:7]
+    except OSError:
+        return ""
+    return ""
+
+
+def discover_default_workspace_roots(existing_project_dir: str = "") -> list[str]:
+    """Find common local developer project roots that contain at least one subfolder."""
+    candidates: list[Path] = [
+        Path.home() / "Projects",
+        Path.home() / "DevProjects",
+        Path.home() / "Documents" / "Projects",
+        Path(r"C:\DevProjects"),
+        Path(r"D:\DevProjects"),
+        Path(r"G:\DevProjects"),
+    ]
+    if existing_project_dir:
+        p = Path(existing_project_dir)
+        if p.exists() and p.is_dir():
+            candidates.insert(0, p.parent)
+
+    roots: list[str] = []
+    seen: set[str] = set()
+    for cand in candidates:
+        try:
+            if not cand.exists() or not cand.is_dir():
+                continue
+            key = _norm_path(str(cand))
+            if key in seen:
+                continue
+            has_sub = any(
+                child.is_dir() and not child.name.startswith(".") and child.name not in _IGNORED_DIRS
+                for child in cand.iterdir()
+            )
+            if has_sub:
+                seen.add(key)
+                roots.append(str(cand))
+        except OSError:
+            continue
+    return roots
+
+
+def list_projects(workspace_roots: list[str], pinned_projects: list[str]) -> list[ProjectEntry]:
+    """Merge pinned folders and subdirectories of workspace roots into a deduplicated sorted list."""
+    pinned_keys = {_norm_path(p) for p in pinned_projects if p and p.strip()}
+    entries: dict[str, ProjectEntry] = {}
+
+    def _add(p: Path, is_pinned: bool) -> None:
+        if not p.exists() or not p.is_dir():
+            return
+        key = _norm_path(str(p))
+        if key in entries:
+            if is_pinned:
+                entries[key].pinned = True
+            return
+        entries[key] = ProjectEntry(
+            name=p.name or str(p),
+            path=str(p),
+            icon=detect_project_icon(p),
+            git_branch=detect_git_branch(p),
+            pinned=is_pinned,
+        )
+
+    for pp in pinned_projects or []:
+        if pp and pp.strip():
+            _add(Path(pp.strip()), True)
+
+    for root_str in workspace_roots or []:
+        if not root_str or not root_str.strip():
+            continue
+        root = Path(root_str.strip())
+        try:
+            if not root.exists() or not root.is_dir():
+                continue
+            for child in root.iterdir():
+                if not child.is_dir():
+                    continue
+                if child.name.startswith(".") or child.name in _IGNORED_DIRS:
+                    continue
+                key = _norm_path(str(child))
+                _add(child, key in pinned_keys)
+        except OSError:
+            continue
+
+    return sorted(entries.values(), key=lambda e: (not e.pinned, e.name.lower()))
+
+
+def list_project_files(project_path: str, max_files: int = 400, max_depth: int = 4) -> list[str]:
+    """Return sorted relative POSIX paths for readable text/code files inside *project_path*."""
+    root_str = (project_path or "").strip()
+    if not root_str:
+        return []
+    root = Path(root_str)
+    if not root.exists() or not root.is_dir():
+        return []
+
+    results: list[str] = []
+    try:
+        for dirpath, dirnames, filenames in os.walk(root):
+            dp = Path(dirpath)
+            rel_dir = dp.relative_to(root)
+            depth = 0 if str(rel_dir) == "." else len(rel_dir.parts)
+            if depth >= max_depth:
+                dirnames[:] = []
+            else:
+                dirnames[:] = sorted(
+                    d for d in dirnames if d not in _IGNORED_DIRS and not d.startswith(".")
+                )
+            for fn in sorted(filenames):
+                if fn.startswith(".") and fn not in (".env.example", ".gitignore"):
+                    continue
+                ext = Path(fn).suffix.lower()
+                if ext in _BINARY_EXTS:
+                    continue
+                rel = (dp / fn).relative_to(root).as_posix()
+                results.append(rel)
+                if len(results) >= max_files:
+                    return sorted(results, key=str.lower)
+    except OSError:
+        pass
+    return sorted(results, key=str.lower)
+
+
+def default_pinned_files(project_path: str) -> list[str]:
+    """Return relative paths of priority project docs that exist inside *project_path*."""
+    root_str = (project_path or "").strip()
+    if not root_str:
+        return []
+    root = Path(root_str)
+    if not root.exists() or not root.is_dir():
+        return []
+    found: list[str] = []
+    for name in _PRIORITY_DOCS:
+        candidate = root / name
+        if candidate.is_file():
+            found.append(name)
+    return found
+
+
+def build_context_from_project(
+    project_path: str,
+    pinned_files: list[str] | None = None,
+    max_chars: int = 24000,
+) -> tuple[str, list[str]]:
+    """Build a compact Markdown snapshot containing the project tree and selected file contents."""
+    sections: list[str] = []
+    included: list[str] = []
+    used_chars = 0
+
+    def _append(label: str, body: str) -> bool:
+        nonlocal used_chars
+        if not body or used_chars >= max_chars:
+            return False
+        budget = max_chars - used_chars
+        block = f"### {label}\n{body.strip()}\n"
+        if len(block) > budget:
+            if budget < 200:
+                return False
+            trimmed = body.strip()[: max(0, budget - len(f"### {label}\n\n... (truncated)"))]
+            block = f"### {label}\n{trimmed}\n... (truncated)\n"
+        sections.append(block)
+        included.append(label)
+        used_chars += len(block)
+        return True
+
+    root_str = (project_path or "").strip()
+    root = Path(root_str) if root_str else None
+    if root and root.exists() and root.is_dir():
+        tree_lines: list[str] = []
+        try:
+            entries = sorted(root.iterdir(), key=lambda p: (not p.is_dir(), p.name.lower()))
+            for entry in entries[:60]:
+                if entry.name in _IGNORED_DIRS:
+                    continue
+                if entry.is_dir():
+                    tree_lines.append(f"- {entry.name}/")
+                    try:
+                        sub_entries = sorted(entry.iterdir(), key=lambda p: (not p.is_dir(), p.name.lower()))
+                        for sub in sub_entries[:25]:
+                            if sub.name in _IGNORED_DIRS:
+                                continue
+                            tree_lines.append(f"  - {sub.name}{'/' if sub.is_dir() else ''}")
+                    except OSError:
+                        pass
+                else:
+                    tree_lines.append(f"- {entry.name}")
+        except OSError:
+            pass
+        if tree_lines:
+            _append(f"Project Tree ({root.name})", "\n".join(tree_lines))
+
+    for fp in pinned_files or []:
+        if not fp:
+            continue
+        p = Path(fp)
+        if not p.is_absolute() and root:
+            p = root / fp
+            label = fp.replace("\\", "/")
+        else:
+            label = p.name
+        try:
+            if not p.exists() or not p.is_file():
+                continue
+            text = p.read_text(encoding="utf-8", errors="ignore")
+            _append(label, text)
+        except OSError:
+            continue
+
+    return ("\n".join(sections).strip(), included)
+
+
+def auto_title_from_text(text: str, max_len: int = 44) -> str:
+    """Derive a clean short thread title from the first user prompt."""
+    clean = " ".join((text or "").strip().split())
+    if not clean:
+        return "New Brainstorm"
+    if len(clean) <= max_len:
+        return clean
+    return clean[: max_len - 1].rstrip() + "…"
+
+
+class BrainstormStore:
+    """JSON-backed persistence for Brainstorm conversation threads."""
+
+    def __init__(self, store_file: Path | None = None) -> None:
+        self._file = store_file
+        self._lock = threading.Lock()
+        self._threads: list[BrainstormThread] | None = None
+
+    @property
+    def file_path(self) -> Path:
+        return self._file if self._file is not None else BRAINSTORM_THREADS_FILE
+
+    def load_threads(self) -> list[BrainstormThread]:
+        with self._lock:
+            if self._threads is not None:
+                return list(self._threads)
+            path = self.file_path
+            if path.exists():
+                try:
+                    raw = json.loads(path.read_text(encoding="utf-8"))
+                except (json.JSONDecodeError, OSError):
+                    raw = []
+            else:
+                raw = []
+            loaded: list[BrainstormThread] = []
+            if isinstance(raw, list):
+                for item in raw:
+                    if not isinstance(item, dict) or not item.get("id"):
+                        continue
+                    loaded.append(
+                        BrainstormThread(
+                            id=str(item["id"]),
+                            project_path=str(item.get("project_path", "")),
+                            title=str(item.get("title", "New Brainstorm")),
+                            created_at=str(item.get("created_at", "")),
+                            updated_at=str(item.get("updated_at", "")),
+                            pinned=bool(item.get("pinned", False)),
+                            model=str(item.get("model", "")),
+                            pinned_files=[str(x) for x in (item.get("pinned_files") or []) if x],
+                            messages=[m for m in (item.get("messages") or []) if isinstance(m, dict)],
+                        )
+                    )
+            self._threads = loaded
+            return list(loaded)
+
+    def save_threads(self) -> None:
+        with self._lock:
+            if self._threads is None:
+                self._threads = []
+            path = self.file_path
+            path.parent.mkdir(parents=True, exist_ok=True)
+            data = [asdict(t) for t in self._threads]
+            path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+
+    def list_threads(
+        self,
+        project_path: str | None = None,
+        query: str = "",
+    ) -> list[BrainstormThread]:
+        threads = self.load_threads()
+        if project_path is not None:
+            target = _norm_path(project_path)
+            threads = [t for t in threads if _norm_path(t.project_path) == target]
+        q = (query or "").strip().lower()
+        if q:
+            matched: list[BrainstormThread] = []
+            for t in threads:
+                if q in t.title.lower():
+                    matched.append(t)
+                    continue
+                if any(q in str(m.get("content", "")).lower() for m in t.messages):
+                    matched.append(t)
+            threads = matched
+        return sorted(threads, key=lambda t: (t.pinned, t.updated_at or t.created_at), reverse=True)
+
+    def get_thread(self, thread_id: str) -> BrainstormThread | None:
+        if not thread_id:
+            return None
+        for t in self.load_threads():
+            if t.id == thread_id:
+                return t
+        return None
+
+    def create_thread(
+        self,
+        project_path: str = "",
+        title: str = "New Brainstorm",
+        model: str = "",
+        pinned_files: list[str] | None = None,
+    ) -> BrainstormThread:
+        now = _now_iso()
+        files = list(pinned_files) if pinned_files is not None else default_pinned_files(project_path)
+        thread = BrainstormThread(
+            id=uuid.uuid4().hex[:12],
+            project_path=project_path,
+            title=title.strip() or "New Brainstorm",
+            created_at=now,
+            updated_at=now,
+            pinned=False,
+            model=model,
+            pinned_files=files,
+            messages=[],
+        )
+        self.load_threads()
+        with self._lock:
+            assert self._threads is not None
+            self._threads.append(thread)
+        self.save_threads()
+        return thread
+
+    def update_thread(self, thread_id: str, **fields: Any) -> BrainstormThread | None:
+        self.load_threads()
+        target: BrainstormThread | None = None
+        with self._lock:
+            assert self._threads is not None
+            for t in self._threads:
+                if t.id == thread_id:
+                    target = t
+                    break
+            if target is None:
+                return None
+            touch_updated = False
+            for k, v in fields.items():
+                if not hasattr(target, k):
+                    continue
+                setattr(target, k, v)
+                if k in ("messages", "title", "pinned_files", "model"):
+                    touch_updated = True
+            if "messages" in fields and target.title == "New Brainstorm":
+                first_user = next(
+                    (str(m.get("content", "")) for m in target.messages if m.get("role") == "user" and m.get("content")),
+                    "",
+                )
+                if first_user:
+                    target.title = auto_title_from_text(first_user)
+            if touch_updated and "updated_at" not in fields:
+                target.updated_at = _now_iso()
+        self.save_threads()
+        return target
+
+    def toggle_pin_thread(self, thread_id: str) -> bool:
+        t = self.get_thread(thread_id)
+        if t is None:
+            return False
+        new_state = not t.pinned
+        self.update_thread(thread_id, pinned=new_state)
+        return new_state
+
+    def delete_thread(self, thread_id: str) -> None:
+        self.load_threads()
+        with self._lock:
+            assert self._threads is not None
+            self._threads = [t for t in self._threads if t.id != thread_id]
+        self.save_threads()

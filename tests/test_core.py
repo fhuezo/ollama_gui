@@ -535,9 +535,12 @@ class TestHeadlessGUISmoke(unittest.TestCase):
         )
 
         with (
+            tempfile.TemporaryDirectory() as tmp_bs_dir,
             patch("ollama_gui.app.StatusMonitor.start", return_value=None),
             patch("ollama_gui.app.StatusMonitor.force_refresh", return_value=None),
             patch("ollama_gui.utils.hotkeys.GlobalHotkeyManager.start", return_value=(False, "Disabled")),
+            patch("ollama_gui.views.brainstorm_view.discover_default_workspace_roots", return_value=[]),
+            patch("ollama_gui.services.brainstorm_store.BRAINSTORM_THREADS_FILE", Path(tmp_bs_dir) / "threads.json"),
             patch("ollama_gui.services.model_manager.ModelManager.refresh_models", return_value=[sample_model]),
             patch(
                 "ollama_gui.services.model_manager.ModelManager.get_model_details",
@@ -589,6 +592,14 @@ class TestHeadlessGUISmoke(unittest.TestCase):
                 for view_name in ("Dashboard", "Models", "Running", "Chat", "Brainstorm", "Benchmark", "Remote", "Settings"):
                     app.navigate(view_name)
                     app.update()
+                bs_view = app._views["Brainstorm"]
+                bs_view._set_nav_tab("Files")
+                app.update()
+                bs_view._toggle_nav_panel()
+                app.update()
+                bs_view._toggle_nav_panel()
+                bs_view._set_nav_tab("Projects")
+                app.update()
                 app.show_model_detail("qwen3:8b")
                 app.update()
 
@@ -780,6 +791,76 @@ class TestBrainstormVoice(unittest.TestCase):
         self.assertIsNone(parse_hotkey("Disabled"))
         self.assertIsNone(parse_hotkey("Space"))
         self.assertIsNone(parse_hotkey("Ctrl+UnknownKey"))
+
+    def test_brainstorm_projects_files_and_store(self) -> None:
+        from ollama_gui.services.brainstorm_store import (
+            BrainstormStore,
+            build_context_from_project,
+            detect_git_branch,
+            detect_project_icon,
+            list_project_files,
+            list_projects,
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            p_godot = root / "my_game"
+            p_godot.mkdir()
+            (p_godot / "project.godot").write_text("[application]", encoding="utf-8")
+            (p_godot / ".git").mkdir()
+            (p_godot / ".git" / "HEAD").write_text("ref: refs/heads/feature/voice\n", encoding="utf-8")
+            (p_godot / "README.md").write_text("# My Game\nAction RPG.", encoding="utf-8")
+            (p_godot / "main.gd").write_text("extends Node\n", encoding="utf-8")
+            (p_godot / "icon.png").write_bytes(b"\x89PNG")
+            (p_godot / "venv").mkdir()
+            (p_godot / "venv" / "skip.py").write_text("x=1", encoding="utf-8")
+
+            p_py = root / "alpha_py"
+            p_py.mkdir()
+            (p_py / "pyproject.toml").write_text("[project]\nname='a'", encoding="utf-8")
+
+            self.assertEqual(detect_project_icon(p_godot), "🎮")
+            self.assertEqual(detect_project_icon(p_py), "🐍")
+            self.assertEqual(detect_git_branch(p_godot), "feature/voice")
+            self.assertEqual(detect_git_branch(p_py), "")
+
+            projs = list_projects([str(root)], pinned_projects=[str(p_godot)])
+            self.assertEqual(len(projs), 2)
+            self.assertEqual(projs[0].name, "my_game")  # pinned first
+            self.assertTrue(projs[0].pinned)
+            self.assertEqual(projs[1].name, "alpha_py")
+
+            files = list_project_files(str(p_godot))
+            self.assertIn("README.md", files)
+            self.assertIn("main.gd", files)
+            self.assertNotIn("icon.png", files)
+            self.assertNotIn("venv/skip.py", files)
+
+            ctx_md, labels = build_context_from_project(str(p_godot), ["README.md", "main.gd"], max_chars=2000)
+            self.assertIn("README.md", labels)
+            self.assertIn("main.gd", labels)
+            self.assertIn("Action RPG.", ctx_md)
+
+            store_file = root / "threads.json"
+            store = BrainstormStore(store_file=store_file)
+            t1 = store.create_thread(project_path=str(p_godot), model="gemma4")
+            t2 = store.create_thread(project_path=str(p_godot), model="gemma4")
+            self.assertEqual(t1.title, "New Brainstorm")
+            store.update_thread(t1.id, messages=[{"role": "user", "content": "How should I design the inventory UI?"}])
+            self.assertTrue(store.get_thread(t1.id).title.startswith("How should I design"))
+
+            store.toggle_pin_thread(t2.id)
+            ordered = store.list_threads(project_path=str(p_godot))
+            self.assertEqual(ordered[0].id, t2.id)  # pinned first
+
+            searched = store.list_threads(project_path=str(p_godot), query="inventory")
+            self.assertEqual([t.id for t in searched], [t1.id])
+
+            # Reload from disk
+            store2 = BrainstormStore(store_file=store_file)
+            self.assertEqual(len(store2.list_threads(project_path=str(p_godot))), 2)
+            store2.delete_thread(t2.id)
+            self.assertEqual(len(store2.list_threads(project_path=str(p_godot))), 1)
 
 
 if __name__ == "__main__":

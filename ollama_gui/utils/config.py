@@ -44,6 +44,11 @@ _DEFAULTS: dict[str, Any] = {
     "brainstorm_output_device": "",
     "brainstorm_project_dir": "",
     "brainstorm_effort": "Off",
+    "brainstorm_workspace_roots": [],
+    "brainstorm_pinned_projects": [],
+    "brainstorm_active_project": "",
+    "brainstorm_active_thread_id": "",
+    "brainstorm_roots_initialized": False,
 }
 
 _lock = threading.Lock()
@@ -93,6 +98,19 @@ def load() -> dict[str, Any]:
             }
         if not isinstance(_config.get("models_sort_order"), str) or not _config["models_sort_order"]:
             _config["models_sort_order"] = "Running First"
+        if "brainstorm_workspace_roots" not in _config or not isinstance(_config["brainstorm_workspace_roots"], list):
+            _config["brainstorm_workspace_roots"] = []
+        else:
+            _config["brainstorm_workspace_roots"] = [str(x) for x in _config["brainstorm_workspace_roots"] if x]
+        if "brainstorm_pinned_projects" not in _config or not isinstance(_config["brainstorm_pinned_projects"], list):
+            _config["brainstorm_pinned_projects"] = []
+        else:
+            _config["brainstorm_pinned_projects"] = [str(x) for x in _config["brainstorm_pinned_projects"] if x]
+        if not isinstance(_config.get("brainstorm_active_project"), str):
+            _config["brainstorm_active_project"] = ""
+        if not isinstance(_config.get("brainstorm_active_thread_id"), str):
+            _config["brainstorm_active_thread_id"] = ""
+        _config["brainstorm_roots_initialized"] = bool(_config.get("brainstorm_roots_initialized", False))
         return _config.copy()
 
 
