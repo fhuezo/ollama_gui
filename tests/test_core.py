@@ -111,6 +111,15 @@ class TestConfig(unittest.TestCase):
         self.assertFalse(config.is_favorite(m))
         self.assertEqual(config.get_model_last_used(m), "")
 
+    def test_brainstorm_defaults_and_persistence(self) -> None:
+        self.assertEqual(config.get("brainstorm_whisper_model"), "small.en")
+        self.assertEqual(config.get("brainstorm_kokoro_voice"), "af_heart")
+        self.assertEqual(config.get("brainstorm_hotkey"), "Ctrl+Alt+Space")
+        self.assertEqual(config.get("brainstorm_effort"), "Off")
+        config.save({"brainstorm_whisper_model": "base.en", "brainstorm_speed": 1.2})
+        self.assertEqual(config.get("brainstorm_whisper_model"), "base.en")
+        self.assertEqual(config.get("brainstorm_speed"), 1.2)
+
 
 class TestFormattingAndHardware(unittest.TestCase):
     """Test formatting helpers, VRAM estimator, Modelfile parameter parser, and GPU probe."""
@@ -528,6 +537,7 @@ class TestHeadlessGUISmoke(unittest.TestCase):
         with (
             patch("ollama_gui.app.StatusMonitor.start", return_value=None),
             patch("ollama_gui.app.StatusMonitor.force_refresh", return_value=None),
+            patch("ollama_gui.utils.hotkeys.GlobalHotkeyManager.start", return_value=(False, "Disabled")),
             patch("ollama_gui.services.model_manager.ModelManager.refresh_models", return_value=[sample_model]),
             patch(
                 "ollama_gui.services.model_manager.ModelManager.get_model_details",
@@ -576,7 +586,7 @@ class TestHeadlessGUISmoke(unittest.TestCase):
                     self.assertLess(tip.tip_window.winfo_x(), 0)
                     tip._hide()
 
-                for view_name in ("Dashboard", "Models", "Running", "Chat", "Benchmark", "Remote", "Settings"):
+                for view_name in ("Dashboard", "Models", "Running", "Chat", "Brainstorm", "Benchmark", "Remote", "Settings"):
                     app.navigate(view_name)
                     app.update()
                 app.show_model_detail("qwen3:8b")
@@ -707,6 +717,69 @@ class TestAPIProxy(unittest.TestCase):
             proxy.stop()
             upstream.shutdown()
             upstream.server_close()
+
+
+class TestBrainstormVoice(unittest.TestCase):
+    """Tests for SentenceSplitter, project context loader, and hotkey parser."""
+
+    def test_sentence_splitter_markdown_and_code_fences(self) -> None:
+        from ollama_gui.services.voice_engine import SentenceSplitter
+
+        sp = SentenceSplitter()
+        out: list[str] = []
+        chunks = [
+            "Check **app.py** and pi = 3.",
+            "14 in [docs](https://example.com). Here is `code`:\n``",
+            "`python\nprint('should skip')\n`",
+            "``\nDone! Next step",
+        ]
+        for ch in chunks:
+            out.extend(sp.feed(ch))
+        out.extend(sp.flush())
+
+        joined = " | ".join(out)
+        self.assertIn("Check app.py and pi = 3.14 in docs.", out[0])
+        self.assertNotIn("should skip", joined)
+        self.assertNotIn("print", joined)
+        self.assertNotIn("**", joined)
+        self.assertNotIn("https://", joined)
+        self.assertTrue(any("Done!" in s for s in out))
+        self.assertEqual(out[-1], "Next step")
+
+    def test_load_project_context(self) -> None:
+        from ollama_gui.services.voice_engine import load_project_context
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "README.md").write_text("# Demo\nHello project.", encoding="utf-8")
+            (root / "AGENTS.md").write_text("Use pytest.", encoding="utf-8")
+            (root / ".git").mkdir()
+            (root / ".git" / "config").write_text("ignored", encoding="utf-8")
+            (root / "venv").mkdir()
+            (root / "venv" / "secret.py").write_text("ignored", encoding="utf-8")
+            extra = root / "extra.txt"
+            extra.write_text("Extra detail.", encoding="utf-8")
+
+            md, labels = load_project_context(str(root), extra_files=[str(extra)], max_chars=2000)
+            self.assertIn("README.md", labels)
+            self.assertIn("AGENTS.md", labels)
+            self.assertIn("extra.txt", labels)
+            self.assertNotIn(".git", md)
+            self.assertNotIn("venv", md)
+            self.assertIn("Hello project.", md)
+
+            md_small, _ = load_project_context(str(root), max_chars=300)
+            self.assertLessEqual(len(md_small), 350)
+
+    def test_parse_hotkey(self) -> None:
+        from ollama_gui.utils.hotkeys import MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, parse_hotkey
+
+        parsed = parse_hotkey("Ctrl+Alt+Space")
+        self.assertEqual(parsed, (MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 0x20))
+        self.assertEqual(parse_hotkey("Alt+F9"), (MOD_ALT | MOD_NOREPEAT, 0x78))
+        self.assertIsNone(parse_hotkey("Disabled"))
+        self.assertIsNone(parse_hotkey("Space"))
+        self.assertIsNone(parse_hotkey("Ctrl+UnknownKey"))
 
 
 if __name__ == "__main__":

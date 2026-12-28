@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ollama-gui"
-version = "1.2.0"
+version = "1.3.0"
 description = "Developer-focused desktop studio for managing local Ollama models, context windows, custom variants, profiles, and IDE workflows"
 readme = "README.md"
 requires-python = ">= 3.10"
@@ -21,6 +21,12 @@ Repository = "https://github.com/fhuezo/ollama_gui"
 Issues = "https://github.com/fhuezo/ollama_gui/issues"
 
 [project.optional-dependencies]
+voice = [
+    "sounddevice >= 0.5",
+    "numpy >= 1.26",
+    "faster-whisper >= 1.1",
+    "kokoro-onnx >= 0.4",
+]
 dev = [
     "pytest",
     "mypy",

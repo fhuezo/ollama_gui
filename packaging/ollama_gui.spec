@@ -2,7 +2,7 @@
 """PyInstaller spec for building the Windows distribution of Ollama GUI."""
 
 from pathlib import Path
-from PyInstaller.utils.hooks import collect_data_files
+from PyInstaller.utils.hooks import collect_all, collect_data_files, collect_dynamic_libs
 
 ROOT = Path(SPECPATH).resolve().parent
 ENTRY = str(ROOT / "ollama_gui" / "app.py")
@@ -10,13 +10,41 @@ ICON = str(ROOT / "ollama_gui" / "assets" / "app_icon.ico")
 
 datas = collect_data_files("customtkinter")
 datas += [(str(ROOT / "ollama_gui" / "assets"), "ollama_gui/assets")]
+binaries = []
+hiddenimports = []
+
+for _pkg in (
+    "sounddevice",
+    "_sounddevice_data",
+    "faster_whisper",
+    "ctranslate2",
+    "kokoro_onnx",
+    "onnxruntime",
+    "espeakng_loader",
+    "phonemizer",
+    "tokenizers",
+):
+    try:
+        _d, _b, _h = collect_all(_pkg)
+        datas += _d
+        binaries += _b
+        hiddenimports += _h
+    except Exception:
+        try:
+            datas += collect_data_files(_pkg)
+        except Exception:
+            pass
+        try:
+            binaries += collect_dynamic_libs(_pkg)
+        except Exception:
+            pass
 
 a = Analysis(
     [ENTRY],
     pathex=[str(ROOT)],
-    binaries=[],
+    binaries=binaries,
     datas=datas,
-    hiddenimports=[],
+    hiddenimports=hiddenimports,
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],

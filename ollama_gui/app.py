@@ -17,6 +17,7 @@ from ollama_gui.utils import config, theme
 from ollama_gui.utils.formatting import format_ctx_short
 from ollama_gui.utils.threading_utils import run_in_thread
 from ollama_gui.views.benchmark_view import BenchmarkView
+from ollama_gui.views.brainstorm_view import BrainstormView
 from ollama_gui.views.chat_view import ChatView
 from ollama_gui.views.components.create_model_dialog import CreateModelDialog
 from ollama_gui.views.components.sidebar import Sidebar
@@ -116,6 +117,7 @@ class OllamaGUI(ctk.CTk):
         self._views["ModelDetail"] = ModelDetailView(self._content, app=self)
         self._views["Running"] = RunningView(self._content, app=self)
         self._views["Chat"] = ChatView(self._content, app=self)
+        self._views["Brainstorm"] = BrainstormView(self._content, app=self)
         self._views["Benchmark"] = BenchmarkView(self._content, app=self)
         self._views["Remote"] = RemoteView(self._content, app=self)
         self._views["Settings"] = SettingsView(self._content, app=self)
@@ -161,6 +163,8 @@ class OllamaGUI(ctk.CTk):
                 self._views["Models"].refresh()
             elif target == "Chat":
                 self._views["Chat"].refresh_models()
+            elif target == "Brainstorm":
+                self._views["Brainstorm"].refresh_models()
             elif target == "Benchmark":
                 self._views["Benchmark"].refresh_models()
             elif target == "Remote":
@@ -170,7 +174,7 @@ class OllamaGUI(ctk.CTk):
             elif target == "Dashboard":
                 self._views["Dashboard"].refresh_profiles()
 
-        if view_name in ("Dashboard", "Models", "Running", "Chat", "Benchmark", "Remote", "Settings"):
+        if view_name in ("Dashboard", "Models", "Running", "Chat", "Brainstorm", "Benchmark", "Remote", "Settings"):
             self._sidebar._set_active(view_name)
 
     def show_model_detail(self, name: str) -> None:
@@ -270,6 +274,8 @@ class OllamaGUI(ctk.CTk):
             self._views["Running"].update_status(status)
         if "Chat" in self._views:
             self._views["Chat"].on_status_update(status)
+        if "Brainstorm" in self._views:
+            self._views["Brainstorm"].on_status_update(status)
 
     def _on_proxy_log(self, entry: ProxyLogEntry) -> None:
         """Called from proxy worker thread — marshal log entry to main thread."""
@@ -302,6 +308,8 @@ class OllamaGUI(ctk.CTk):
         """Notify views with raw Tk text tags to refresh colors after appearance change."""
         if "Chat" in self._views:
             self._views["Chat"].apply_theme_tags()
+        if "Brainstorm" in self._views:
+            self._views["Brainstorm"].apply_theme_tags()
         if "Benchmark" in self._views:
             self._views["Benchmark"].apply_theme_tags()
 
@@ -321,6 +329,8 @@ class OllamaGUI(ctk.CTk):
             self._views["Models"].refresh()
         elif self._current_view == "Chat":
             self._views["Chat"].refresh_models()
+        elif self._current_view == "Brainstorm":
+            self._views["Brainstorm"].refresh_models()
         elif self._current_view == "Benchmark":
             self._views["Benchmark"].refresh_models()
 
@@ -337,6 +347,8 @@ class OllamaGUI(ctk.CTk):
                 config.save({"window_width": w, "window_height": h})
         except Exception:
             pass
+        if "Brainstorm" in self._views:
+            self._views["Brainstorm"].shutdown()
         self.api_proxy.stop()
         self.monitor.stop()
         self.destroy()

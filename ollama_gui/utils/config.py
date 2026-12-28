@@ -33,6 +33,17 @@ _DEFAULTS: dict[str, Any] = {
     "model_favorites": [],        # ordered list of favorited model names
     "model_last_used": {},        # model_name -> ISO 8601 UTC timestamp string
     "models_sort_order": "Running First",  # last selected sort option in ModelsView
+    "brainstorm_model": "",
+    "brainstorm_whisper_model": "small.en",
+    "brainstorm_kokoro_voice": "af_heart",
+    "brainstorm_speed": 1.1,
+    "brainstorm_hotkey": "Ctrl+Alt+Space",
+    "brainstorm_vad_threshold": 0.02,
+    "brainstorm_silence_sec": 1.2,
+    "brainstorm_input_device": "",
+    "brainstorm_output_device": "",
+    "brainstorm_project_dir": "",
+    "brainstorm_effort": "Off",
 }
 
 _lock = threading.Lock()
