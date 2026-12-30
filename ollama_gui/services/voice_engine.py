@@ -344,6 +344,69 @@ def load_project_context(
     return ("\n".join(sections).strip(), included)
 
 
+class AdaptiveVAD:
+    """Energy-based Voice Activity Detector with adaptive ambient noise floor."""
+
+    def __init__(self, initial_noise_floor: float = 0.005, max_utterance_sec: float = 25.0) -> None:
+        self.noise_floor: float = max(0.001, min(0.08, float(initial_noise_floor)))
+        self.max_utterance_sec: float = float(max_utterance_sec)
+        self.in_speech: bool = False
+        self.above_sec: float = 0.0
+        self.silence_sec: float = 0.0
+        self.speech_sec: float = 0.0
+
+    def reset(self) -> None:
+        """Reset current utterance tracking while keeping the learned noise floor."""
+        self.in_speech = False
+        self.above_sec = 0.0
+        self.silence_sec = 0.0
+        self.speech_sec = 0.0
+
+    def process_rms(
+        self,
+        rms: float,
+        frame_dur: float,
+        user_threshold: float,
+        silence_limit: float,
+    ) -> str:
+        """Feed one frame's RMS amplitude.
+
+        Returns one of ``'none'``, ``'speech_start'``, ``'speaking'``, or ``'speech_end'``.
+        """
+        u_thresh = max(0.004, float(user_threshold))
+        sil_limit = max(0.4, float(silence_limit))
+        speech_thresh = max(u_thresh, self.noise_floor * 2.4)
+        silence_thresh = max(u_thresh * 0.85, self.noise_floor * 1.5)
+
+        if not self.in_speech:
+            # Slowly adapt ambient noise floor when quiet or steady room noise
+            if rms < speech_thresh:
+                alpha = 0.06 if rms > self.noise_floor else 0.12
+                self.noise_floor = max(0.001, min(0.08, (1.0 - alpha) * self.noise_floor + alpha * rms))
+                self.above_sec = 0.0
+                return "none"
+            self.above_sec += frame_dur
+            if self.above_sec >= 0.12:
+                self.in_speech = True
+                self.silence_sec = 0.0
+                self.speech_sec = self.above_sec
+                return "speech_start"
+            return "none"
+
+        self.speech_sec += frame_dur
+        if self.speech_sec >= self.max_utterance_sec:
+            self.reset()
+            return "speech_end"
+        if rms < silence_thresh:
+            self.silence_sec += frame_dur
+            if self.silence_sec >= sil_limit:
+                self.reset()
+                return "speech_end"
+            return "speaking"
+        self.silence_sec = 0.0
+        return "speaking"
+
+
 class VoiceEngine:
     """Thread-safe CPU-only STT (faster-whisper) and streaming TTS (kokoro-onnx) engine."""
 
@@ -362,6 +425,7 @@ class VoiceEngine:
         self._hf_stream: Any = None
         self._hf_active = False
         self._hf_busy = False
+        self._hf_force_send = threading.Event()
 
         # Streaming TTS state
         self._speech_stop = threading.Event()
@@ -370,7 +434,11 @@ class VoiceEngine:
         self._tts_thread: threading.Thread | None = None
         self._play_thread: threading.Thread | None = None
         self._is_speaking = False
+        self._speech_session_active = False
+        self._speech_session_id = 0
+        self._cooldown_until: float = 0.0
         self._speaking_cb: Callable[[bool], None] | None = None
+        self._session_done_cb: Callable[[], None] | None = None
         self._speech_voice = "af_heart"
         self._speech_speed = 1.1
         self._speech_out_dev: int | None = None
@@ -386,6 +454,10 @@ class VoiceEngine:
     @property
     def is_speaking(self) -> bool:
         return self._is_speaking
+
+    @property
+    def is_speech_session_active(self) -> bool:
+        return self._speech_session_active
 
     def set_busy(self, busy: bool) -> None:
         """Pause hands-free VAD capture while transcribing/generating/speaking."""
@@ -605,6 +677,10 @@ class VoiceEngine:
     # Hands-Free Auto-VAD Loop
     # ------------------------------------------------------------------
 
+    def force_send_hands_free(self) -> None:
+        """Immediately flush the currently buffered hands-free utterance without waiting for silence."""
+        self._hf_force_send.set()
+
     def start_hands_free(
         self,
         device_index: int | None,
@@ -614,18 +690,18 @@ class VoiceEngine:
         on_speech_start: Callable[[], None] | None,
         on_utterance_audio: Callable[[Any], None],
     ) -> None:
-        """Start continuous low-overhead RMS VAD mic monitoring."""
+        """Start continuous low-overhead adaptive RMS VAD mic monitoring."""
         self.stop_hands_free()
         import numpy as np
         import sounddevice as sd
 
         self._hf_active = True
+        self._hf_force_send.clear()
+        vad = AdaptiveVAD()
         state: dict[str, Any] = {
-            "in_speech": False,
             "speech_frames": [],
             "preroll": [],
-            "above_sec": 0.0,
-            "silence_sec": 0.0,
+            "last_level_ts": 0.0,
         }
         sr = 16000
         block = 1024
@@ -634,57 +710,74 @@ class VoiceEngine:
         def _callback(indata, frames, time_info, status) -> None:
             if not self._hf_active:
                 return
-            frame = indata[:, 0].copy()
-            rms = float(np.sqrt(np.mean(frame * frame))) if len(frame) else 0.0
-            if on_level:
-                on_level(min(1.0, rms * 8.0))
+            try:
+                frame = indata[:, 0].copy()
+                rms = float(np.sqrt(np.mean(frame * frame))) if len(frame) else 0.0
+                now = time.monotonic()
+                if on_level and (now - state["last_level_ts"]) >= 0.065:
+                    state["last_level_ts"] = now
+                    on_level(min(1.0, rms * 8.0))
 
-            # Ignore mic input while TTS is speaking, app is thinking, or PTT recording is active
-            if self._hf_busy or self._is_speaking or self._rec_active:
-                state["in_speech"] = False
-                state["speech_frames"] = []
-                state["preroll"] = []
-                state["above_sec"] = 0.0
-                state["silence_sec"] = 0.0
-                return
+                # Ignore mic input while TTS is speaking/draining, app is busy, or during echo tail
+                if (
+                    self._hf_busy
+                    or self._is_speaking
+                    or self._speech_session_active
+                    or self._rec_active
+                    or (now < self._cooldown_until)
+                ):
+                    vad.reset()
+                    state["speech_frames"] = []
+                    state["preroll"] = []
+                    self._hf_force_send.clear()
+                    return
 
-            thresh = max(0.004, float(threshold_getter()))
-            sil_limit = max(0.4, float(silence_getter()))
-
-            if not state["in_speech"]:
-                preroll: list[Any] = state["preroll"]
-                preroll.append(frame)
-                if len(preroll) > 6:
-                    preroll.pop(0)
-                if rms >= thresh:
-                    state["above_sec"] += frame_dur
-                    if state["above_sec"] >= 0.15:
-                        state["in_speech"] = True
-                        state["speech_frames"] = list(preroll)
-                        state["silence_sec"] = 0.0
-                        if on_speech_start:
-                            on_speech_start()
-                else:
-                    state["above_sec"] = 0.0
-            else:
-                state["speech_frames"].append(frame)
-                if rms < thresh:
-                    state["silence_sec"] += frame_dur
-                    if state["silence_sec"] >= sil_limit:
+                if self._hf_force_send.is_set():
+                    self._hf_force_send.clear()
+                    if state["speech_frames"]:
                         audio = np.concatenate(state["speech_frames"], axis=0)
-                        state["in_speech"] = False
+                        vad.reset()
                         state["speech_frames"] = []
                         state["preroll"] = []
-                        state["above_sec"] = 0.0
-                        state["silence_sec"] = 0.0
-                        if len(audio) >= int(sr * 0.35):
+                        if len(audio) >= int(sr * 0.25):
                             threading.Thread(
                                 target=on_utterance_audio,
                                 args=(audio,),
                                 daemon=True,
                             ).start()
-                else:
-                    state["silence_sec"] = 0.0
+                    return
+
+                thresh = float(threshold_getter())
+                sil_limit = float(silence_getter())
+                event = vad.process_rms(rms, frame_dur, thresh, sil_limit)
+
+                if event == "none":
+                    preroll: list[Any] = state["preroll"]
+                    preroll.append(frame)
+                    if len(preroll) > 8:
+                        preroll.pop(0)
+                elif event == "speech_start":
+                    state["speech_frames"] = list(state["preroll"])
+                    state["speech_frames"].append(frame)
+                    state["preroll"] = []
+                    if on_speech_start:
+                        on_speech_start()
+                elif event == "speaking":
+                    state["speech_frames"].append(frame)
+                elif event == "speech_end":
+                    state["speech_frames"].append(frame)
+                    audio = np.concatenate(state["speech_frames"], axis=0)
+                    state["speech_frames"] = []
+                    state["preroll"] = []
+                    if len(audio) >= int(sr * 0.30):
+                        threading.Thread(
+                            target=on_utterance_audio,
+                            args=(audio,),
+                            daemon=True,
+                        ).start()
+            except Exception:
+                # Never allow a callback exception to silently stall PortAudio
+                return
 
         self._hf_stream = sd.InputStream(
             samplerate=sr,
@@ -733,19 +826,24 @@ class VoiceEngine:
         speed: float = 1.1,
         output_device_index: int | None = None,
         on_speaking_change: Callable[[bool], None] | None = None,
+        on_session_done: Callable[[], None] | None = None,
     ) -> None:
         """Start background TTS synthesis + interruptible audio playback workers."""
         self.stop_speaking()
         self._speech_stop.clear()
         self._drain_queue(self._tts_queue)
         self._drain_queue(self._audio_queue)
+        self._speech_session_id += 1
+        sid = self._speech_session_id
+        self._speech_session_active = True
         self._speech_voice = voice
         self._speech_speed = float(speed)
         self._speech_out_dev = output_device_index
         self._speaking_cb = on_speaking_change
+        self._session_done_cb = on_session_done
 
-        self._tts_thread = threading.Thread(target=self._tts_worker, daemon=True, name="kokoro-tts")
-        self._play_thread = threading.Thread(target=self._play_worker, daemon=True, name="kokoro-play")
+        self._tts_thread = threading.Thread(target=self._tts_worker, args=(sid,), daemon=True, name="kokoro-tts")
+        self._play_thread = threading.Thread(target=self._play_worker, args=(sid, on_session_done), daemon=True, name="kokoro-play")
         self._tts_thread.start()
         self._play_thread.start()
 
@@ -762,6 +860,7 @@ class VoiceEngine:
 
     def stop_speaking(self) -> None:
         """Immediately halt TTS synthesis and cut speaker playback (<100 ms)."""
+        self._session_done_cb = None
         self._speech_stop.set()
         self._drain_queue(self._tts_queue)
         self._drain_queue(self._audio_queue)
@@ -770,16 +869,18 @@ class VoiceEngine:
         t_play = self._play_thread
         if t_play and t_play.is_alive() and threading.current_thread() is not t_play:
             t_play.join(timeout=0.5)
+        self._speech_session_active = False
+        self._cooldown_until = 0.0
         self._set_speaking(False)
 
-    def _tts_worker(self) -> None:
+    def _tts_worker(self, session_id: int) -> None:
         try:
-            while not self._speech_stop.is_set():
+            while not self._speech_stop.is_set() and session_id == self._speech_session_id:
                 try:
                     sentence = self._tts_queue.get(timeout=0.2)
                 except queue.Empty:
                     continue
-                if sentence is None or self._speech_stop.is_set():
+                if sentence is None or self._speech_stop.is_set() or session_id != self._speech_session_id:
                     break
                 try:
                     samples, sr = self.synthesize_sentence(
@@ -787,27 +888,35 @@ class VoiceEngine:
                         voice=self._speech_voice,
                         speed=self._speech_speed,
                     )
-                    if not self._speech_stop.is_set() and samples is not None and len(samples) > 0:
+                    if (
+                        not self._speech_stop.is_set()
+                        and session_id == self._speech_session_id
+                        and samples is not None
+                        and len(samples) > 0
+                    ):
                         self._audio_queue.put((samples, sr))
                 except Exception:
                     continue
         finally:
-            self._audio_queue.put(None)
+            if session_id == self._speech_session_id:
+                self._audio_queue.put(None)
 
-    def _play_worker(self) -> None:
-        import numpy as np
-        import sounddevice as sd
-
+    def _play_worker(self, session_id: int, done_cb: Callable[[], None] | None) -> None:
+        had_audio = False
         try:
-            while not self._speech_stop.is_set():
+            while not self._speech_stop.is_set() and session_id == self._speech_session_id:
                 try:
                     item = self._audio_queue.get(timeout=0.2)
                 except queue.Empty:
                     continue
-                if item is None or self._speech_stop.is_set():
+                if item is None or self._speech_stop.is_set() or session_id != self._speech_session_id:
                     break
+                import numpy as np
+                import sounddevice as sd
+
                 samples, sr = item
                 audio = np.asarray(samples, dtype=np.float32).reshape(-1, 1)
+                had_audio = True
                 self._set_speaking(True)
                 chunk_size = max(512, int(sr * 0.08))  # ~80 ms frames for crisp interrupt
                 try:
@@ -818,13 +927,24 @@ class VoiceEngine:
                         device=self._speech_out_dev,
                     ) as out:
                         for offset in range(0, len(audio), chunk_size):
-                            if self._speech_stop.is_set():
+                            if self._speech_stop.is_set() or session_id != self._speech_session_id:
                                 break
                             out.write(audio[offset : offset + chunk_size])
                 except Exception:
                     continue
         finally:
-            self._set_speaking(False)
+            if session_id == self._speech_session_id:
+                if had_audio:
+                    self._cooldown_until = time.monotonic() + 0.30
+                self._speech_session_active = False
+                self._set_speaking(False)
+                cb = done_cb or self._session_done_cb
+                self._session_done_cb = None
+                if cb:
+                    try:
+                        cb()
+                    except Exception:
+                        pass
 
     def shutdown(self) -> None:
         """Cleanly release all audio streams and worker threads."""

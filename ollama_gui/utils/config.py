@@ -39,7 +39,7 @@ _DEFAULTS: dict[str, Any] = {
     "brainstorm_speed": 1.1,
     "brainstorm_hotkey": "Ctrl+Alt+Space",
     "brainstorm_vad_threshold": 0.02,
-    "brainstorm_silence_sec": 1.2,
+    "brainstorm_silence_sec": 0.9,
     "brainstorm_input_device": "",
     "brainstorm_output_device": "",
     "brainstorm_project_dir": "",

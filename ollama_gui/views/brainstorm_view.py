@@ -134,6 +134,10 @@ class BrainstormView(ctk.CTkFrame):
         self._last_stt_sec: float = 0.0
         self._last_meta: dict[str, Any] | None = None
         self._in_thinking_block = False
+        # Plain floats read by PortAudio's C callback thread (never touch Tk widgets from audio thread)
+        self._vad_threshold: float = float(config.get("brainstorm_vad_threshold") or 0.02)
+        self._silence_sec: float = float(config.get("brainstorm_silence_sec") or 0.9)
+        self._hf_hearing_speech: bool = False
 
         self._display_to_model: dict[str, str] = {}
         self._model_to_display: dict[str, str] = {}
@@ -845,9 +849,9 @@ class BrainstormView(ctk.CTkFrame):
             number_of_steps=37,
             width=82,
             height=14,
-            command=lambda v: config.save({"brainstorm_vad_threshold": round(float(v), 4)}),
+            command=self._on_vad_slider_changed,
         )
-        self._vad_slider.set(float(config.get("brainstorm_vad_threshold") or 0.02))
+        self._vad_slider.set(self._vad_threshold)
         self._vad_slider.pack(side="right", padx=(0, 4))
         vad_tip = (
             "Hands-Free VAD Sensitivity\n\n"
@@ -1733,6 +1737,11 @@ class BrainstormView(ctk.CTkFrame):
             speed = 1.1
         config.save({"brainstorm_speed": speed})
 
+    def _on_vad_slider_changed(self, value: float) -> None:
+        val = round(float(value), 4)
+        self._vad_threshold = val
+        config.save({"brainstorm_vad_threshold": val})
+
     def _on_hotkey_changed(self, value: str) -> None:
         config.save({"brainstorm_hotkey": value})
         self._register_hotkey()
@@ -1752,9 +1761,12 @@ class BrainstormView(ctk.CTkFrame):
     def _handle_hotkey_on_ui(self) -> None:
         if not self.winfo_exists():
             return
-        if self._generating or self._voice.is_speaking:
+        if self._generating or self._voice.is_speaking or self._voice.is_speech_session_active:
             self._interrupt_all()
-            self._start_ptt_recording()
+            if not self._hands_free_var.get():
+                self._start_ptt_recording()
+        elif self._hands_free_var.get() and self._hf_hearing_speech:
+            self._voice.force_send_hands_free()
         elif self._voice.is_recording:
             self._stop_ptt_and_send()
         elif not self._transcribing:
@@ -1851,14 +1863,26 @@ class BrainstormView(ctk.CTkFrame):
         if not self.winfo_exists():
             return
         self._state_pill.configure(text=f"● {label}", text_color=color)
-        if self._generating or self._voice.is_speaking:
+        if self._generating or self._voice.is_speaking or self._voice.is_speech_session_active:
             self._talk_btn.configure(text="⏹ Interrupt", fg_color=self.RED, hover_color=theme.RED_HOVER)
-        elif self._voice.is_recording:
-            self._talk_btn.configure(text="⏹ Stop & Send", fg_color=self.AMBER, hover_color="#d97706")
         elif self._transcribing:
             self._talk_btn.configure(text="Transcribing...", fg_color=theme.SURFACE, hover_color=theme.SURFACE_HOVER)
+        elif self._voice.is_recording:
+            self._talk_btn.configure(text="⏹ Stop & Send", fg_color=self.AMBER, hover_color="#d97706")
+        elif self._hands_free_var.get():
+            if self._hf_hearing_speech:
+                self._talk_btn.configure(text="➤ Send Now", fg_color=self.AMBER, hover_color="#d97706")
+            else:
+                self._talk_btn.configure(text="👂 Hands-Free Active", fg_color="#065f46", hover_color="#047857")
         else:
             self._talk_btn.configure(text="🎙 Start Talking", fg_color=self.BLUE, hover_color=theme.BLUE_HOVER)
+
+    def _restore_idle_state(self) -> None:
+        self._hf_hearing_speech = False
+        if self._hands_free_var.get():
+            self._set_state_ui("Ready (Just talk)", self.GREEN)
+        else:
+            self._set_state_ui("Idle", self.TEXT_DIM)
 
     def _on_level(self, level: float) -> None:
         if self.winfo_exists():
@@ -1868,15 +1892,23 @@ class BrainstormView(ctk.CTkFrame):
         if not self._deps_ok:
             self._append_text("❌ Voice dependencies missing. Install with: pip install sounddevice numpy faster-whisper kokoro-onnx\n", "error")
             return
-        if self._generating or self._voice.is_speaking:
+        if self._generating or self._voice.is_speaking or self._voice.is_speech_session_active:
             self._interrupt_all()
             return
         if self._transcribing:
             return
         if self._voice.is_recording:
             self._stop_ptt_and_send()
-        else:
-            self._start_ptt_recording()
+            return
+        if self._hands_free_var.get():
+            if self._hf_hearing_speech:
+                self._voice.force_send_hands_free()
+            else:
+                # Quick toggle off to mute Hands-Free mic
+                self._hands_free_var.set(False)
+                self._on_hands_free_toggled()
+            return
+        self._start_ptt_recording()
 
     def _start_ptt_recording(self) -> None:
         if not self._deps_ok or self._voice.is_recording:
@@ -1946,29 +1978,41 @@ class BrainstormView(ctk.CTkFrame):
     def _start_hands_free(self) -> None:
         dev_idx = self._input_dev_map.get(self._mic_var.get())
         try:
-            self._voice.set_busy(self._generating or self._transcribing or self._voice.is_speaking)
+            self._hf_hearing_speech = False
+            self._voice.set_busy(
+                self._generating or self._transcribing or self._voice.is_speaking or self._voice.is_speech_session_active
+            )
+
+            def _on_speech_start() -> None:
+                self._hf_hearing_speech = True
+                if self.winfo_exists():
+                    self.after(0, lambda: self._set_state_ui("Hearing you...", self.AMBER))
+
             self._voice.start_hands_free(
                 device_index=dev_idx,
-                threshold_getter=lambda: float(self._vad_slider.get()),
-                silence_getter=lambda: float(config.get("brainstorm_silence_sec") or 1.2),
+                threshold_getter=lambda: self._vad_threshold,
+                silence_getter=lambda: self._silence_sec,
                 on_level=self._on_level,
-                on_speech_start=lambda: self.winfo_exists() and self.after(0, lambda: self._set_state_ui("Listening...", self.AMBER)),
+                on_speech_start=_on_speech_start,
                 on_utterance_audio=self._on_hands_free_utterance,
             )
-            self._set_state_ui("Listening (VAD)", self.GREEN)
+            self._set_state_ui("Ready (Just talk)", self.GREEN)
         except Exception as exc:
             self._hands_free_var.set(False)
+            self._hf_hearing_speech = False
             self._append_text(f"❌ Hands-free mic error: {exc}\n", "error")
             self._set_state_ui("Idle", self.TEXT_DIM)
 
     def _stop_hands_free(self) -> None:
+        self._hf_hearing_speech = False
         self._voice.stop_hands_free()
         self._level_bar.set(0.0)
         if not self._generating and not self._transcribing and not self._voice.is_speaking:
             self._set_state_ui("Idle", self.TEXT_DIM)
 
     def _on_hands_free_utterance(self, audio_np: Any) -> None:
-        if self._generating or self._transcribing or self._voice.is_speaking:
+        self._hf_hearing_speech = False
+        if self._generating or self._transcribing or self._voice.is_speaking or self._voice.is_speech_session_active:
             return
         self._voice.set_busy(True)
         self._transcribing = True
@@ -1985,7 +2029,7 @@ class BrainstormView(ctk.CTkFrame):
                     0,
                     lambda msg=err_msg: (
                         self._append_text(f"❌ STT error: {msg}\n", "error"),
-                        self._set_state_ui("Idle", self.TEXT_DIM),
+                        self._restore_idle_state(),
                     ),
                 )
             return
@@ -1994,13 +2038,11 @@ class BrainstormView(ctk.CTkFrame):
 
     def _on_transcript_ready(self, text: str, elapsed: float) -> None:
         self._transcribing = False
+        self._hf_hearing_speech = False
         clean = (text or "").strip()
         if not clean:
             self._voice.set_busy(False)
-            if self._hands_free_var.get():
-                self._set_state_ui("Listening (VAD)", self.GREEN)
-            else:
-                self._set_state_ui("Idle", self.TEXT_DIM)
+            self._restore_idle_state()
             return
         self._last_stt_sec = elapsed
         self._start_turn(clean)
@@ -2081,6 +2123,7 @@ class BrainstormView(ctk.CTkFrame):
                 speed=speed,
                 output_device_index=self._output_dev_map.get(self._spk_var.get()),
                 on_speaking_change=self._on_speaking_changed,
+                on_session_done=self._on_speech_session_done,
             )
 
         api_messages = self._build_api_messages(user_text)
@@ -2188,21 +2231,15 @@ class BrainstormView(ctk.CTkFrame):
                 parts.append(f"{eval_tokens} out")
             self._append_text(f"📊 {' · '.join(parts)}\n\n", "dim")
 
-        if not speak_enabled or not self._voice.is_speaking:
+        if not speak_enabled:
             self._voice.set_busy(False)
-            if self._hands_free_var.get():
-                self._set_state_ui("Listening (VAD)", self.GREEN)
-            else:
-                self._set_state_ui("Idle", self.TEXT_DIM)
+            self._restore_idle_state()
 
     def _turn_error(self, msg: str) -> None:
         self._generating = False
         self._voice.set_busy(False)
         self._append_text(f"\n❌ Error: {msg}\n\n", "error")
-        if self._hands_free_var.get():
-            self._set_state_ui("Listening (VAD)", self.GREEN)
-        else:
-            self._set_state_ui("Idle", self.TEXT_DIM)
+        self._restore_idle_state()
 
     def _on_speaking_changed(self, speaking: bool) -> None:
         def _apply() -> None:
@@ -2211,12 +2248,20 @@ class BrainstormView(ctk.CTkFrame):
             if speaking:
                 self._voice.set_busy(True)
                 self._set_state_ui("Speaking...", self.GREEN)
-            elif not self._generating and not self._transcribing and not self._voice.is_recording:
+            elif not self._generating and not self._transcribing and not self._voice.is_recording and not self._voice.is_speech_session_active:
                 self._voice.set_busy(False)
-                if self._hands_free_var.get():
-                    self._set_state_ui("Listening (VAD)", self.GREEN)
-                else:
-                    self._set_state_ui("Idle", self.TEXT_DIM)
+                self._restore_idle_state()
+
+        if self.winfo_exists():
+            self.after(0, _apply)
+
+    def _on_speech_session_done(self) -> None:
+        def _apply() -> None:
+            if not self.winfo_exists():
+                return
+            if not self._generating and not self._transcribing and not self._voice.is_recording:
+                self._voice.set_busy(False)
+                self._restore_idle_state()
 
         if self.winfo_exists():
             self.after(0, _apply)
@@ -2226,7 +2271,7 @@ class BrainstormView(ctk.CTkFrame):
         self._voice.stop_speaking()
         self._generating = False
         self._voice.set_busy(False)
-        self._set_state_ui("Idle", self.TEXT_DIM)
+        self._restore_idle_state()
 
     # ------------------------------------------------------------------
     # Transcript & Notes Export

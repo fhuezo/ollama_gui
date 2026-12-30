@@ -980,6 +980,36 @@ class TestBrainstormVoice(unittest.TestCase):
             BrainstormView._start_turn(dummy, "Can you hear me?")
         self.assertEqual(dummy._last_meta["eval_count"], 2)
 
+    def test_adaptive_vad_and_empty_speech_session_done(self) -> None:
+        from ollama_gui.services.voice_engine import AdaptiveVAD, VoiceEngine
+
+        vad = AdaptiveVAD(initial_noise_floor=0.005)
+        frame = 0.064
+        # Learn noisy condenser mic ambient floor (~0.018)
+        for _ in range(40):
+            ev = vad.process_rms(0.018, frame, user_threshold=0.02, silence_limit=0.9)
+            self.assertEqual(ev, "none")
+        self.assertGreater(vad.noise_floor, 0.012)
+
+        # User starts speaking loudly (~0.09)
+        events = [vad.process_rms(0.09, frame, user_threshold=0.02, silence_limit=0.9) for _ in range(4)]
+        self.assertIn("speech_start", events)
+        self.assertTrue(vad.in_speech)
+
+        # User stops speaking, returning to noisy 0.018 ambient floor -> must auto-end within ~1.0s
+        end_events = [vad.process_rms(0.018, frame, user_threshold=0.02, silence_limit=0.9) for _ in range(18)]
+        self.assertIn("speech_end", end_events)
+        self.assertFalse(vad.in_speech)
+
+        # Empty speech session (0 sentences) must still invoke on_session_done
+        eng = VoiceEngine()
+        done_ev = threading.Event()
+        eng.begin_speech_session(on_session_done=done_ev.set)
+        self.assertTrue(eng.is_speech_session_active)
+        eng.finish_speech_session()
+        self.assertTrue(done_ev.wait(timeout=2.0))
+        self.assertFalse(eng.is_speech_session_active)
+
 
 if __name__ == "__main__":
     unittest.main()
