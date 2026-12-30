@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import tkinter as tk
 from typing import Any
 
 import customtkinter as ctk
@@ -51,6 +52,7 @@ class OllamaGUI(ctk.CTk):
 
     def __init__(self) -> None:
         super().__init__()
+        self._closing = False
 
         cfg = config.load()
 
@@ -96,14 +98,11 @@ class OllamaGUI(ctk.CTk):
         self._tray = SystemTrayManager(
             on_open=lambda: self.restore_from_tray(),
             on_brainstorm=lambda: self.restore_from_tray("Brainstorm"),
-            on_toggle_talk=lambda: self.winfo_exists()
-            and self.after(
-                0,
-                lambda: self.winfo_exists()
-                and "Brainstorm" in self._views
-                and self._views["Brainstorm"]._handle_hotkey_on_ui(),
+            on_toggle_talk=lambda: self._post_ui(
+                lambda: "Brainstorm" in self._views
+                and self._views["Brainstorm"]._handle_hotkey_on_ui()
             ),
-            on_quit=lambda: self.winfo_exists() and self.after(0, self._on_close),
+            on_quit=lambda: self._post_ui(self._on_close),
         )
         self._startup_profile_applied = False
 
@@ -163,7 +162,7 @@ class OllamaGUI(ctk.CTk):
                     require_auth=proxy_auth,
                     api_key=proxy_key,
                 ),
-                on_error=lambda exc: self.winfo_exists() and self._on_proxy_state(False, str(exc)),
+                on_error=lambda exc: self._on_proxy_state(False, str(exc)),
             )
         self.protocol("WM_DELETE_WINDOW", self._on_window_close_request)
 
@@ -234,7 +233,7 @@ class OllamaGUI(ctk.CTk):
 
                 run_in_thread(
                     _preload,
-                    on_success=lambda _: self.winfo_exists() and self.after(0, self.refresh_status),
+                    on_success=lambda _: self._post_ui(self.refresh_status),
                 )
 
         CreateModelDialog(
@@ -251,10 +250,17 @@ class OllamaGUI(ctk.CTk):
     # Status updates
     # ------------------------------------------------------------------
 
+    def _post_ui(self, fn) -> None:
+        if getattr(self, "_closing", False) is True:
+            return
+        try:
+            self.after(0, lambda: (getattr(self, "_closing", False) is not True) and self.winfo_exists() and fn())
+        except (RuntimeError, tk.TclError):
+            pass
+
     def _on_status_update(self, status: ServerStatus) -> None:
         """Called from StatusMonitor thread — marshal to main thread."""
-        if self.winfo_exists():
-            self.after(0, lambda: self.winfo_exists() and self._apply_status(status))
+        self._post_ui(lambda s=status: self._apply_status(s))
 
     def _apply_status(self, status: ServerStatus) -> None:
         """Update all views with the latest status."""
@@ -289,7 +295,7 @@ class OllamaGUI(ctk.CTk):
                 if startup_prof and startup_prof in config.get_profiles():
                     run_in_thread(
                         lambda: self.model_manager.apply_profile(startup_prof),
-                        on_success=lambda _: self.winfo_exists() and self.after(0, self.refresh_status),
+                        on_success=lambda _: self._post_ui(self.refresh_status),
                     )
         else:
             self._status_badge.set_status("offline", "Offline")
@@ -309,22 +315,18 @@ class OllamaGUI(ctk.CTk):
 
     def _on_proxy_log(self, entry: ProxyLogEntry) -> None:
         """Called from proxy worker thread — marshal log entry to main thread."""
-        if self.winfo_exists():
-            self.after(0, lambda: self.winfo_exists() and "Remote" in self._views and self._views["Remote"].on_proxy_log(entry))
+        self._post_ui(lambda e=entry: "Remote" in self._views and self._views["Remote"].on_proxy_log(e))
 
     def _on_proxy_state(self, running: bool, error: str = "") -> None:
         """Called from proxy lifecycle — marshal state change to main thread."""
         def _apply() -> None:
-            if not self.winfo_exists():
-                return
             if "Remote" in self._views:
                 self._views["Remote"].on_proxy_state(running, error)
             last = getattr(self.monitor, "last_status", None)
             if last is not None:
                 self._apply_status(last)
 
-        if self.winfo_exists():
-            self.after(0, _apply)
+        self._post_ui(_apply)
 
     def _handle_gateway_mcp(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
         """Expose Ollama GUI's self-management and MCP tools over POST /mcp."""
@@ -412,8 +414,6 @@ class OllamaGUI(ctk.CTk):
     def restore_from_tray(self, navigate_to: str | None = None) -> None:
         """Restore the hidden window from the system tray on the Tk main thread."""
         def _apply() -> None:
-            if not self.winfo_exists():
-                return
             self._tray.stop()
             self.deiconify()
             self.lift()
@@ -421,11 +421,11 @@ class OllamaGUI(ctk.CTk):
             if navigate_to:
                 self.navigate(navigate_to)
 
-        if self.winfo_exists():
-            self.after(0, _apply)
+        self._post_ui(_apply)
 
     def _on_close(self) -> None:
         """Persist window size and shut down cleanly."""
+        self._closing = True
         try:
             w = self.winfo_width()
             h = self.winfo_height()

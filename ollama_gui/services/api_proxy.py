@@ -24,6 +24,9 @@ _HOP_BY_HOP_HEADERS = frozenset({
     "upgrade",
 })
 
+_MAX_PROXY_BODY_BYTES = 64 * 1024 * 1024
+_MAX_MCP_BODY_BYTES = 1 * 1024 * 1024
+
 
 def get_local_ip_addresses() -> list[tuple[str, str]]:
     """Detect local IPv4 addresses on this machine for VM/LAN connectivity."""
@@ -145,7 +148,30 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             self._emit_log(method, 401, start_t, note="unauthorized")
             return
 
-        content_length = int(self.headers.get("Content-Length", "0") or 0)
+        if not self.path.startswith("/") or self.path.startswith("//"):
+            self._send_json_error(400, "Bad Request: invalid request target")
+            self._emit_log(method, 400, start_t, note="invalid path")
+            return
+
+        raw_cl = self.headers.get("Content-Length")
+        if raw_cl is not None and raw_cl.strip() != "":
+            try:
+                content_length = int(raw_cl)
+            except ValueError:
+                self._send_json_error(400, "Bad Request: invalid Content-Length")
+                self._emit_log(method, 400, start_t, note="invalid content-length")
+                return
+            if content_length < 0:
+                self._send_json_error(400, "Bad Request: negative Content-Length")
+                self._emit_log(method, 400, start_t, note="negative content-length")
+                return
+            if content_length > _MAX_PROXY_BODY_BYTES:
+                self._send_json_error(413, "Payload Too Large")
+                self._emit_log(method, 413, start_t, note="payload too large")
+                return
+        else:
+            content_length = 0
+
         body = self.rfile.read(content_length) if content_length > 0 else None
 
         forward_headers: dict[str, str] = {}
@@ -158,6 +184,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         target_base = gateway._target_url_getter().rstrip("/")
         target_url = f"{target_base}{self.path}"
 
+        headers_sent = False
         try:
             with requests.request(
                 method=method,
@@ -176,6 +203,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                         continue
                     self.send_header(h_name, h_val)
                 self.end_headers()
+                headers_sent = True
 
                 if method != "HEAD":
                     for chunk in resp.iter_content(chunk_size=None):
@@ -188,8 +216,11 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError):
             self._emit_log(method, 499, start_t, note="client disconnected")
         except requests.RequestException as exc:
-            self._send_json_error(502, f"Upstream Ollama error: {exc}")
-            self._emit_log(method, 502, start_t, note="upstream error")
+            if not headers_sent:
+                self._send_json_error(502, f"Upstream Ollama error: {exc}")
+                self._emit_log(method, 502, start_t, note="upstream error")
+            else:
+                self._emit_log(method, 502, start_t, note="upstream stream error")
 
     def do_OPTIONS(self) -> None:  # noqa: N802
         self.send_response(204)
@@ -231,12 +262,24 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             self._emit_log("POST", 401, start_t, note="unauthorized")
             return
 
-        try:
-            content_length = int(self.headers.get("Content-Length", "0") or 0)
-        except ValueError:
-            self._send_json_rpc(400, {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Invalid Content-Length"}})
-            self._emit_log("POST", 400, start_t, note="mcp:parse_error")
-            return
+        raw_cl = self.headers.get("Content-Length")
+        if raw_cl is not None and raw_cl.strip() != "":
+            try:
+                content_length = int(raw_cl)
+            except ValueError:
+                self._send_json_rpc(400, {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Invalid Content-Length"}})
+                self._emit_log("POST", 400, start_t, note="mcp:parse_error")
+                return
+            if content_length < 0:
+                self._send_json_rpc(400, {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Negative Content-Length"}})
+                self._emit_log("POST", 400, start_t, note="mcp:parse_error")
+                return
+            if content_length > _MAX_MCP_BODY_BYTES:
+                self._send_json_error(413, "Payload Too Large")
+                self._emit_log("POST", 413, start_t, note="mcp:payload_too_large")
+                return
+        else:
+            content_length = 0
 
         raw_body = self.rfile.read(content_length) if content_length > 0 else b""
         try:
@@ -346,6 +389,7 @@ class APIProxyServer:
         self._on_state_change = on_state_change
         self._mcp_tool_handler = mcp_tool_handler
         self._lock = threading.Lock()
+        self._lifecycle_lock = threading.RLock()
         self._server: _GatewayHTTPServer | None = None
         self._thread: threading.Thread | None = None
         self._host: str = "0.0.0.0"
@@ -414,31 +458,32 @@ class APIProxyServer:
 
     def start(self, host: str, port: int, require_auth: bool, api_key: str) -> None:
         """Start listening on *host*:*port* in a background daemon thread."""
-        self.stop()
-        with self._lock:
-            self._host = host
-            self._require_auth = bool(require_auth)
-            self._api_key = api_key
+        with self._lifecycle_lock:
+            self.stop()
+            with self._lock:
+                self._host = host
+                self._require_auth = bool(require_auth)
+                self._api_key = api_key
 
-        try:
-            srv = _GatewayHTTPServer((host, int(port)), _ProxyHandler, gateway=self)
-        except OSError as exc:
+            try:
+                srv = _GatewayHTTPServer((host, int(port)), _ProxyHandler, gateway=self)
+            except OSError as exc:
+                if self._on_state_change:
+                    self._on_state_change(False, str(exc))
+                raise
+
+            actual_port = int(srv.server_address[1])
+            with self._lock:
+                self._server = srv
+                self._port = actual_port
+
+            t = threading.Thread(target=self._serve_loop, args=(srv,), daemon=True)
+            with self._lock:
+                self._thread = t
+            t.start()
+
             if self._on_state_change:
-                self._on_state_change(False, str(exc))
-            raise
-
-        actual_port = int(srv.server_address[1])
-        with self._lock:
-            self._server = srv
-            self._port = actual_port
-
-        t = threading.Thread(target=self._serve_loop, args=(srv,), daemon=True)
-        with self._lock:
-            self._thread = t
-        t.start()
-
-        if self._on_state_change:
-            self._on_state_change(True, "")
+                self._on_state_change(True, "")
 
     def _serve_loop(self, srv: _GatewayHTTPServer) -> None:
         try:
@@ -451,22 +496,23 @@ class APIProxyServer:
 
     def stop(self) -> None:
         """Stop the reverse proxy server cleanly."""
-        with self._lock:
-            srv = self._server
-            thread = self._thread
-            self._server = None
-            self._thread = None
+        with self._lifecycle_lock:
+            with self._lock:
+                srv = self._server
+                thread = self._thread
+                self._server = None
+                self._thread = None
 
-        if srv is not None:
-            try:
-                srv.shutdown()
-            except Exception:
-                pass
-            try:
-                srv.server_close()
-            except Exception:
-                pass
-            if thread is not None and thread.is_alive():
-                thread.join(timeout=1.5)
-            if self._on_state_change:
-                self._on_state_change(False, "")
+            if srv is not None:
+                try:
+                    srv.shutdown()
+                except Exception:
+                    pass
+                try:
+                    srv.server_close()
+                except Exception:
+                    pass
+                if thread is not None and thread.is_alive():
+                    thread.join(timeout=1.5)
+                if self._on_state_change:
+                    self._on_state_change(False, "")

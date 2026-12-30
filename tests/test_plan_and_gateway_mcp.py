@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import unittest
 from typing import Any
+from unittest.mock import MagicMock, patch
 
 import requests
 
@@ -215,6 +216,79 @@ class TestGatewayMCP(unittest.TestCase):
         )
         self.assertEqual(unknown_resp.status_code, 200)
         self.assertEqual(unknown_resp.json()["error"]["code"], -32601)
+
+    def test_proxy_rejects_ssrf_paths_bad_content_length_and_oversized_mcp(self) -> None:
+        import http.client
+
+        # Raw HTTP request with @evil.com request-target SSRF
+        conn = http.client.HTTPConnection("127.0.0.1", self.proxy.port, timeout=5)
+        try:
+            conn.request("GET", "@evil.com/api/tags", headers=self.headers)
+            resp = conn.getresponse()
+            self.assertEqual(resp.status, 400)
+            resp.read()
+        finally:
+            conn.close()
+
+        conn = http.client.HTTPConnection("127.0.0.1", self.proxy.port, timeout=5)
+        try:
+            conn.request("GET", "http://evil.com/api/tags", headers=self.headers)
+            resp = conn.getresponse()
+            self.assertEqual(resp.status, 400)
+            resp.read()
+        finally:
+            conn.close()
+
+        # Negative Content-Length on proxy -> 400
+        conn = http.client.HTTPConnection("127.0.0.1", self.proxy.port, timeout=5)
+        try:
+            conn.putrequest("POST", "/api/tags")
+            conn.putheader("Authorization", "Bearer ogui_mcp_secret")
+            conn.putheader("Content-Length", "-5")
+            conn.endheaders()
+            resp = conn.getresponse()
+            self.assertEqual(resp.status, 400)
+            resp.read()
+        finally:
+            conn.close()
+
+        # Oversized Content-Length on /mcp -> 413
+        conn = http.client.HTTPConnection("127.0.0.1", self.proxy.port, timeout=5)
+        try:
+            conn.putrequest("POST", "/mcp")
+            conn.putheader("Authorization", "Bearer ogui_mcp_secret")
+            conn.putheader("Content-Length", str(2 * 1024 * 1024))
+            conn.endheaders()
+            resp = conn.getresponse()
+            self.assertEqual(resp.status, 413)
+            resp.read()
+        finally:
+            conn.close()
+
+    def test_proxy_midstream_error_does_not_corrupt_headers(self) -> None:
+        fake_resp = MagicMock()
+        fake_resp.status_code = 200
+        fake_resp.headers = {"Content-Type": "application/json"}
+
+        def _broken_iter(chunk_size=None):
+            yield b'{"part":1}\n'
+            raise requests.RequestException("midstream drop")
+
+        fake_resp.iter_content.side_effect = _broken_iter
+        ctx = MagicMock()
+        ctx.__enter__.return_value = fake_resp
+        ctx.__exit__.return_value = False
+
+        with patch("ollama_gui.services.api_proxy.requests.request", return_value=ctx):
+            raw = requests.get(
+                f"http://127.0.0.1:{self.proxy.port}/api/tags",
+                headers=self.headers,
+                timeout=5,
+            )
+        self.assertEqual(raw.status_code, 200)
+        self.assertEqual(raw.content, b'{"part":1}\n')
+        self.assertEqual(self.logs[-1].status, 502)
+        self.assertEqual(self.logs[-1].note, "upstream stream error")
 
 
 if __name__ == "__main__":

@@ -5,7 +5,7 @@ from __future__ import annotations
 import tempfile
 import threading
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -22,7 +22,7 @@ from ollama_gui.views.automations_view import AutomationsView
 
 
 class _OfflineClient:
-    def is_online(self) -> bool:
+    def check_health(self) -> bool:
         return False
 
 
@@ -30,7 +30,7 @@ class _MockToolClient:
     def __init__(self) -> None:
         self.calls: list[dict] = []
 
-    def is_online(self) -> bool:
+    def check_health(self) -> bool:
         return True
 
     def chat(self, model: str, messages: list[dict], tools=None, **_kwargs) -> dict:
@@ -80,7 +80,8 @@ class TestComputeNextRun(unittest.TestCase):
         self.assertEqual(nxt, "2026-05-01T10:45:00+00:00")
 
     def test_daily_schedule_same_day_future(self) -> None:
-        now = datetime(2026, 5, 1, 1, 30, 0, tzinfo=timezone.utc)
+        now_local = datetime(2026, 5, 1, 1, 30, 0).astimezone()
+        expected = datetime(2026, 5, 1, 2, 0, 0).astimezone().astimezone(timezone.utc).isoformat()
         job = AutomationJob(
             id="j2",
             name="Daily Job",
@@ -89,11 +90,12 @@ class TestComputeNextRun(unittest.TestCase):
             schedule_type="daily",
             daily_time="02:00",
         )
-        nxt = compute_next_run(job, now_utc=now)
-        self.assertEqual(nxt, "2026-05-01T02:00:00+00:00")
+        nxt = compute_next_run(job, now_utc=now_local.astimezone(timezone.utc))
+        self.assertEqual(nxt, expected)
 
     def test_daily_schedule_rolls_to_next_day(self) -> None:
-        now = datetime(2026, 5, 1, 3, 0, 0, tzinfo=timezone.utc)
+        now_local = datetime(2026, 5, 1, 3, 0, 0).astimezone()
+        expected = datetime(2026, 5, 2, 2, 0, 0).astimezone().astimezone(timezone.utc).isoformat()
         job = AutomationJob(
             id="j3",
             name="Daily Job",
@@ -102,8 +104,28 @@ class TestComputeNextRun(unittest.TestCase):
             schedule_type="daily",
             daily_time="02:00",
         )
-        nxt = compute_next_run(job, now_utc=now)
-        self.assertEqual(nxt, "2026-05-02T02:00:00+00:00")
+        nxt = compute_next_run(job, now_utc=now_local.astimezone(timezone.utc))
+        self.assertEqual(nxt, expected)
+
+    def test_daily_schedule_uses_local_timezone_not_utc(self) -> None:
+        tz_minus5 = timezone(timedelta(hours=-5))
+        job = AutomationJob(
+            id="j4",
+            name="Local TZ Job",
+            prompt="Audit",
+            model="qwen3:8b",
+            schedule_type="daily",
+            daily_time="02:00",
+        )
+
+        class _FakeUTC(datetime):
+            def astimezone(self, tz=None):
+                if tz is None:
+                    return datetime(2026, 5, 1, 1, 30, 0, tzinfo=tz_minus5)
+                return super().astimezone(tz)
+
+        nxt = compute_next_run(job, now_utc=_FakeUTC(2026, 5, 1, 6, 30, 0, tzinfo=timezone.utc))
+        self.assertEqual(nxt, "2026-05-01T07:00:00+00:00")
 
 
 class TestAutomationRunner(unittest.TestCase):
@@ -201,6 +223,56 @@ class TestAutomationRunner(unittest.TestCase):
             tool_msgs = [m for m in second_msgs if m.get("role") == "tool"]
             self.assertEqual(len(tool_msgs), 1)
             self.assertIn("sample.py", tool_msgs[0]["content"])
+            sent_tools = {t["function"]["name"] for t in client.calls[0]["tools"]}
+            self.assertIn("list_project_files", sent_tools)
+            self.assertNotIn("create_file", sent_tools)
+            self.assertNotIn("edit_file", sent_tools)
+            self.assertNotIn("run_command", sent_tools)
+
+    def test_listeners_and_plan_mode_denies_mutating_tools(self) -> None:
+        class _MutatingClient:
+            def __init__(self) -> None:
+                self.step = 0
+
+            def check_health(self) -> bool:
+                return True
+
+            def chat(self, model: str, messages: list[dict], tools=None, stop_event=None, **_kwargs) -> dict:
+                self.step += 1
+                if self.step == 1:
+                    return {
+                        "content": "",
+                        "tool_calls": [
+                            {"function": {"name": "create_file", "arguments": {"path": "x.txt", "content": "bad"}}}
+                        ],
+                    }
+                return {"content": f"Tool replied: {messages[-1]['content']}", "tool_calls": []}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            proj = Path(tmp) / "proj"
+            proj.mkdir()
+            runner = AutomationRunner(lambda: _MutatingClient(), store_path=Path(tmp) / "a.json")
+            job = runner.add_job(
+                name="Restricted",
+                prompt="Try create",
+                model="qwen3:8b",
+                project_path=str(proj),
+                use_tools=True,
+            )
+            heard: list[AutomationRunRecord] = []
+            done = threading.Event()
+
+            def _listener(rec: AutomationRunRecord) -> None:
+                heard.append(rec)
+                done.set()
+
+            runner.add_listener(_listener)
+            runner.run_job_now(job.id)
+            self.assertTrue(done.wait(timeout=5.0))
+            self.assertFalse((proj / "x.txt").exists())
+            self.assertEqual(len(heard), 1)
+            self.assertIn("denied", heard[0].output.lower())
+            runner.remove_listener(_listener)
 
 
 class TestAutomationsView(unittest.TestCase):

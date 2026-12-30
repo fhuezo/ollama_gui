@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
 
 from ollama_gui.services import audio_chimes, brainstorm_memory
 
@@ -40,6 +43,143 @@ class TestAudioChimes(unittest.TestCase):
         with patch("ollama_gui.services.audio_chimes.threading.Thread") as mock_thread:
             audio_chimes.play_chime("listen", enabled=False)
             mock_thread.assert_not_called()
+
+    @unittest.skipIf(np is None, "numpy is not installed")
+    def test_play_chime_uses_output_stream_serialized_under_lock(self) -> None:
+        mock_stream = MagicMock()
+        mock_ctx = MagicMock()
+        mock_ctx.__enter__.return_value = mock_stream
+        mock_ctx.__exit__.return_value = False
+        mock_sd = SimpleNamespace(OutputStream=MagicMock(return_value=mock_ctx))
+
+        class _InlineThread:
+            def __init__(self, target=None, **_kwargs) -> None:
+                self._target = target
+
+            def start(self) -> None:
+                if self._target:
+                    self._target()
+
+        with (
+            patch.dict(sys.modules, {"sounddevice": mock_sd}),
+            patch("ollama_gui.services.audio_chimes.threading.Thread", side_effect=_InlineThread),
+        ):
+            audio_chimes.play_chime("listen", output_device_index=2, enabled=True)
+
+        mock_sd.OutputStream.assert_called_once()
+        mock_stream.write.assert_called_once()
+
+
+class TestVoiceEngineFixes(unittest.TestCase):
+    """Focused regression tests for VoiceEngine locking, callbacks, and error cleanup."""
+
+    def test_start_recording_failure_resets_rec_active(self) -> None:
+        from ollama_gui.services.voice_engine import VoiceEngine
+
+        eng = VoiceEngine()
+        mock_sd = SimpleNamespace(InputStream=MagicMock(side_effect=RuntimeError("mic busy")))
+        with patch.dict(sys.modules, {"sounddevice": mock_sd}):
+            with self.assertRaises(RuntimeError):
+                eng.start_recording()
+        self.assertFalse(eng.is_recording)
+        self.assertIsNone(eng._rec_stream)
+
+    def test_stop_speaking_prevents_stale_on_session_done(self) -> None:
+        from ollama_gui.services.voice_engine import VoiceEngine
+
+        eng = VoiceEngine()
+        done_calls: list[str] = []
+        eng.begin_speech_session(on_session_done=lambda: done_calls.append("done"))
+        eng.stop_speaking()
+        self.assertEqual(done_calls, [])
+        self.assertFalse(eng.is_speech_session_active)
+
+    def test_synthesize_sentence_serializes_kokoro_create(self) -> None:
+        from ollama_gui.services.voice_engine import VoiceEngine
+
+        eng = VoiceEngine()
+        in_flight = 0
+        overlap = False
+        counter_lock = threading.Lock()
+
+        def _fake_create(text, voice=None, speed=None, lang=None):
+            nonlocal in_flight, overlap
+            with counter_lock:
+                in_flight += 1
+                if in_flight > 1:
+                    overlap = True
+            import time
+
+            time.sleep(0.05)
+            with counter_lock:
+                in_flight -= 1
+            return ([0.1, 0.2], 24000)
+
+        eng._tts_model = SimpleNamespace(create=_fake_create)
+        threads = [
+            threading.Thread(target=eng.synthesize_sentence, args=(f"hello {i}",))
+            for i in range(4)
+        ]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=2.0)
+        self.assertFalse(overlap)
+
+    @unittest.skipIf(np is None, "numpy is not installed")
+    def test_hands_free_on_speech_cancelled_and_mic_switch_isolation(self) -> None:
+        from ollama_gui.services.voice_engine import VoiceEngine
+
+        eng = VoiceEngine()
+        cancelled_ev = threading.Event()
+        cancelled_count = 0
+
+        def _on_cancelled() -> None:
+            nonlocal cancelled_count
+            cancelled_count += 1
+            cancelled_ev.set()
+
+        mock_stream = MagicMock()
+        mock_sd = SimpleNamespace(
+            InputStream=MagicMock(return_value=mock_stream),
+            query_devices=MagicMock(return_value={"name": "Fake Mic"}),
+        )
+
+        # Force AdaptiveVAD fallback and capture callback
+        with (
+            patch.dict(sys.modules, {"sounddevice": mock_sd}),
+            patch("ollama_gui.services.voice_engine.SileroStreamVAD.ensure_session", side_effect=RuntimeError("no silero")),
+        ):
+            eng.start_hands_free(
+                device_index=None,
+                threshold_getter=lambda: 0.02,
+                silence_getter=lambda: 0.5,
+                on_level=None,
+                on_speech_start=None,
+                on_utterance_audio=lambda _a: None,
+                on_speech_cancelled=_on_cancelled,
+            )
+            cb = mock_sd.InputStream.call_args.kwargs["callback"]
+            first_stop = eng._hf_stop
+
+            # Trigger empty force_send -> must fire on_speech_cancelled
+            eng.force_send_hands_free()
+            cb(np.zeros((512, 1), dtype=np.float32), 512, None, None)
+            self.assertTrue(cancelled_ev.wait(timeout=2.0))
+            self.assertGreaterEqual(cancelled_count, 1)
+
+            # Simulate mic switch -> old stop event stays set while new session runs
+            eng.start_hands_free(
+                device_index=1,
+                threshold_getter=lambda: 0.02,
+                silence_getter=lambda: 0.5,
+                on_level=None,
+                on_speech_start=None,
+                on_utterance_audio=lambda _a: None,
+            )
+            self.assertTrue(first_stop.is_set())
+            self.assertFalse(eng._hf_stop.is_set())
+            eng.stop_hands_free()
 
 
 class TestBrainstormMemory(unittest.TestCase):

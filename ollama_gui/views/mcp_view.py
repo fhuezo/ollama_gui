@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import shlex
+import tkinter as tk
 from typing import Any
 
 import customtkinter as ctk
@@ -21,6 +22,7 @@ class MCPView(ctk.CTkFrame):
     def __init__(self, master, app=None, **kwargs) -> None:
         super().__init__(master, fg_color=theme.BG, corner_radius=0, **kwargs)
         self._app = app
+        self._closing = False
         self._mcp: MCPManager = getattr(app, "mcp_manager", None) or MCPManager()
         self._form_visible = False
         self._expanded_tools: set[str] = set()
@@ -28,6 +30,18 @@ class MCPView(ctk.CTkFrame):
 
         self._build_ui()
         self.refresh()
+
+    def _post_ui(self, fn) -> None:
+        if getattr(self, "_closing", False) is True:
+            return
+        try:
+            self.after(0, lambda: (getattr(self, "_closing", False) is not True) and self.winfo_exists() and fn())
+        except (RuntimeError, tk.TclError):
+            pass
+
+    def destroy(self) -> None:
+        self._closing = True
+        super().destroy()
 
     # ------------------------------------------------------------------
     # UI Construction
@@ -43,7 +57,7 @@ class MCPView(ctk.CTkFrame):
         hdr.grid_columnconfigure(0, weight=1)
 
         title_col = ctk.CTkFrame(hdr, fg_color="transparent")
-        title_col.grid(row=0, column=0, sticky="w")
+        title_col.grid(row=0, column=0, sticky="ew")
 
         ctk.CTkLabel(
             title_col,
@@ -59,10 +73,12 @@ class MCPView(ctk.CTkFrame):
             font=ctk.CTkFont(size=12),
             text_color=theme.TEXT_DIM,
             anchor="w",
+            justify="left",
+            wraplength=760,
         ).pack(anchor="w", pady=(2, 0))
 
         toolbar = ctk.CTkFrame(hdr, fg_color="transparent")
-        toolbar.grid(row=0, column=1, sticky="e")
+        toolbar.grid(row=1, column=0, sticky="w", pady=(10, 0))
 
         self._preset_var = ctk.StringVar(value="Presets...")
         self._preset_menu = ctk.CTkOptionMenu(
@@ -702,26 +718,23 @@ class MCPView(ctk.CTkFrame):
 
         def _done(res: tuple[bool, str]) -> None:
             ok, msg = res
-            if self.winfo_exists():
-                self.after(
-                    0,
-                    lambda: (
-                        self._set_feedback(
-                            f"{'✓' if ok else '❌'} {name}: {msg}",
-                            theme.GREEN if ok else theme.RED,
-                        ),
-                        self.refresh(),
+            self._post_ui(
+                lambda: (
+                    self._set_feedback(
+                        f"{'✓' if ok else '❌'} {name}: {msg}",
+                        theme.GREEN if ok else theme.RED,
                     ),
+                    self.refresh(),
                 )
+            )
 
         def _err(exc: Exception) -> None:
-            if self.winfo_exists():
-                self.after(
-                    0,
-                    lambda: (
-                        self._set_feedback(f"❌ {name}: {exc}", theme.RED),
-                        self.refresh(),
-                    ),
+            err_msg = str(exc)
+            self._post_ui(
+                lambda msg=err_msg: (
+                    self._set_feedback(f"❌ {name}: {msg}", theme.RED),
+                    self.refresh(),
                 )
+            )
 
         run_in_thread(_work, on_success=_done, on_error=_err)

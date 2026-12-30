@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+import re
 from pathlib import Path
 from typing import Callable
 
@@ -418,13 +420,56 @@ class SkillsManagerDialog(ctk.CTkToplevel):
         self._editing_skill = None
         self._editor_frame.grid_forget()
 
+    @staticmethod
+    def _sync_frontmatter_name(content: str, name: str) -> str:
+        """Ensure YAML frontmatter ``name:`` matches *name* when frontmatter is present."""
+        lines = content.splitlines()
+        if not lines or lines[0].strip() != "---":
+            return content
+        end_idx = -1
+        for idx in range(1, len(lines)):
+            if lines[idx].strip() == "---":
+                end_idx = idx
+                break
+        if end_idx == -1:
+            return content
+
+        replaced = False
+        for idx in range(1, end_idx):
+            if re.match(r"^\s*name\s*:", lines[idx], flags=re.IGNORECASE):
+                lines[idx] = f"name: {name}"
+                replaced = True
+                break
+        if not replaced:
+            lines.insert(1, f"name: {name}")
+        return "\n".join(lines)
+
     def _save_editor(self) -> None:
         name = self._skill_name_var.get().strip()
         content = self._skill_content_box.get("1.0", "end").strip()
         if not name or not content:
             return
+        synced_content = self._sync_frontmatter_name(content, name)
         proj_arg = self._project_path if self._scope_var.get() == "Project" else ""
-        self._skills_manager.save_skill(name=name, content=content + "\n", project_path=proj_arg)
+        old_skill = self._editing_skill
+        saved_path = self._skills_manager.save_skill(
+            name=name,
+            content=synced_content + "\n",
+            project_path=proj_arg,
+        )
+        if old_skill is not None:
+            try:
+                old_norm = os.path.normcase(str(old_skill.path.resolve()))
+                new_norm = os.path.normcase(str(saved_path.resolve()))
+            except OSError:
+                old_norm = os.path.normcase(str(old_skill.path))
+                new_norm = os.path.normcase(str(saved_path))
+            if old_norm != new_norm:
+                self._skills_manager.delete_skill(old_skill.path)
+            old_key = old_skill.name.strip().lower()
+            if old_key != name.lower():
+                self._active_set.discard(old_key)
+                self._skill_vars.pop(old_skill.name, None)
         self._active_set.add(name.lower())
         self._close_editor()
         self._refresh_skills_list()

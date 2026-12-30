@@ -456,6 +456,19 @@ class ArtifactDrawer(ctk.CTkFrame):
         if tab_name in ("Plan", "Diffs", "Artifacts"):
             self._tabs.set(tab_name)
 
+    def clear(self) -> None:
+        """Reset Plan, Diffs, and Artifacts state for a fresh project or thread."""
+        self._plan = PlanState()
+        self._diffs.clear()
+        self._artifacts.clear()
+        self._diff_menu.configure(values=["(no diffs)"])
+        self._diff_var.set("(no diffs)")
+        self._artifact_menu.configure(values=["(no artifacts)"])
+        self._artifact_var.set("(no artifacts)")
+        self._render_plan()
+        self._render_selected_diff()
+        self._render_selected_artifact()
+
     def apply_theme_tags(self) -> None:
         """Apply adaptive Tk text tag colors for Light/Dark appearance modes."""
         tb = self._diff_box._textbox
@@ -474,7 +487,10 @@ class ArtifactDrawer(ctk.CTkFrame):
         selected = self._diff_var.get()
         entry = next((d for d in self._diffs if d.label == selected), None)
         if entry is not None and entry.undo_id:
-            self._on_undo(entry.undo_id)
+            uid = entry.undo_id
+            self._on_undo(uid)
+            entry.undo_id = None
+            self._render_selected_diff()
 
     def _handle_close(self) -> None:
         if self._on_close is not None:

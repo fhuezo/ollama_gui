@@ -7,6 +7,7 @@ from typing import Any
 
 _DEFAULT_SAMPLE_RATE = 24000
 _MAX_PEAK_AMPLITUDE = 0.14
+_chime_lock = threading.Lock()
 
 
 def _hann_sine(
@@ -87,17 +88,21 @@ def play_chime(
 
     def _worker() -> None:
         try:
+            import numpy as np
             import sounddevice as sd
 
             audio = generate_chime(kind, sample_rate=_DEFAULT_SAMPLE_RATE)
             if audio is None:
                 return
-            sd.play(
-                audio,
-                samplerate=_DEFAULT_SAMPLE_RATE,
-                device=output_device_index,
-                blocking=True,
-            )
+            samples = np.asarray(audio, dtype=np.float32).reshape(-1, 1)
+            with _chime_lock:
+                with sd.OutputStream(
+                    samplerate=_DEFAULT_SAMPLE_RATE,
+                    channels=1,
+                    dtype="float32",
+                    device=output_device_index,
+                ) as stream:
+                    stream.write(samples)
         except Exception:
             pass
 

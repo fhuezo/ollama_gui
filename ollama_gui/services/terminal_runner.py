@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import codecs
 import difflib
 import os
 import re
@@ -10,7 +11,7 @@ import sys
 import threading
 import time
 from dataclasses import dataclass
-from typing import Callable
+from typing import Any, Callable
 
 VALID_POLICIES = (
     "ask",
@@ -39,17 +40,25 @@ def normalize_permission_mode(mode: str) -> str:
 _BLOCKED_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\brm\s+-[a-z]*r[a-z]*f[a-z]*\s+(/(\*|\s|$)|~(/|\s|$))"),
     re.compile(r"\brm\s+-[a-z]*f[a-z]*r[a-z]*\s+(/(\*|\s|$)|~(/|\s|$))"),
+    re.compile(r"\brm\b(?=[^\n]*\s-[a-z]*r[a-z]*\b)[^\n]*(?:\s|:)[a-z]:[/\\]"),
     re.compile(r"\bformat-volume\b"),
-    re.compile(r"\bformat\s+c:"),
-    re.compile(r"\brd\s+/s\s+/q\s+c:\\"),
-    re.compile(r"\brmdir\s+/s\s+/q\s+c:\\"),
-    re.compile(r"\bdel\s+/s\s+/q\s+c:\\"),
+    re.compile(r"\bformat\s+[a-z]:"),
+    re.compile(r"\b(?:rd|rmdir|del)\b(?=[^\n]*\s/s\b)(?=[^\n]*\s/q\b)[^\n]*\s[a-z]:[/\\]"),
     re.compile(r"\bshutdown\b"),
     re.compile(r"\brestart-computer\b"),
-    re.compile(r"\bremove-item\s+c:\\[^\n]*-recurse"),
+    re.compile(r"\b(?:remove-item|ri)\b(?=[^\n]*\s-(?:r|rec|recurse)\b)[^\n]*(?:\s|:)[a-z]:[/\\]"),
 )
 
-_CHAIN_OR_REDIRECT_RE = re.compile(r"(;|&&|\|\||\||>>|>|<|`|\$\()")
+_CHAIN_OR_REDIRECT_RE = re.compile(r"(;|&&|\|\||\||>>|>|<|`|\$\(|@\(|[\r\n&()])")
+
+_CASE_SENSITIVE_VERSION_CMDS = frozenset(
+    {
+        "python -V",
+        "python --version",
+        "node -v",
+        "node --version",
+    }
+)
 
 _READONLY_EXACT_PREFIXES: tuple[str, ...] = (
     "git status",
@@ -73,10 +82,6 @@ _READONLY_EXACT_PREFIXES: tuple[str, ...] = (
     "where",
     "where.exe",
     "which",
-    "python --version",
-    "python -v",
-    "node --version",
-    "node -v",
     "cargo check",
     "cargo test",
     "npm test",
@@ -106,16 +111,21 @@ class CommandResult:
 
 def classify_command(command: str) -> str:
     """Classify a shell command as ``'blocked'``, ``'read_only'``, or ``'mutating'``."""
-    normalized = " ".join(command.strip().lower().split())
-    if not normalized:
+    raw = command or ""
+    stripped = raw.strip()
+    if not stripped:
         return "blocked"
 
+    normalized = " ".join(stripped.lower().split())
     for pattern in _BLOCKED_PATTERNS:
         if pattern.search(normalized):
             return "blocked"
 
-    if _CHAIN_OR_REDIRECT_RE.search(normalized):
+    if _CHAIN_OR_REDIRECT_RE.search(raw):
         return "mutating"
+
+    if " ".join(stripped.split()) in _CASE_SENSITIVE_VERSION_CMDS:
+        return "read_only"
 
     if normalized.startswith("ruff "):
         if "--fix" in normalized.split():
@@ -145,7 +155,7 @@ def _truncate_output(text: str, max_chars: int) -> str:
     return text[: max_chars - len(suffix)] + suffix
 
 
-def _terminate_process_tree(proc: subprocess.Popen[str]) -> None:
+def _terminate_process_tree(proc: subprocess.Popen[Any]) -> None:
     """Terminate a process (and its child tree on Windows) without hanging."""
     if proc.poll() is not None:
         return
@@ -263,11 +273,9 @@ class TerminalRunner:
             proc = subprocess.Popen(
                 shell_cmd,
                 cwd=cwd or None,
+                stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
                 creationflags=creationflags,
             )
         except Exception as exc:
@@ -288,8 +296,19 @@ class TerminalRunner:
         def _read_stream(stream: object, target: list[str]) -> None:
             if stream is None:
                 return
+            decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
             try:
-                target.append(stream.read())  # type: ignore[attr-defined]
+                read_fn = getattr(stream, "read1", None) or getattr(stream, "read")
+                while True:
+                    chunk = read_fn(4096)
+                    if not chunk:
+                        break
+                    text = decoder.decode(chunk, final=False)
+                    if text:
+                        target.append(text.replace("\r\n", "\n"))
+                tail = decoder.decode(b"", final=True)
+                if tail:
+                    target.append(tail.replace("\r\n", "\n"))
             except Exception:
                 pass
 

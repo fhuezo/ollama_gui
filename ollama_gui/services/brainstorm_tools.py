@@ -76,6 +76,7 @@ _MUTATING_TOOLS = frozenset(
         "apply_profile",
         "load_ollama_model",
         "unload_ollama_model",
+        "delegate_to_model",
     }
 )
 
@@ -327,9 +328,15 @@ class BrainstormToolRegistry:
         pat = (pattern or "").strip()
 
         for path in sorted(base.rglob("*")):
+            if path.is_symlink():
+                continue
             if any(part in _IGNORED_DIRS for part in path.parts):
                 continue
             if not path.is_file():
+                continue
+            try:
+                path.resolve().relative_to(root)
+            except (OSError, ValueError):
                 continue
             rel = path.relative_to(root).as_posix()
             if pat and not (fnmatch.fnmatch(rel, pat) or fnmatch.fnmatch(path.name, pat)):
@@ -359,9 +366,15 @@ class BrainstormToolRegistry:
         max_hits = 60
 
         for path in sorted(root.rglob("*")):
+            if path.is_symlink():
+                continue
             if any(part in _IGNORED_DIRS for part in path.parts):
                 continue
             if not path.is_file():
+                continue
+            try:
+                path.resolve().relative_to(root)
+            except (OSError, ValueError):
                 continue
             rel = path.relative_to(root).as_posix()
             if pat and not (fnmatch.fnmatch(rel, pat) or fnmatch.fnmatch(path.name, pat)):
@@ -417,7 +430,7 @@ class BrainstormToolRegistry:
                 )
             prev_bytes = target.read_bytes()
             old_text = prev_bytes.decode("utf-8", errors="replace")
-            target.write_text(content, encoding="utf-8")
+            target.write_bytes(content.encode("utf-8"))
             undo_id = self.undo_manager.record_modify(target, prev_bytes)
             diff_text = compute_unified_diff(old_text, content, rel)
             return ToolResult(
@@ -430,7 +443,7 @@ class BrainstormToolRegistry:
             )
 
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(content, encoding="utf-8")
+        target.write_bytes(content.encode("utf-8"))
         undo_id = self.undo_manager.record_create(target)
         diff_text = compute_unified_diff("", content, rel)
         return ToolResult(
@@ -463,7 +476,7 @@ class BrainstormToolRegistry:
             )
 
         new_text = text.replace(target, replacement)
-        file_path.write_text(new_text, encoding="utf-8")
+        file_path.write_bytes(new_text.encode("utf-8"))
         undo_id = self.undo_manager.record_modify(file_path, prev_bytes)
         diff_text = compute_unified_diff(text, new_text, rel)
         return ToolResult(
@@ -554,11 +567,63 @@ class BrainstormToolRegistry:
                 output=f"Only http:// and https:// URLs are supported: {url}",
             )
 
-        resp = requests.get(clean_url, headers=_HTTP_HEADERS, timeout=15)
-        resp.raise_for_status()
+        max_download_bytes = 2 * 1024 * 1024
+        resp = requests.get(clean_url, headers=_HTTP_HEADERS, stream=True, timeout=15)
+        try:
+            resp.raise_for_status()
+            headers = getattr(resp, "headers", None)
+            ctype = ""
+            if isinstance(headers, dict) or hasattr(headers, "get"):
+                raw_ct = headers.get("Content-Type", "")
+                if isinstance(raw_ct, str):
+                    ctype = raw_ct.split(";", 1)[0].strip().lower()
+            if ctype and not (
+                ctype.startswith("text/")
+                or "json" in ctype
+                or "xml" in ctype
+                or "html" in ctype
+            ):
+                return ToolResult(
+                    ok=False,
+                    summary="Unsupported content type",
+                    output=f"Unsupported Content-Type '{ctype}' for {clean_url}",
+                )
+
+            chunks: list[bytes] = []
+            total_bytes = 0
+            iter_fn = getattr(resp, "iter_content", None)
+            if callable(iter_fn):
+                for chunk in iter_fn(chunk_size=16384):
+                    if not isinstance(chunk, (bytes, bytearray)):
+                        continue
+                    remaining = max_download_bytes - total_bytes
+                    if remaining <= 0:
+                        break
+                    if len(chunk) > remaining:
+                        chunks.append(bytes(chunk[:remaining]))
+                        total_bytes += remaining
+                        break
+                    chunks.append(bytes(chunk))
+                    total_bytes += len(chunk)
+
+            if chunks:
+                encoding = getattr(resp, "encoding", None)
+                if not isinstance(encoding, str) or not encoding:
+                    encoding = "utf-8"
+                html_text = b"".join(chunks).decode(encoding, errors="replace")
+            else:
+                raw_text = getattr(resp, "text", "")
+                html_text = raw_text if isinstance(raw_text, str) else ""
+        finally:
+            close_fn = getattr(resp, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
 
         parser = _ReadableTextParser()
-        parser.feed(resp.text)
+        parser.feed(html_text)
         parser.close()
         text = parser.get_text()
 
@@ -1202,23 +1267,28 @@ class BrainstormToolRegistry:
         """Execute a tool by *name* with *arguments*, returning a safe ToolResult."""
         args = dict(arguments) if isinstance(arguments, dict) else {}
         try:
-            if (
-                self._permission_mode_getter is not None
-                and self._tool_approval_cb is not None
-                and name != "run_command"
-            ):
+            if self._permission_mode_getter is not None and name != "run_command":
                 mode = normalize_permission_mode(self._permission_mode_getter())
                 needs_approval = False
                 if mode == "request_review":
+                    needs_approval = name in _MUTATING_TOOLS or name.startswith("mcp__")
+                elif mode == "auto":
                     needs_approval = (
-                        name in MUTATING_FILE_TOOLS
-                        or name in SENSITIVE_CONFIG_TOOLS
+                        name in SENSITIVE_CONFIG_TOOLS
+                        or name == "unload_ollama_model"
                         or name.startswith("mcp__")
                     )
-                elif mode == "auto":
-                    needs_approval = name in ("add_mcp_server", "update_model_settings")
 
                 if needs_approval:
+                    if self._tool_approval_cb is None:
+                        return ToolResult(
+                            ok=False,
+                            summary=f"Denied ({name})",
+                            output=(
+                                f"Tool '{name}' requires approval under Local Permissions "
+                                f"('{mode}'), but no approval callback is configured."
+                            ),
+                        )
                     try:
                         detail = json.dumps(args, indent=2, ensure_ascii=False)
                     except TypeError:

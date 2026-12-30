@@ -11,13 +11,14 @@ import json
 import os
 import queue
 import re
+import shutil
 import subprocess
 import sys
 import threading
 from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 import requests
 
@@ -249,7 +250,8 @@ class MCPStdioClient:
         if os.name == "nt" and hasattr(subprocess, "CREATE_NO_WINDOW"):
             popen_kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
 
-        cmd = [self.cfg.command, *self.cfg.args]
+        cmd0 = shutil.which(self.cfg.command, path=env.get("PATH")) or self.cfg.command
+        cmd = [cmd0, *self.cfg.args]
         self._proc = subprocess.Popen(cmd, **popen_kwargs)
 
         self._stdout_thread = threading.Thread(
@@ -325,17 +327,30 @@ class MCPStdioClient:
             pass
 
         if proc.poll() is None:
-            try:
-                proc.terminate()
-                proc.wait(timeout=2.0)
-            except subprocess.TimeoutExpired:
+            if os.name == "nt":
                 try:
-                    proc.kill()
-                    proc.wait(timeout=1.0)
+                    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                    subprocess.run(
+                        ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                        capture_output=True,
+                        timeout=3,
+                        creationflags=creationflags,
+                        check=False,
+                    )
+                except Exception:
+                    pass
+            if proc.poll() is None:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    try:
+                        proc.kill()
+                        proc.wait(timeout=1.0)
+                    except OSError:
+                        pass
                 except OSError:
                     pass
-            except OSError:
-                pass
 
         for stream in (proc.stdout, proc.stderr):
             try:
@@ -559,9 +574,17 @@ class MCPHttpClient:
             headers=self._build_headers(),
             timeout=self.request_timeout,
         )
-        sid = resp.headers.get("Mcp-Session-Id")
-        if sid:
-            self._session_id = sid
+        try:
+            sid = resp.headers.get("Mcp-Session-Id")
+            if sid:
+                self._session_id = sid
+        finally:
+            close_fn = getattr(resp, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
 
     def _request(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
         req_id = self._allocate_id()
@@ -577,15 +600,25 @@ class MCPHttpClient:
             self.cfg.url,
             json=payload,
             headers=self._build_headers(),
+            stream=True,
             timeout=self.request_timeout,
         )
-        resp.raise_for_status()
+        try:
+            resp.raise_for_status()
 
-        sid = resp.headers.get("Mcp-Session-Id")
-        if sid:
-            self._session_id = sid
+            sid = resp.headers.get("Mcp-Session-Id")
+            if sid:
+                self._session_id = sid
 
-        msg = self._parse_response(resp, req_id)
+            msg = self._parse_response(resp, req_id)
+        finally:
+            close_fn = getattr(resp, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
+
         if "error" in msg and msg["error"] is not None:
             err = msg["error"]
             if isinstance(err, dict):
@@ -598,34 +631,82 @@ class MCPHttpClient:
         return result if isinstance(result, dict) else {}
 
     @staticmethod
-    def _parse_response(resp: requests.Response, req_id: int) -> dict[str, Any]:
+    def _iter_sse_lines(resp: Any) -> Iterator[str]:
+        raw_text = getattr(resp, "__dict__", {}).get("text")
+        if isinstance(raw_text, str):
+            yield from raw_text.splitlines()
+            return
+        for raw_line in resp.iter_lines(decode_unicode=True):
+            if isinstance(raw_line, bytes):
+                yield raw_line.decode("utf-8", errors="replace")
+            elif isinstance(raw_line, str):
+                yield raw_line
+
+    @classmethod
+    def _parse_sse_lines(cls, lines: Iterator[str], req_id: int) -> dict[str, Any]:
+        data_lines: list[str] = []
+
+        def _flush_event() -> dict[str, Any] | None:
+            if not data_lines:
+                return None
+            payload_str = "\n".join(data_lines).strip()
+            data_lines.clear()
+            if not payload_str or payload_str == "[DONE]":
+                return None
+            try:
+                parsed = json.loads(payload_str)
+            except json.JSONDecodeError:
+                return None
+            if isinstance(parsed, dict) and parsed.get("id") == req_id:
+                return parsed
+            return None
+
+        for raw_line in lines:
+            line = raw_line.rstrip("\r\n")
+            if line == "":
+                matched = _flush_event()
+                if matched is not None:
+                    return matched
+                continue
+            if line.startswith(":"):
+                continue
+            if line.startswith("data:"):
+                val = line[5:]
+                if val.startswith(" "):
+                    val = val[1:]
+                data_lines.append(val)
+
+        matched = _flush_event()
+        if matched is not None:
+            return matched
+        raise RuntimeError(f"No matching JSON-RPC response (id={req_id}) found in SSE stream.")
+
+    @classmethod
+    def _parse_response(cls, resp: Any, req_id: int) -> dict[str, Any]:
         content_type = (resp.headers.get("Content-Type") or "").lower()
-        body_text = resp.text or ""
+        if "text/event-stream" in content_type:
+            return cls._parse_sse_lines(cls._iter_sse_lines(resp), req_id)
 
-        if "text/event-stream" in content_type or body_text.lstrip().startswith("data:") or "\ndata:" in body_text:
-            candidates: list[dict[str, Any]] = []
-            for raw_line in body_text.splitlines():
-                line = raw_line.strip()
-                if not line.startswith("data:"):
-                    continue
-                data_str = line[len("data:") :].strip()
-                if not data_str or data_str == "[DONE]":
-                    continue
-                try:
-                    parsed = json.loads(data_str)
-                except json.JSONDecodeError:
-                    continue
-                if isinstance(parsed, dict):
-                    if parsed.get("id") == req_id:
-                        return parsed
-                    candidates.append(parsed)
-            if candidates:
-                return candidates[-1]
-            raise RuntimeError("No valid JSON-RPC payload found in SSE response.")
+        raw_text = getattr(resp, "__dict__", {}).get("text")
+        if isinstance(raw_text, str) and (
+            raw_text.lstrip().startswith("data:") or "\ndata:" in raw_text
+        ):
+            return cls._parse_sse_lines(iter(raw_text.splitlines()), req_id)
 
-        data = resp.json()
+        try:
+            data = resp.json()
+        except ValueError:
+            body_text = resp.text or ""
+            if body_text.lstrip().startswith("data:") or "\ndata:" in body_text:
+                return cls._parse_sse_lines(iter(body_text.splitlines()), req_id)
+            raise
+
         if not isinstance(data, dict):
             raise RuntimeError("Invalid JSON-RPC response from HTTP MCP server.")
+        if data.get("id") is not None and data.get("id") != req_id:
+            raise RuntimeError(
+                f"Mismatched JSON-RPC response id={data.get('id')!r} (expected {req_id!r})."
+            )
         return data
 
 
@@ -772,6 +853,8 @@ class MCPManager:
             cfg = self._servers.get(name)
             if cfg is None:
                 return (False, f"Unknown MCP server: {name}")
+            if not cfg.enabled:
+                return (False, f"MCP server '{name}' is disabled.")
             self.stop_server(name)
             client: MCPStdioClient | MCPHttpClient
             if cfg.transport == "http":
@@ -789,11 +872,16 @@ class MCPManager:
             return (False, str(exc))
 
         with self._lock:
-            self._clients[name] = client
-            self._tools_by_server[name] = tools
-            self._last_errors[name] = ""
-            self._rebuild_tool_map()
-        return (True, f"Connected ({len(tools)} tools)")
+            cfg_after = self._servers.get(name)
+            if cfg_after is not None and cfg_after.enabled:
+                self._clients[name] = client
+                self._tools_by_server[name] = tools
+                self._last_errors[name] = ""
+                self._rebuild_tool_map()
+                return (True, f"Connected ({len(tools)} tools)")
+
+        client.close()
+        return (False, f"MCP server '{name}' was removed or disabled during startup.")
 
     def stop_server(self, name: str) -> None:
         """Disconnect and clean up a running server."""
@@ -815,9 +903,15 @@ class MCPManager:
             with self._lock:
                 return list(self._tools_by_server.get(name, []))
 
-        tools = client.list_tools()
+        try:
+            tools = client.list_tools()
+        except Exception as exc:
+            with self._lock:
+                self._last_errors[name] = str(exc)
+            return []
         with self._lock:
             self._tools_by_server[name] = tools
+            self._last_errors[name] = ""
             self._rebuild_tool_map()
         return list(tools)
 

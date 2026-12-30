@@ -177,10 +177,11 @@ def compute_next_run(job: AutomationJob, now_utc: datetime | None = None) -> str
         return target.isoformat()
 
     hour, minute = _parse_daily_hhmm(job.daily_time)
-    candidate = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
-    if candidate <= now:
-        candidate = candidate + timedelta(days=1)
-    return candidate.isoformat()
+    now_local = datetime.now().astimezone() if now_utc is None else now.astimezone()
+    candidate_local = now_local.replace(hour=hour, minute=minute, second=0, microsecond=0)
+    if candidate_local <= now_local:
+        candidate_local = candidate_local + timedelta(days=1)
+    return candidate_local.astimezone(timezone.utc).isoformat()
 
 
 def _make_summary(text: str, max_len: int = 120) -> str:
@@ -212,9 +213,22 @@ class AutomationRunner:
         self._jobs: dict[str, AutomationJob] = {}
         self._history: list[AutomationRunRecord] = []
         self._running_jobs: set[str] = set()
+        self._listeners: list[Callable[[AutomationRunRecord], None]] = []
         self._stop_event = threading.Event()
         self._scheduler_thread: threading.Thread | None = None
         self._load()
+
+    def add_listener(self, cb: Callable[[AutomationRunRecord], None]) -> None:
+        """Register a listener invoked whenever an automation job completes."""
+        with self._lock:
+            if cb not in self._listeners:
+                self._listeners.append(cb)
+
+    def remove_listener(self, cb: Callable[[AutomationRunRecord], None]) -> None:
+        """Unregister a previously registered job completion listener."""
+        with self._lock:
+            if cb in self._listeners:
+                self._listeners.remove(cb)
 
     # ------------------------------------------------------------------
     # Persistence
@@ -394,15 +408,19 @@ class AutomationRunner:
     def stop(self) -> None:
         """Signal the background scheduler thread to stop."""
         self._stop_event.set()
-        thread = self._scheduler_thread
-        if thread is not None and thread.is_alive():
+        with self._lock:
+            thread = self._scheduler_thread
+        if thread is not None and thread.is_alive() and threading.current_thread() is not thread:
             thread.join(timeout=2.0)
-        self._scheduler_thread = None
+        with self._lock:
+            if self._scheduler_thread is thread and (thread is None or not thread.is_alive()):
+                self._scheduler_thread = None
 
     def _scheduler_loop(self) -> None:
         while not self._stop_event.is_set():
             now = datetime.now(timezone.utc)
             due_ids: list[str] = []
+            repaired = False
             with self._lock:
                 for job in self._jobs.values():
                     if not job.enabled or job.id in self._running_jobs:
@@ -410,9 +428,12 @@ class AutomationRunner:
                     next_dt = _parse_iso_utc(job.next_run_at)
                     if next_dt is None:
                         job.next_run_at = compute_next_run(job, now_utc=now)
+                        repaired = True
                         continue
                     if next_dt <= now:
                         due_ids.append(job.id)
+                if repaired:
+                    self._save()
             for job_id in due_ids:
                 self.run_job_now(job_id)
             if self._stop_event.wait(_POLL_INTERVAL_SEC):
@@ -456,7 +477,7 @@ class AutomationRunner:
 
         try:
             client = self._client_getter()
-            if client is None or not client.is_online():
+            if client is None or not client.check_health():
                 status = "skipped"
                 summary = "Skipped: Ollama server is offline."
                 output = summary
@@ -495,10 +516,16 @@ class AutomationRunner:
                 self._history.insert(0, record)
                 self._history = self._history[:_MAX_HISTORY]
                 self._save()
+                listeners = list(self._listeners)
 
             if on_complete is not None:
                 try:
                     on_complete(record)
+                except Exception:
+                    pass
+            for listener in listeners:
+                try:
+                    listener(record)
                 except Exception:
                     pass
 
@@ -516,7 +543,7 @@ class AutomationRunner:
         ]
 
         if not job.use_tools:
-            resp = client.chat(model=model, messages=messages)
+            resp = client.chat(model=model, messages=messages, stop_event=self._stop_event)
             return str((resp or {}).get("content") or "").strip()
 
         registry = BrainstormToolRegistry(
@@ -524,6 +551,9 @@ class AutomationRunner:
             app=self._app,
             mcp_manager=getattr(self._app, "mcp_manager", None),
             terminal_runner=TerminalRunner(policy="auto_readonly"),
+            stop_event_getter=lambda: self._stop_event,
+            permission_mode_getter=lambda: "request_review",
+            tool_approval_cb=lambda *_args: False,
         )
         has_project = bool((job.project_path or "").strip())
         tools = registry.get_ollama_tools(
@@ -531,16 +561,21 @@ class AutomationRunner:
             include_web=True,
             include_self=True,
             include_mcp=True,
-            plan_mode=False,
+            plan_mode=True,
         )
 
         last_content = ""
         for _step in range(_MAX_TOOL_STEPS):
+            if self._stop_event.is_set():
+                break
             resp = client.chat(
                 model=model,
                 messages=messages,
                 tools=tools if tools else None,
+                stop_event=self._stop_event,
             )
+            if (resp or {}).get("aborted"):
+                break
             content = str((resp or {}).get("content") or "").strip()
             if content:
                 last_content = content

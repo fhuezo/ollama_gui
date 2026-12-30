@@ -368,6 +368,99 @@ class TestMCPHttpClient(unittest.TestCase):
         self.assertTrue(ok)
         self.assertIn("[image: image/png, 4 chars base64]", out)
 
+    @patch("ollama_gui.services.mcp_manager.requests.post")
+    def test_http_sse_multiline_data_and_missing_id_raises(self, mock_post: MagicMock) -> None:
+        sse_multiline = self._make_response(
+            headers={"Content-Type": "text/event-stream"},
+            text=(
+                "event: message\n"
+                'data: {"jsonrpc": "2.0", "id": 99, "result": {"wrong": true}}\n\n'
+                "event: message\n"
+                'data: {"jsonrpc": "2.0",\n'
+                'data: "id": 1,\n'
+                'data: "result": {"protocolVersion": "2024-11-05"}}\n\n'
+            ),
+        )
+        sse_notif = self._make_response(status_code=202, text="")
+        sse_wrong_only = self._make_response(
+            headers={"Content-Type": "text/event-stream"},
+            text='data: {"jsonrpc": "2.0", "id": 999, "result": {}}\n\n',
+        )
+        mock_post.side_effect = [sse_multiline, sse_notif, sse_wrong_only]
+
+        cfg = MCPServerConfig(name="sse-multi", transport="http", url="http://127.0.0.1:8188/mcp")
+        client = MCPHttpClient(cfg)
+        client.connect()
+        self.assertTrue(client.is_connected)
+
+        with self.assertRaises(RuntimeError):
+            client._request("tools/list", {})
+
+    def test_start_server_race_and_discover_tools_error_handling(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            mgr = MCPManager(config_path=Path(tmpdir) / "mcp_servers.json")
+            mgr.add_server("srv", transport="stdio", command="npx")
+
+            fake_client = MagicMock()
+            fake_client.is_connected = True
+            fake_client.list_tools.return_value = []
+
+            def _disable_during_connect() -> None:
+                mgr.toggle_server("srv", False)
+
+            fake_client.connect.side_effect = _disable_during_connect
+
+            with patch("ollama_gui.services.mcp_manager.MCPStdioClient", return_value=fake_client):
+                ok, msg = mgr.start_server("srv")
+            self.assertFalse(ok)
+            self.assertIn("disabled", msg)
+            fake_client.close.assert_called_once()
+
+            mgr.toggle_server("srv", True)
+            fake_client.list_tools.side_effect = RuntimeError("list failed")
+            with mgr._lock:
+                mgr._clients["srv"] = fake_client
+            tools = mgr.discover_tools("srv")
+            self.assertEqual(tools, [])
+            self.assertIn("list failed", mgr.get_server_status("srv")["last_error"])
+
+    def test_stdio_connect_uses_shutil_which_and_close_uses_taskkill_on_windows(self) -> None:
+        from ollama_gui.services.mcp_manager import MCPStdioClient
+
+        cfg = MCPServerConfig(name="npx-srv", transport="stdio", command="npx", args=["-y", "pkg"])
+        client = MCPStdioClient(cfg)
+
+        mock_proc = MagicMock()
+        mock_proc.pid = 4321
+        mock_proc.poll.return_value = None
+        mock_proc.stdout = MagicMock()
+        mock_proc.stdout.__iter__.return_value = iter([])
+        mock_proc.stdout.closed = False
+        mock_proc.stderr = MagicMock()
+        mock_proc.stderr.__iter__.return_value = iter([])
+        mock_proc.stderr.closed = False
+        mock_proc.stdin = MagicMock()
+        mock_proc.stdin.closed = False
+
+        with (
+            patch("ollama_gui.services.mcp_manager.shutil.which", return_value="C:\\nodejs\\npx.cmd") as mock_which,
+            patch("ollama_gui.services.mcp_manager.subprocess.Popen", return_value=mock_proc) as mock_popen,
+            patch.object(client, "_request", return_value={}),
+            patch.object(client, "_notify"),
+        ):
+            client.connect()
+
+        mock_which.assert_called_once()
+        self.assertEqual(mock_popen.call_args.args[0][0], "C:\\nodejs\\npx.cmd")
+
+        with (
+            patch("ollama_gui.services.mcp_manager.os.name", "nt"),
+            patch("ollama_gui.services.mcp_manager.subprocess.run") as mock_run,
+        ):
+            client.close()
+        mock_run.assert_called_once()
+        self.assertEqual(mock_run.call_args.args[0][:4], ["taskkill", "/F", "/T", "/PID"])
+
 
 class TestDiscoverLocalMCPConfigs(unittest.TestCase):
     """Tests for discover_local_mcp_configs() across formats and edge cases."""

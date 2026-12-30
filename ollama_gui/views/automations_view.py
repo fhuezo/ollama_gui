@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+import tkinter as tk
 from tkinter import filedialog
 
 import customtkinter as ctk
@@ -23,6 +25,7 @@ class AutomationsView(ctk.CTkFrame):
     def __init__(self, master, app=None, **kwargs) -> None:
         super().__init__(master, fg_color=theme.BG, corner_radius=0, **kwargs)
         self._app = app
+        self._closing = False
         self._runner: AutomationRunner = (
             getattr(app, "automation_runner", None)
             or AutomationRunner(lambda: getattr(app, "client", None), app=app)
@@ -30,10 +33,29 @@ class AutomationsView(ctk.CTkFrame):
         self._form_visible = False
         self._expanded_outputs: set[str] = set()
         self._known_models: list[str] = []
+        self._runner_listener = lambda: self._post_ui(self.refresh)
 
         self._build_ui()
-        self._refresh_model_choices()
+        if hasattr(self._runner, "add_listener"):
+            self._runner.add_listener(self._runner_listener)
         self.refresh()
+
+    def _post_ui(self, fn) -> None:
+        if getattr(self, "_closing", False) is True:
+            return
+        try:
+            self.after(0, lambda: (getattr(self, "_closing", False) is not True) and self.winfo_exists() and fn())
+        except (RuntimeError, tk.TclError):
+            pass
+
+    def destroy(self) -> None:
+        self._closing = True
+        if hasattr(self._runner, "remove_listener"):
+            try:
+                self._runner.remove_listener(self._runner_listener)
+            except Exception:
+                pass
+        super().destroy()
 
     # ------------------------------------------------------------------
     # UI Construction
@@ -366,7 +388,11 @@ class AutomationsView(ctk.CTkFrame):
             if not self._model_combo.get().strip():
                 self._model_combo.set(cleaned[0])
 
-        run_in_thread(_fetch, on_success=_apply, on_error=lambda _e: None)
+        run_in_thread(
+            _fetch,
+            on_success=lambda names: self._post_ui(lambda n=names: _apply(n)),
+            on_error=lambda _e: None,
+        )
 
     def _browse_project_dir(self) -> None:
         chosen = filedialog.askdirectory(title="Select Project Directory")
@@ -445,7 +471,16 @@ class AutomationsView(ctk.CTkFrame):
             daily_time = "02:00"
         else:
             schedule_type = "daily"
-            daily_time = raw_val or "02:00"
+            raw_time = raw_val or "02:00"
+            m = re.fullmatch(r"(\d{1,2}):(\d{2})", raw_time)
+            if not m:
+                self._set_feedback("Daily time must be in HH:MM format (00:00–23:59).", theme.RED)
+                return
+            hour, minute = int(m.group(1)), int(m.group(2))
+            if not (0 <= hour <= 23 and 0 <= minute <= 59):
+                self._set_feedback("Daily time must be between 00:00 and 23:59.", theme.RED)
+                return
+            daily_time = f"{hour:02d}:{minute:02d}"
             interval_minutes = 60
 
         job = self._runner.add_job(
@@ -475,6 +510,7 @@ class AutomationsView(ctk.CTkFrame):
         """Reload and render all configured automation job cards."""
         if not self.winfo_exists():
             return
+        self._refresh_model_choices()
         for child in self._list_frame.winfo_children():
             child.destroy()
 
@@ -719,9 +755,7 @@ class AutomationsView(ctk.CTkFrame):
 
     def _on_run_now(self, job_id: str) -> None:
         def _done(rec: AutomationRunRecord) -> None:
-            if not self.winfo_exists():
-                return
-            self.after(0, lambda r=rec: self._on_run_complete(r))
+            self._post_ui(lambda r=rec: self._on_run_complete(r))
 
         thread = self._runner.run_job_now(job_id, on_complete=_done)
         if thread is None:

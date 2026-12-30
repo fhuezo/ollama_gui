@@ -201,21 +201,27 @@ class OllamaClient:
             stream=True,
             timeout=(self._connect_timeout, 600),  # pulls can be very slow
         )
-        self._check(r)
-        for line in r.iter_lines():
-            if not line:
-                continue
+        try:
+            self._check(r)
+            for line in r.iter_lines():
+                if not line:
+                    continue
+                try:
+                    data = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                status = data.get("status", "")
+                completed = data.get("completed", 0)
+                total = data.get("total", 0)
+                if callback:
+                    callback(status, completed, total)
+                if "error" in data:
+                    raise OllamaError(data["error"])
+        finally:
             try:
-                data = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            status = data.get("status", "")
-            completed = data.get("completed", 0)
-            total = data.get("total", 0)
-            if callback:
-                callback(status, completed, total)
-            if "error" in data:
-                raise OllamaError(data["error"])
+                r.close()
+            except Exception:
+                pass
 
     # ------------------------------------------------------------------
     # Delete
@@ -342,18 +348,24 @@ class OllamaClient:
             stream=True,
             timeout=(self._connect_timeout, 600),
         )
-        self._check(r)
-        for line in r.iter_lines():
-            if not line:
-                continue
+        try:
+            self._check(r)
+            for line in r.iter_lines():
+                if not line:
+                    continue
+                try:
+                    data = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if callback:
+                    callback(data.get("status", ""))
+                if "error" in data:
+                    raise OllamaError(data["error"])
+        finally:
             try:
-                data = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if callback:
-                callback(data.get("status", ""))
-            if "error" in data:
-                raise OllamaError(data["error"])
+                r.close()
+            except Exception:
+                pass
 
     # ------------------------------------------------------------------
     # Chat & Generate (for the chat/test/benchmark panels)
@@ -391,14 +403,15 @@ class OllamaClient:
             stream=True,
             timeout=(self._connect_timeout, 300),
         )
-        self._check(r)
         full_content = ""
         full_thinking = ""
-        tool_calls: list[dict[str, Any]] = []
+        raw_tool_calls: list[dict[str, Any]] = []
+        indexed_calls: dict[int, dict[str, Any]] = {}
         last_meta: dict[str, Any] | None = None
         aborted = False
 
         try:
+            self._check(r)
             for line in r.iter_lines():
                 if stop_event is not None and stop_event.is_set():
                     aborted = True
@@ -412,13 +425,46 @@ class OllamaClient:
                 if "error" in data:
                     raise OllamaError(data["error"])
                 msg = data.get("message") or {}
-                content_chunk = msg.get("content", "")
-                thinking_chunk = msg.get("thinking", "")
+                content_chunk = msg.get("content") or ""
+                thinking_chunk = msg.get("thinking") or ""
                 chunk_tool_calls = msg.get("tool_calls")
                 if isinstance(chunk_tool_calls, list):
                     for tc in chunk_tool_calls:
-                        if isinstance(tc, dict):
-                            tool_calls.append(tc)
+                        if not isinstance(tc, dict):
+                            continue
+                        idx = tc.get("index")
+                        if isinstance(idx, int):
+                            entry = indexed_calls.get(idx)
+                            if entry is None:
+                                entry = {"function": {}}
+                                indexed_calls[idx] = entry
+                                raw_tool_calls.append(entry)
+                            for k, v in tc.items():
+                                if k != "function" and v is not None:
+                                    entry[k] = v
+                            fn = tc.get("function")
+                            if isinstance(fn, dict):
+                                dst_fn = entry.setdefault("function", {})
+                                if fn.get("name") and not dst_fn.get("name"):
+                                    dst_fn["name"] = fn["name"]
+                                args = fn.get("arguments")
+                                if isinstance(args, str):
+                                    prev = dst_fn.get("arguments")
+                                    if isinstance(prev, str):
+                                        dst_fn["arguments"] = prev + args
+                                    elif prev is None:
+                                        dst_fn["arguments"] = args
+                                elif isinstance(args, dict):
+                                    prev = dst_fn.get("arguments")
+                                    if isinstance(prev, dict):
+                                        prev.update(args)
+                                    else:
+                                        dst_fn["arguments"] = dict(args)
+                                for fk, fv in fn.items():
+                                    if fk not in ("name", "arguments") and fv is not None:
+                                        dst_fn[fk] = fv
+                        else:
+                            raw_tool_calls.append(dict(tc))
                 done = bool(data.get("done", False))
                 full_content += content_chunk
                 full_thinking += thinking_chunk
@@ -427,11 +473,27 @@ class OllamaClient:
                 if callback:
                     callback(content_chunk, thinking_chunk, done, data if done else None)
         finally:
-            if aborted:
-                try:
-                    r.close()
-                except Exception:
-                    pass
+            try:
+                r.close()
+            except Exception:
+                pass
+
+        tool_calls: list[dict[str, Any]] = []
+        for tc in raw_tool_calls:
+            fn = tc.get("function")
+            if isinstance(fn, dict):
+                fn_copy = dict(fn)
+                raw_args = fn_copy.get("arguments")
+                if isinstance(raw_args, str):
+                    try:
+                        parsed_args = json.loads(raw_args)
+                        fn_copy["arguments"] = parsed_args if isinstance(parsed_args, dict) else {}
+                    except json.JSONDecodeError:
+                        fn_copy["arguments"] = {}
+                elif raw_args is None:
+                    fn_copy["arguments"] = {}
+                tc = {**tc, "function": fn_copy}
+            tool_calls.append(tc)
 
         return {
             "content": full_content,
@@ -477,13 +539,11 @@ class OllamaClient:
             stream=True,
             timeout=(self._connect_timeout, 300),
         )
-        self._check(r)
         full_response = ""
-        aborted = False
         try:
+            self._check(r)
             for line in r.iter_lines():
                 if stop_event is not None and stop_event.is_set():
-                    aborted = True
                     break
                 if not line:
                     continue
@@ -493,7 +553,7 @@ class OllamaClient:
                     continue
                 if "error" in data:
                     raise OllamaError(data["error"])
-                token = data.get("response", "")
+                token = data.get("response") or ""
                 done = data.get("done", False)
                 full_response += token
                 if callback:
@@ -502,11 +562,10 @@ class OllamaClient:
                     except TypeError:
                         callback(token, done)
         finally:
-            if aborted:
-                try:
-                    r.close()
-                except Exception:
-                    pass
+            try:
+                r.close()
+            except Exception:
+                pass
         return full_response
 
     # ------------------------------------------------------------------

@@ -26,11 +26,18 @@ class TestClassifyCommand(unittest.TestCase):
             "RM -RF ~",
             "Format-Volume -DriveLetter C",
             "format c:",
+            "format d:",
             "rd /s /q c:\\",
+            "rd c:/ /q /s",
+            "rmdir /q /s d:/",
             "del /s /q c:\\",
+            "del /q /s e:\\",
             "shutdown /s /t 0",
             "Restart-Computer -Force",
             "Remove-Item C:\\ -Recurse -Force",
+            "Remove-Item -Recurse -Force D:\\",
+            "ri -r c:/",
+            "rm -r d:\\",
             "   ",
         ]
         for cmd in blocked:
@@ -52,7 +59,9 @@ class TestClassifyCommand(unittest.TestCase):
             "rg TerminalRunner",
             "findstr /s foo *.py",
             "where python",
+            "python -V",
             "python --version",
+            "node -v",
             "node --version",
             "cargo check",
             "npm test",
@@ -75,6 +84,15 @@ class TestClassifyCommand(unittest.TestCase):
             "git status; whoami",
             "mkdir new_folder",
             "python -c \"print('hi')\"",
+            "python -v",
+            "python -v -c \"print('hi')\"",
+            "python -V -c \"print('hi')\"",
+            "node -v -e \"console.log(1)\"",
+            "echo hello & whoami",
+            "echo hello\nwhoami",
+            "echo hello\rwhoami",
+            "echo (whoami)",
+            "echo @(whoami)",
         ]
         for cmd in mutating:
             with self.subTest(cmd=cmd):
@@ -185,6 +203,18 @@ class TestTerminalRunner(unittest.TestCase):
         self.assertTrue(res.timed_out)
         self.assertFalse(res.aborted)
         self.assertLess(res.duration_sec, 5.0)
+
+    def test_partial_output_survives_timeout(self) -> None:
+        runner = TerminalRunner(policy="auto_all")
+        py = f'& "{sys.executable}"' if sys.platform == "win32" else f'"{sys.executable}"'
+        res = runner.run(
+            f'{py} -c "import sys, time; sys.stdout.write(\'partial_ok\\n\'); sys.stdout.flush(); time.sleep(10)"',
+            cwd=".",
+            timeout_sec=1,
+        )
+        self.assertFalse(res.ok)
+        self.assertTrue(res.timed_out)
+        self.assertIn("partial_ok", res.stdout)
 
 
 class TestDiffAndGitStatus(unittest.TestCase):

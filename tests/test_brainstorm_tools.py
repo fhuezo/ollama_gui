@@ -18,15 +18,16 @@ from ollama_gui.utils.hardware import GPUInfo
 
 
 class _FakeStreamResponse:
-    def __init__(self, lines: list[dict]) -> None:
-        self.status_code = 200
+    def __init__(self, lines: list[dict], status_code: int = 200) -> None:
+        self.status_code = status_code
         self._lines = [json.dumps(item).encode("utf-8") for item in lines]
+        self.closed = False
 
     def iter_lines(self):
         return iter(self._lines)
 
     def close(self) -> None:
-        pass
+        self.closed = True
 
 
 class TestOllamaClientChatTools(unittest.TestCase):
@@ -97,6 +98,72 @@ class TestOllamaClientChatTools(unittest.TestCase):
         self.assertNotIn("tools", captured["json"])
         self.assertEqual(res["content"], "ok")
         self.assertEqual(res["tool_calls"], [])
+
+    def test_chat_and_generate_handle_none_fields_chunked_tools_and_close_on_error(self) -> None:
+        client = OllamaClient(base_url="http://localhost:11434")
+        resp = _FakeStreamResponse(
+            [
+                {
+                    "message": {
+                        "role": "assistant",
+                        "content": None,
+                        "thinking": None,
+                        "tool_calls": [
+                            {
+                                "index": 0,
+                                "id": "call_1",
+                                "type": "function",
+                                "function": {"name": "read_file", "arguments": '{"path": '},
+                            }
+                        ],
+                    }
+                },
+                {
+                    "message": {
+                        "role": "assistant",
+                        "content": "ok",
+                        "thinking": None,
+                        "tool_calls": [
+                            {"index": 0, "function": {"arguments": '"a.py"}'}},
+                            {"index": 1, "function": {"name": "bad", "arguments": "{not json"}},
+                        ],
+                    },
+                    "done": True,
+                },
+            ]
+        )
+        with patch.object(client._session, "post", return_value=resp):
+            res = client.chat(model="qwen3:8b", messages=[{"role": "user", "content": "hi"}])
+
+        self.assertTrue(resp.closed)
+        self.assertEqual(res["content"], "ok")
+        self.assertEqual(res["thinking"], "")
+        self.assertEqual(res["tool_calls"][0]["function"]["arguments"], {"path": "a.py"})
+        self.assertEqual(res["tool_calls"][1]["function"]["arguments"], {})
+
+        gen_resp = _FakeStreamResponse([{"response": None, "done": False}, {"response": "hi", "done": True}])
+        with patch.object(client._session, "post", return_value=gen_resp):
+            out = client.generate(model="qwen3:8b", prompt="hello")
+        self.assertEqual(out, "hi")
+        self.assertTrue(gen_resp.closed)
+
+        err_resp = _FakeStreamResponse([{"error": "boom"}])
+        with patch.object(client._session, "post", return_value=err_resp):
+            with self.assertRaises(Exception):
+                client.chat(model="qwen3:8b", messages=[{"role": "user", "content": "hi"}])
+        self.assertTrue(err_resp.closed)
+
+        pull_err = _FakeStreamResponse([{"error": "pull fail"}])
+        with patch.object(client._session, "post", return_value=pull_err):
+            with self.assertRaises(Exception):
+                client.pull_model("missing")
+        self.assertTrue(pull_err.closed)
+
+        create_err = _FakeStreamResponse([{"error": "create fail"}])
+        with patch.object(client._session, "post", return_value=create_err):
+            with self.assertRaises(Exception):
+                client.create_model("custom", from_model="qwen3:8b")
+        self.assertTrue(create_err.closed)
 
 
 class TestWorkspaceFileTools(unittest.TestCase):
@@ -176,6 +243,36 @@ class TestWorkspaceFileTools(unittest.TestCase):
         res_abs = self.registry.execute("read_file", {"path": str(self.outside)})
         self.assertFalse(res_abs.ok)
 
+    def test_create_and_edit_preserve_crlf_line_endings(self) -> None:
+        created = self.registry.execute(
+            "create_file", {"path": "crlf.txt", "content": "a\r\nb\r\n"}
+        )
+        self.assertTrue(created.ok)
+        raw = (self.root / "crlf.txt").read_bytes()
+        self.assertEqual(raw, b"a\r\nb\r\n")
+
+        edited = self.registry.execute(
+            "edit_file",
+            {"path": "crlf.txt", "target": "b\r\n", "replacement": "c\r\n"},
+        )
+        self.assertTrue(edited.ok)
+        self.assertEqual((self.root / "crlf.txt").read_bytes(), b"a\r\nc\r\n")
+
+    def test_symlink_escape_skipped_in_list_and_search(self) -> None:
+        link_path = self.root / "escape.txt"
+        try:
+            link_path.symlink_to(self.outside)
+        except OSError:
+            self.skipTest("Symlink creation not permitted in this environment")
+
+        listed = self.registry.execute("list_project_files", {})
+        self.assertTrue(listed.ok)
+        self.assertNotIn("escape.txt", listed.output)
+
+        searched = self.registry.execute("search_in_files", {"query": "secret"})
+        self.assertTrue(searched.ok)
+        self.assertNotIn("escape.txt", searched.output)
+
 
 class TestWebTools(unittest.TestCase):
     def setUp(self) -> None:
@@ -232,6 +329,26 @@ class TestWebTools(unittest.TestCase):
         self.assertNotIn("Menu Item", res.output)
         self.assertNotIn("Copyright 2026", res.output)
         self.assertNotIn("Enable JS", res.output)
+
+    def test_fetch_webpage_caps_bytes_and_rejects_binary_content_type(self) -> None:
+        pdf_resp = MagicMock()
+        pdf_resp.headers = {"Content-Type": "application/pdf"}
+        pdf_resp.raise_for_status = MagicMock()
+        with patch("ollama_gui.services.brainstorm_tools.requests.get", return_value=pdf_resp):
+            res_pdf = self.registry.execute("fetch_webpage", {"url": "https://example.com/doc.pdf"})
+        self.assertFalse(res_pdf.ok)
+        self.assertIn("Content-Type", res_pdf.output)
+        pdf_resp.close.assert_called_once()
+
+        big_resp = MagicMock()
+        big_resp.headers = {"Content-Type": "text/html; charset=utf-8"}
+        big_resp.encoding = "utf-8"
+        big_resp.raise_for_status = MagicMock()
+        big_resp.iter_content.return_value = [b"<p>" + b"A" * (1024 * 1024), b"B" * (2 * 1024 * 1024) + b"</p>"]
+        with patch("ollama_gui.services.brainstorm_tools.requests.get", return_value=big_resp):
+            res_big = self.registry.execute("fetch_webpage", {"url": "https://example.com/big", "max_chars": 200})
+        self.assertTrue(res_big.ok)
+        big_resp.close.assert_called_once()
 
 
 class TestSelfAndMcpTools(unittest.TestCase):
@@ -496,6 +613,7 @@ class TestV16ToolsAndPlanMode(unittest.TestCase):
             "apply_profile",
             "load_ollama_model",
             "unload_ollama_model",
+            "delegate_to_model",
         }
         self.assertTrue(plan_names.isdisjoint(mutating))
         for ro_tool in (
@@ -629,12 +747,15 @@ class TestLocalPermissionsEnforcement(unittest.TestCase):
         self.assertTrue((self.root / "auto.txt").exists())
         approval_cb.assert_not_called()
 
-        # MCP tool is auto-allowed under auto
+        # MCP tool, unload_ollama_model, and SENSITIVE_CONFIG_TOOLS prompt under auto
         mcp_res = reg.execute("mcp__demo__ping", {})
-        self.assertTrue(mcp_res.ok)
-        approval_cb.assert_not_called()
+        self.assertFalse(mcp_res.ok)
+        self.assertEqual(mcp_res.summary, "Denied by user (mcp__demo__ping)")
 
-        # add_mcp_server & update_model_settings prompt under auto
+        unload_res = reg.execute("unload_ollama_model", {"name": "qwen3:8b"})
+        self.assertFalse(unload_res.ok)
+        self.assertEqual(unload_res.summary, "Denied by user (unload_ollama_model)")
+
         add_res = reg.execute("add_mcp_server", {"name": "s1", "command": "npx"})
         self.assertFalse(add_res.ok)
         self.assertEqual(add_res.summary, "Denied by user (add_mcp_server)")
@@ -642,7 +763,44 @@ class TestLocalPermissionsEnforcement(unittest.TestCase):
         upd_res = reg.execute("update_model_settings", {"model": "qwen3:8b", "num_ctx": 8192})
         self.assertFalse(upd_res.ok)
         self.assertEqual(upd_res.summary, "Denied by user (update_model_settings)")
-        self.assertEqual(approval_cb.call_count, 2)
+        self.assertEqual(approval_cb.call_count, 4)
+
+    def test_fail_closed_without_approval_callback_and_request_review_covers_all_mutating(self) -> None:
+        reg_no_cb = BrainstormToolRegistry(
+            lambda: str(self.root),
+            permission_mode_getter=lambda: "request_review",
+            tool_approval_cb=None,
+        )
+        denied = reg_no_cb.execute("create_file", {"path": "x.txt", "content": "hi"})
+        self.assertFalse(denied.ok)
+        self.assertIn("no approval callback", denied.output)
+        self.assertFalse((self.root / "x.txt").exists())
+
+        approval_cb = MagicMock(return_value=False)
+        mock_client = MagicMock()
+        mock_client.chat.return_value = {"content": "ok", "tool_calls": [], "aborted": False}
+        app = SimpleNamespace(model_manager=MagicMock(), client=mock_client)
+        reg_rev = BrainstormToolRegistry(
+            lambda: str(self.root),
+            app=app,
+            permission_mode_getter=lambda: "request_review",
+            tool_approval_cb=approval_cb,
+            active_model_getter=lambda: "qwen3:8b",
+        )
+        for tool_name, args in (
+            ("remember_decision", {"note": "test"}),
+            ("load_ollama_model", {"name": "qwen3:8b"}),
+            ("unload_ollama_model", {"name": "qwen3:8b"}),
+            ("delegate_to_model", {"model": "qwen3:8b", "prompt": "hi"}),
+        ):
+            r = reg_rev.execute(tool_name, args)
+            self.assertFalse(r.ok, msg=tool_name)
+            self.assertIn("Denied by user", r.summary)
+
+        # Read-only run_subagent is allowed without prompting
+        sub = reg_rev.execute("run_subagent", {"role": "Reader", "task": "Summarize"})
+        self.assertTrue(sub.ok)
+        self.assertEqual(approval_cb.call_count, 4)
 
     def test_turbo_allows_all_tools_without_prompting(self) -> None:
         approval_cb = MagicMock(return_value=False)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import tkinter as tk
 from typing import Callable
 
 import customtkinter as ctk
@@ -58,7 +59,9 @@ class LocalPermissionsPopover(ctk.CTkToplevel):
         self._on_select = on_select
         self._current_mode = normalize_permission_mode(current_mode)
         self._settings_default = normalize_permission_mode(settings_default)
+        self._closed_by_focus_out = False
 
+        self._deactivate_windows_window_header_manipulation = True
         self.overrideredirect(True)
         self.configure(fg_color=theme.CARD_BG)
         self.attributes("-topmost", True)
@@ -197,8 +200,10 @@ class LocalPermissionsPopover(ctk.CTkToplevel):
     def _position_above(self, anchor_widget) -> None:
         try:
             self.update_idletasks()
-            width = 340
-            height = max(210, self.winfo_reqheight())
+            base_w = int(round(self._apply_window_scaling(340)))
+            base_h = int(round(self._apply_window_scaling(210)))
+            width = max(base_w, self.winfo_reqwidth())
+            height = max(base_h, self.winfo_reqheight())
             ax = anchor_widget.winfo_rootx()
             ay = anchor_widget.winfo_rooty()
             aw = anchor_widget.winfo_width()
@@ -213,9 +218,9 @@ class LocalPermissionsPopover(ctk.CTkToplevel):
                 y = ay + ah + 6
             x = max(mon_left + 8, min(x, max(mon_left + 8, mon_right - width - 8)))
             y = max(mon_top + 8, min(y, max(mon_top + 8, mon_bottom - height - 8)))
-            self.geometry(f"{width}x{height}+{x}+{y}")
+            tk.Toplevel.geometry(self, f"{width}x{height}+{x}+{y}")
         except Exception:
-            self.geometry("340x230")
+            tk.Toplevel.geometry(self, "340x230")
 
     def _on_focus_out(self, _event=None) -> None:
         if not self.winfo_exists():
@@ -227,10 +232,13 @@ class LocalPermissionsPopover(ctk.CTkToplevel):
             return
         focused = self.focus_get()
         if focused is None:
+            self._closed_by_focus_out = True
             self.destroy()
             return
         try:
             if focused.winfo_toplevel() is not self:
+                self._closed_by_focus_out = True
                 self.destroy()
         except Exception:
+            self._closed_by_focus_out = True
             self.destroy()
