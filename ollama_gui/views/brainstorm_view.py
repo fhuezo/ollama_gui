@@ -33,6 +33,7 @@ from ollama_gui.services.voice_engine import (
     WHISPER_MODELS,
     SentenceSplitter,
     VoiceEngine,
+    get_voice_logger,
 )
 from ollama_gui.utils import config, theme
 from ollama_gui.utils.formatting import format_ctx_short, format_relative_time, truncate
@@ -134,8 +135,8 @@ class BrainstormView(ctk.CTkFrame):
         self._last_stt_sec: float = 0.0
         self._last_meta: dict[str, Any] | None = None
         self._in_thinking_block = False
-        # Plain floats read by PortAudio's C callback thread (never touch Tk widgets from audio thread)
-        self._vad_threshold: float = float(config.get("brainstorm_vad_threshold") or 0.02)
+        # Plain floats read by audio/VAD worker threads (never touch Tk widgets off main thread)
+        self._vad_prob: float = max(0.20, min(0.85, float(config.get("brainstorm_vad_prob") or 0.45)))
         self._silence_sec: float = float(config.get("brainstorm_silence_sec") or 0.9)
         self._hf_hearing_speech: bool = False
 
@@ -840,25 +841,32 @@ class BrainstormView(ctk.CTkFrame):
         self._hk_status_lbl.pack(side="left", padx=(0, 6))
         ToolTip(self._hk_status_lbl, "Global Hotkey Status\n\nGreen means the hotkey is registered system-wide with Windows.")
 
-        vad_lbl = ctk.CTkLabel(cfg_row2, text="VAD", font=ctk.CTkFont(size=10), text_color=self.TEXT_DIM)
-        vad_lbl.pack(side="right", padx=(0, 2))
+        self._vad_lbl = ctk.CTkLabel(
+            cfg_row2,
+            text=f"VAD {self._vad_prob:.2f}",
+            font=ctk.CTkFont(size=10),
+            text_color=self.TEXT_DIM,
+        )
+        self._vad_lbl.pack(side="right", padx=(0, 2))
         self._vad_slider = ctk.CTkSlider(
             cfg_row2,
-            from_=0.006,
-            to=0.08,
-            number_of_steps=37,
+            from_=0.20,
+            to=0.85,
+            number_of_steps=13,
             width=82,
             height=14,
             command=self._on_vad_slider_changed,
         )
-        self._vad_slider.set(self._vad_threshold)
+        self._vad_slider.set(self._vad_prob)
         self._vad_slider.pack(side="right", padx=(0, 4))
         vad_tip = (
-            "Hands-Free VAD Sensitivity\n\n"
-            "Controls how loud speech must be to trigger auto-listening.\n"
-            "Slide left for quieter voices, right to ignore keyboard/fan noise."
+            "Silero AI Voice Detection Sensitivity\n\n"
+            "• 0.20: Ultra-sensitive (great for quiet USB mics).\n"
+            "• 0.45: Balanced default (works across most mics).\n"
+            "• 0.85: Strict (ignores background noise or TV).\n"
+            "Mic bar turns amber when voice is locked on."
         )
-        ToolTip(vad_lbl, vad_tip)
+        ToolTip(self._vad_lbl, vad_tip)
         ToolTip(self._vad_slider, vad_tip)
 
         # Row 3: Transcript Box
@@ -1738,9 +1746,11 @@ class BrainstormView(ctk.CTkFrame):
         config.save({"brainstorm_speed": speed})
 
     def _on_vad_slider_changed(self, value: float) -> None:
-        val = round(float(value), 4)
-        self._vad_threshold = val
-        config.save({"brainstorm_vad_threshold": val})
+        val = round(max(0.20, min(0.85, float(value))), 2)
+        self._vad_prob = val
+        if hasattr(self, "_vad_lbl"):
+            self._vad_lbl.configure(text=f"VAD {val:.2f}")
+        config.save({"brainstorm_vad_prob": val})
 
     def _on_hotkey_changed(self, value: str) -> None:
         config.save({"brainstorm_hotkey": value})
@@ -1863,6 +1873,9 @@ class BrainstormView(ctk.CTkFrame):
         if not self.winfo_exists():
             return
         self._state_pill.configure(text=f"● {label}", text_color=color)
+        if hasattr(self, "_level_bar"):
+            bar_color = self.AMBER if (self._hf_hearing_speech or self._voice.is_recording) else self.GREEN
+            self._level_bar.configure(progress_color=bar_color)
         if self._generating or self._voice.is_speaking or self._voice.is_speech_session_active:
             self._talk_btn.configure(text="⏹ Interrupt", fg_color=self.RED, hover_color=theme.RED_HOVER)
         elif self._transcribing:
@@ -1976,6 +1989,7 @@ class BrainstormView(ctk.CTkFrame):
             self._stop_hands_free()
 
     def _start_hands_free(self) -> None:
+        logger = get_voice_logger()
         dev_idx = self._input_dev_map.get(self._mic_var.get())
         try:
             self._hf_hearing_speech = False
@@ -1990,37 +2004,45 @@ class BrainstormView(ctk.CTkFrame):
 
             self._voice.start_hands_free(
                 device_index=dev_idx,
-                threshold_getter=lambda: self._vad_threshold,
+                threshold_getter=lambda: self._vad_prob,
                 silence_getter=lambda: self._silence_sec,
                 on_level=self._on_level,
                 on_speech_start=_on_speech_start,
                 on_utterance_audio=self._on_hands_free_utterance,
             )
+            logger.info("UI Hands-Free activated: mic=%s prob=%.2f", self._mic_var.get(), self._vad_prob)
             self._set_state_ui("Ready (Just talk)", self.GREEN)
         except Exception as exc:
+            logger.exception("UI Hands-Free failed to start")
             self._hands_free_var.set(False)
             self._hf_hearing_speech = False
             self._append_text(f"❌ Hands-free mic error: {exc}\n", "error")
             self._set_state_ui("Idle", self.TEXT_DIM)
 
     def _stop_hands_free(self) -> None:
+        get_voice_logger().info("UI Hands-Free stopped")
         self._hf_hearing_speech = False
         self._voice.stop_hands_free()
         self._level_bar.set(0.0)
+        self._level_bar.configure(progress_color=self.GREEN)
         if not self._generating and not self._transcribing and not self._voice.is_speaking:
             self._set_state_ui("Idle", self.TEXT_DIM)
 
     def _on_hands_free_utterance(self, audio_np: Any) -> None:
+        logger = get_voice_logger()
         self._hf_hearing_speech = False
         if self._generating or self._transcribing or self._voice.is_speaking or self._voice.is_speech_session_active:
+            logger.info("Skipping hands-free utterance because pipeline is busy")
             return
         self._voice.set_busy(True)
         self._transcribing = True
+        logger.info("UI starting hands-free STT: samples=%d model=%s", len(audio_np), self._whisper_var.get())
         if self.winfo_exists():
             self.after(0, lambda: self._set_state_ui("Transcribing...", self.BLUE))
         try:
             text, elapsed = self._voice.transcribe_audio(audio_np, model_size=self._whisper_var.get())
         except Exception as exc:
+            logger.exception("UI hands-free STT error")
             self._transcribing = False
             self._voice.set_busy(False)
             err_msg = str(exc)
@@ -2037,13 +2059,16 @@ class BrainstormView(ctk.CTkFrame):
             self.after(0, lambda t=text, e=elapsed: self._on_transcript_ready(t, e))
 
     def _on_transcript_ready(self, text: str, elapsed: float) -> None:
+        logger = get_voice_logger()
         self._transcribing = False
         self._hf_hearing_speech = False
         clean = (text or "").strip()
         if not clean:
+            logger.info("Transcript empty after %.2fs; returning to idle", elapsed)
             self._voice.set_busy(False)
             self._restore_idle_state()
             return
+        logger.info("Transcript ready (%.2fs, %d chars) -> starting turn", elapsed, len(clean))
         self._last_stt_sec = elapsed
         self._start_turn(clean)
 

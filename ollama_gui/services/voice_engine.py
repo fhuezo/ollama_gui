@@ -6,6 +6,8 @@ and non-voice installations continue to work without optional dependencies.
 
 from __future__ import annotations
 
+import logging
+from logging.handlers import RotatingFileHandler
 import os
 import queue
 import re
@@ -17,6 +19,52 @@ from typing import Any, Callable
 import requests
 
 VOICE_MODELS_DIR = Path.home() / ".ollama_gui" / "voice_models"
+BRAINSTORM_LOG_FILE = Path.home() / ".ollama_gui" / "brainstorm.log"
+_VOICE_LOGGER_NAME = "ollama_gui.brainstorm"
+_voice_logger_lock = threading.Lock()
+_voice_logger: logging.Logger | None = None
+
+
+def get_voice_logger() -> logging.Logger:
+    """Return the rotating diagnostic logger writing to ~/.ollama_gui/brainstorm.log."""
+    global _voice_logger
+    with _voice_logger_lock:
+        if _voice_logger is not None:
+            return _voice_logger
+        logger = logging.getLogger(_VOICE_LOGGER_NAME)
+        logger.setLevel(logging.INFO)
+        logger.propagate = False
+        if not logger.handlers:
+            try:
+                BRAINSTORM_LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
+                handler = RotatingFileHandler(
+                    BRAINSTORM_LOG_FILE,
+                    maxBytes=262_144,
+                    backupCount=1,
+                    encoding="utf-8",
+                )
+                handler.setFormatter(
+                    logging.Formatter("%(asctime)s [%(levelname)s] %(message)s", "%Y-%m-%d %H:%M:%S")
+                )
+                logger.addHandler(handler)
+            except OSError:
+                logger.addHandler(logging.NullHandler())
+        _voice_logger = logger
+        return logger
+
+
+def normalize_audio_for_stt(audio_np: Any) -> Any:
+    """Normalize quiet microphone audio before Whisper STT without amplifying dead silence."""
+    import numpy as np
+
+    audio = np.asarray(audio_np, dtype=np.float32).reshape(-1)
+    if audio.size == 0:
+        return audio
+    peak = float(np.max(np.abs(audio)))
+    if 0.002 < peak < 0.25:
+        gain = 0.5 / peak
+        audio = np.clip(audio * gain, -1.0, 1.0).astype(np.float32, copy=False)
+    return audio
 KOKORO_MODEL_FILE = "kokoro-v1.0.onnx"
 KOKORO_VOICES_FILE = "voices-v1.0.bin"
 KOKORO_MODEL_URL = (
@@ -344,6 +392,104 @@ def load_project_context(
     return ("\n".join(sections).strip(), included)
 
 
+class SileroStreamVAD:
+    """Streaming neural Silero VAD v6 wrapper using ONNX Runtime on CPU (512-sample frames @ 16 kHz)."""
+
+    def __init__(self, session: Any = None, max_utterance_sec: float = 25.0) -> None:
+        self._session = session
+        self.max_utterance_sec: float = float(max_utterance_sec)
+        self._h: Any = None
+        self._c: Any = None
+        self._context: Any = None
+        self.in_speech: bool = False
+        self.above_sec: float = 0.0
+        self.silence_sec: float = 0.0
+        self.speech_sec: float = 0.0
+
+    def ensure_session(self) -> Any:
+        """Lazily load faster-whisper's bundled Silero VAD v6 ONNX session."""
+        if self._session is None:
+            from faster_whisper.vad import get_vad_model
+
+            self._session = get_vad_model().session
+        return self._session
+
+    def reset_utterance(self) -> None:
+        """Reset current utterance tracking while keeping recurrent LSTM state."""
+        self.in_speech = False
+        self.above_sec = 0.0
+        self.silence_sec = 0.0
+        self.speech_sec = 0.0
+
+    def reset_states(self) -> None:
+        """Reset utterance tracking and zero Silero LSTM + context buffers."""
+        self.reset_utterance()
+        import numpy as np
+
+        self._h = np.zeros((1, 1, 128), dtype="float32")
+        self._c = np.zeros((1, 1, 128), dtype="float32")
+        self._context = np.zeros(64, dtype="float32")
+
+    def score_chunk(self, chunk_512: Any) -> tuple[float, float]:
+        """Run one 512-sample 16 kHz mono float32 frame and return ``(speech_prob, rms)``."""
+        import numpy as np
+
+        session = self.ensure_session()
+        if self._h is None or self._c is None or self._context is None:
+            self.reset_states()
+        chunk = np.asarray(chunk_512, dtype="float32").reshape(-1)
+        rms = float(np.sqrt(np.mean(chunk * chunk))) if chunk.size else 0.0
+        inp = np.concatenate([self._context, chunk])[None, :]
+        self._context = chunk[-64:].copy()
+        out, self._h, self._c = session.run(
+            None,
+            {"input": inp, "h": self._h, "c": self._c},
+        )
+        return (float(out.reshape(-1)[0]), rms)
+
+    def process_frame(
+        self,
+        prob: float,
+        rms: float,
+        frame_dur: float,
+        prob_threshold: float,
+        silence_limit: float,
+        min_rms: float = 0.0012,
+    ) -> str:
+        """Update utterance state from one scored frame.
+
+        Returns one of ``'none'``, ``'speech_start'``, ``'speaking'``, or ``'speech_end'``.
+        """
+        p_on = max(0.15, min(0.92, float(prob_threshold)))
+        p_off = p_on * 0.70
+        sil_limit = max(0.4, float(silence_limit))
+
+        if not self.in_speech:
+            if prob >= p_on and rms >= min_rms:
+                self.above_sec += frame_dur
+                if self.above_sec >= 0.12:
+                    self.in_speech = True
+                    self.silence_sec = 0.0
+                    self.speech_sec = self.above_sec
+                    return "speech_start"
+                return "none"
+            self.above_sec = 0.0
+            return "none"
+
+        self.speech_sec += frame_dur
+        if self.speech_sec >= self.max_utterance_sec:
+            self.reset_utterance()
+            return "speech_end"
+        if prob < p_off or rms < min_rms:
+            self.silence_sec += frame_dur
+            if self.silence_sec >= sil_limit:
+                self.reset_utterance()
+                return "speech_end"
+            return "speaking"
+        self.silence_sec = 0.0
+        return "speaking"
+
+
 class AdaptiveVAD:
     """Energy-based Voice Activity Detector with adaptive ambient noise floor."""
 
@@ -373,7 +519,7 @@ class AdaptiveVAD:
 
         Returns one of ``'none'``, ``'speech_start'``, ``'speaking'``, or ``'speech_end'``.
         """
-        u_thresh = max(0.004, float(user_threshold))
+        u_thresh = max(0.002, float(user_threshold))
         sil_limit = max(0.4, float(silence_limit))
         speech_thresh = max(u_thresh, self.noise_floor * 2.4)
         silence_thresh = max(u_thresh * 0.85, self.noise_floor * 1.5)
@@ -423,8 +569,11 @@ class VoiceEngine:
 
         # Hands-free VAD state
         self._hf_stream: Any = None
+        self._hf_thread: threading.Thread | None = None
+        self._hf_stop = threading.Event()
         self._hf_active = False
         self._hf_busy = False
+        self._hf_backend: str = ""
         self._hf_force_send = threading.Event()
 
         # Streaming TTS state
@@ -450,6 +599,10 @@ class VoiceEngine:
     @property
     def is_hands_free(self) -> bool:
         return self._hf_active
+
+    @property
+    def hf_backend(self) -> str:
+        return self._hf_backend
 
     @property
     def is_speaking(self) -> bool:
@@ -596,21 +749,46 @@ class VoiceEngine:
         """Transcribe a 16 kHz mono float32 numpy array using faster-whisper CPU int8."""
         import numpy as np
 
+        logger = get_voice_logger()
         if audio_np is None or len(audio_np) < 1600:
             return ("", 0.0)
-        audio = np.asarray(audio_np, dtype=np.float32).reshape(-1)
+        raw_audio = np.asarray(audio_np, dtype=np.float32).reshape(-1)
+        dur_sec = len(raw_audio) / 16000.0
+        raw_rms = float(np.sqrt(np.mean(raw_audio * raw_audio))) if raw_audio.size else 0.0
+        raw_peak = float(np.max(np.abs(raw_audio))) if raw_audio.size else 0.0
+        audio = normalize_audio_for_stt(raw_audio)
         t0 = time.perf_counter()
-        stt = self.load_stt(model_size)
-        language = "en" if model_size.endswith(".en") else None
-        segments, _info = stt.transcribe(
-            audio,
-            beam_size=1,
-            vad_filter=True,
-            language=language,
-        )
-        text = " ".join(seg.text.strip() for seg in segments if seg.text and seg.text.strip()).strip()
-        elapsed = time.perf_counter() - t0
-        return (text, elapsed)
+        try:
+            stt = self.load_stt(model_size)
+            language = "en" if model_size.endswith(".en") else None
+            segments, _info = stt.transcribe(
+                audio,
+                beam_size=1,
+                vad_filter=True,
+                language=language,
+            )
+            text = " ".join(seg.text.strip() for seg in segments if seg.text and seg.text.strip()).strip()
+            elapsed = time.perf_counter() - t0
+            logger.info(
+                "STT done: model=%s dur=%.2fs raw_rms=%.5f raw_peak=%.5f elapsed=%.2fs chars=%d%s",
+                model_size,
+                dur_sec,
+                raw_rms,
+                raw_peak,
+                elapsed,
+                len(text),
+                " (empty)" if not text else "",
+            )
+            return (text, elapsed)
+        except Exception:
+            logger.exception(
+                "STT failed: model=%s dur=%.2fs raw_rms=%.5f raw_peak=%.5f",
+                model_size,
+                dur_sec,
+                raw_rms,
+                raw_peak,
+            )
+            raise
 
     # ------------------------------------------------------------------
     # Push-to-Talk / Toggle Recording
@@ -637,7 +815,7 @@ class VoiceEngine:
             self._rec_frames.append(frame)
             if on_level:
                 rms = float(np.sqrt(np.mean(frame * frame))) if len(frame) else 0.0
-                on_level(min(1.0, rms * 8.0))
+                on_level(min(1.0, rms * 14.0))
 
         self._rec_stream = sd.InputStream(
             samplerate=16000,
@@ -690,107 +868,194 @@ class VoiceEngine:
         on_speech_start: Callable[[], None] | None,
         on_utterance_audio: Callable[[Any], None],
     ) -> None:
-        """Start continuous low-overhead adaptive RMS VAD mic monitoring."""
+        """Start continuous hands-free mic monitoring with Silero VAD v6 (RMS fallback)."""
         self.stop_hands_free()
         import numpy as np
         import sounddevice as sd
 
+        logger = get_voice_logger()
         self._hf_active = True
+        self._hf_stop.clear()
         self._hf_force_send.clear()
-        vad = AdaptiveVAD()
-        state: dict[str, Any] = {
-            "speech_frames": [],
-            "preroll": [],
-            "last_level_ts": 0.0,
-        }
         sr = 16000
-        block = 1024
+        block = 512  # 32 ms native Silero VAD v6 frame size
         frame_dur = block / sr
+        frame_q: queue.Queue[Any] = queue.Queue(maxsize=128)
+        last_level_ts = [0.0]
+
+        def _resolve_device_name() -> str:
+            try:
+                info = sd.query_devices(device_index, "input")
+                if isinstance(info, dict):
+                    return str(info.get("name", device_index))
+            except Exception:
+                pass
+            return "System Default" if device_index is None else str(device_index)
 
         def _callback(indata, frames, time_info, status) -> None:
             if not self._hf_active:
                 return
-            try:
-                frame = indata[:, 0].copy()
-                rms = float(np.sqrt(np.mean(frame * frame))) if len(frame) else 0.0
+            frame = indata[:, 0].copy()
+            if on_level:
                 now = time.monotonic()
-                if on_level and (now - state["last_level_ts"]) >= 0.065:
-                    state["last_level_ts"] = now
-                    on_level(min(1.0, rms * 8.0))
+                if (now - last_level_ts[0]) >= 0.065:
+                    last_level_ts[0] = now
+                    rms = float(np.sqrt(np.mean(frame * frame))) if len(frame) else 0.0
+                    on_level(min(1.0, rms * 14.0))
+            try:
+                frame_q.put_nowait(frame)
+            except queue.Full:
+                try:
+                    frame_q.get_nowait()
+                except queue.Empty:
+                    pass
+                try:
+                    frame_q.put_nowait(frame)
+                except queue.Full:
+                    pass
 
-                # Ignore mic input while TTS is speaking/draining, app is busy, or during echo tail
-                if (
-                    self._hf_busy
-                    or self._is_speaking
-                    or self._speech_session_active
-                    or self._rec_active
-                    or (now < self._cooldown_until)
-                ):
-                    vad.reset()
-                    state["speech_frames"] = []
-                    state["preroll"] = []
-                    self._hf_force_send.clear()
-                    return
+        def _vad_worker() -> None:
+            silero: SileroStreamVAD | None = None
+            adaptive: AdaptiveVAD | None = None
+            try:
+                candidate = SileroStreamVAD()
+                candidate.ensure_session()
+                candidate.reset_states()
+                silero = candidate
+                self._hf_backend = "silero_v6"
+            except Exception as exc:
+                logger.warning("Silero VAD unavailable, falling back to AdaptiveVAD: %s", exc)
+                adaptive = AdaptiveVAD(initial_noise_floor=0.002)
+                self._hf_backend = "adaptive_rms"
 
-                if self._hf_force_send.is_set():
-                    self._hf_force_send.clear()
-                    if state["speech_frames"]:
-                        audio = np.concatenate(state["speech_frames"], axis=0)
-                        vad.reset()
-                        state["speech_frames"] = []
-                        state["preroll"] = []
-                        if len(audio) >= int(sr * 0.25):
+            dev_name = _resolve_device_name()
+            logger.info(
+                "Hands-Free started: device=%s (%s) backend=%s threshold=%.3f silence=%.2fs",
+                device_index,
+                dev_name,
+                self._hf_backend,
+                float(threshold_getter()),
+                float(silence_getter()),
+            )
+
+            speech_frames: list[Any] = []
+            preroll: list[Any] = []
+            last_err_log = 0.0
+
+            while self._hf_active and not self._hf_stop.is_set():
+                try:
+                    frame = frame_q.get(timeout=0.1)
+                except queue.Empty:
+                    continue
+
+                try:
+                    now = time.monotonic()
+                    if (
+                        self._hf_busy
+                        or self._is_speaking
+                        or self._speech_session_active
+                        or self._rec_active
+                        or (now < self._cooldown_until)
+                    ):
+                        if silero is not None:
+                            silero.reset_states()
+                        elif adaptive is not None:
+                            adaptive.reset()
+                        speech_frames = []
+                        preroll = []
+                        self._hf_force_send.clear()
+                        continue
+
+                    if self._hf_force_send.is_set():
+                        self._hf_force_send.clear()
+                        if speech_frames:
+                            audio = np.concatenate(speech_frames, axis=0)
+                            if silero is not None:
+                                silero.reset_states()
+                            elif adaptive is not None:
+                                adaptive.reset()
+                            speech_frames = []
+                            preroll = []
+                            if len(audio) >= int(sr * 0.25):
+                                logger.info("Hands-Free force_send: dur=%.2fs", len(audio) / sr)
+                                threading.Thread(
+                                    target=on_utterance_audio,
+                                    args=(audio,),
+                                    daemon=True,
+                                ).start()
+                        continue
+
+                    thresh = float(threshold_getter())
+                    sil_limit = float(silence_getter())
+                    if silero is not None:
+                        prob, rms = silero.score_chunk(frame)
+                        event = silero.process_frame(prob, rms, frame_dur, thresh, sil_limit)
+                        metric_str = f"prob={prob:.3f} rms={rms:.5f} thresh={thresh:.2f}"
+                    else:
+                        assert adaptive is not None
+                        rms = float(np.sqrt(np.mean(frame * frame))) if len(frame) else 0.0
+                        # Map probability-scale slider (0.20..0.85) to quiet-friendly RMS (0.002..0.025)
+                        rms_thresh = thresh
+                        if thresh > 0.1:
+                            frac = max(0.0, min(1.0, (thresh - 0.20) / 0.65))
+                            rms_thresh = 0.002 + frac * 0.023
+                        event = adaptive.process_rms(rms, frame_dur, rms_thresh, sil_limit)
+                        metric_str = f"rms={rms:.5f} thresh={rms_thresh:.4f} floor={adaptive.noise_floor:.5f}"
+
+                    if event == "none":
+                        preroll.append(frame)
+                        if len(preroll) > 12:  # ~384 ms pre-roll
+                            preroll.pop(0)
+                    elif event == "speech_start":
+                        logger.info("speech_start (%s)", metric_str)
+                        speech_frames = list(preroll)
+                        speech_frames.append(frame)
+                        preroll = []
+                        if on_speech_start:
+                            on_speech_start()
+                    elif event == "speaking":
+                        speech_frames.append(frame)
+                    elif event == "speech_end":
+                        speech_frames.append(frame)
+                        audio = np.concatenate(speech_frames, axis=0)
+                        speech_frames = []
+                        preroll = []
+                        dur = len(audio) / sr
+                        peak = float(np.max(np.abs(audio))) if audio.size else 0.0
+                        logger.info("speech_end (dur=%.2fs peak=%.5f %s)", dur, peak, metric_str)
+                        if len(audio) >= int(sr * 0.28):
                             threading.Thread(
                                 target=on_utterance_audio,
                                 args=(audio,),
                                 daemon=True,
                             ).start()
-                    return
+                except Exception:
+                    now = time.monotonic()
+                    if (now - last_err_log) >= 2.0:
+                        last_err_log = now
+                        logger.exception("Error inside hands-free VAD worker")
 
-                thresh = float(threshold_getter())
-                sil_limit = float(silence_getter())
-                event = vad.process_rms(rms, frame_dur, thresh, sil_limit)
+            logger.info("Hands-Free worker stopped")
 
-                if event == "none":
-                    preroll: list[Any] = state["preroll"]
-                    preroll.append(frame)
-                    if len(preroll) > 8:
-                        preroll.pop(0)
-                elif event == "speech_start":
-                    state["speech_frames"] = list(state["preroll"])
-                    state["speech_frames"].append(frame)
-                    state["preroll"] = []
-                    if on_speech_start:
-                        on_speech_start()
-                elif event == "speaking":
-                    state["speech_frames"].append(frame)
-                elif event == "speech_end":
-                    state["speech_frames"].append(frame)
-                    audio = np.concatenate(state["speech_frames"], axis=0)
-                    state["speech_frames"] = []
-                    state["preroll"] = []
-                    if len(audio) >= int(sr * 0.30):
-                        threading.Thread(
-                            target=on_utterance_audio,
-                            args=(audio,),
-                            daemon=True,
-                        ).start()
-            except Exception:
-                # Never allow a callback exception to silently stall PortAudio
-                return
-
-        self._hf_stream = sd.InputStream(
-            samplerate=sr,
-            channels=1,
-            dtype="float32",
-            blocksize=block,
-            device=device_index,
-            callback=_callback,
-        )
-        self._hf_stream.start()
+        self._hf_thread = threading.Thread(target=_vad_worker, daemon=True, name="hands-free-vad")
+        self._hf_thread.start()
+        try:
+            self._hf_stream = sd.InputStream(
+                samplerate=sr,
+                channels=1,
+                dtype="float32",
+                blocksize=block,
+                device=device_index,
+                callback=_callback,
+            )
+            self._hf_stream.start()
+        except Exception:
+            self.stop_hands_free()
+            raise
 
     def stop_hands_free(self) -> None:
         self._hf_active = False
+        self._hf_stop.set()
         stream = self._hf_stream
         self._hf_stream = None
         if stream is not None:
@@ -799,6 +1064,10 @@ class VoiceEngine:
                 stream.close()
             except Exception:
                 pass
+        worker = self._hf_thread
+        self._hf_thread = None
+        if worker is not None and worker.is_alive() and threading.current_thread() is not worker:
+            worker.join(timeout=0.5)
 
     # ------------------------------------------------------------------
     # Streaming Kokoro TTS + Interruptible Playback

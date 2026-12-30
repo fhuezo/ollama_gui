@@ -1010,6 +1010,74 @@ class TestBrainstormVoice(unittest.TestCase):
         self.assertTrue(done_ev.wait(timeout=2.0))
         self.assertFalse(eng.is_speech_session_active)
 
+    def test_silero_stream_vad_state_machine(self) -> None:
+        from ollama_gui.services.voice_engine import SileroStreamVAD
+
+        vad = SileroStreamVAD(max_utterance_sec=2.0)
+        dt = 0.032
+
+        # Dead silence / below min_rms rejected even if prob is high
+        for _ in range(10):
+            self.assertEqual(vad.process_frame(0.95, 0.0005, dt, 0.45, 0.9), "none")
+        self.assertFalse(vad.in_speech)
+
+        # Single transient click rejected
+        self.assertEqual(vad.process_frame(0.90, 0.02, dt, 0.45, 0.9), "none")
+        self.assertEqual(vad.process_frame(0.05, 0.003, dt, 0.45, 0.9), "none")
+        self.assertFalse(vad.in_speech)
+
+        # Quiet speech (rms=0.004, prob=0.80) starts after >= 0.12s (4 frames * 0.032s = 0.128s)
+        events = [vad.process_frame(0.80, 0.004, dt, 0.45, 0.9) for _ in range(4)]
+        self.assertEqual(events[-1], "speech_start")
+        self.assertTrue(vad.in_speech)
+
+        # Hysteresis: prob=0.35 >= p_off (0.45*0.70=0.315) stays speaking without building silence
+        for _ in range(5):
+            self.assertEqual(vad.process_frame(0.35, 0.004, dt, 0.45, 0.9), "speaking")
+        self.assertEqual(vad.silence_sec, 0.0)
+
+        # Silence auto-ends within ~0.9s (30 frames * 0.032s = 0.96s)
+        end_events = [vad.process_frame(0.05, 0.002, dt, 0.45, 0.9) for _ in range(30)]
+        self.assertIn("speech_end", end_events)
+        self.assertFalse(vad.in_speech)
+
+        # Max utterance cap triggers speech_end even during continuous speech
+        vad2 = SileroStreamVAD(max_utterance_sec=0.5)
+        all_evs = [vad2.process_frame(0.90, 0.01, dt, 0.45, 0.9) for _ in range(25)]
+        self.assertIn("speech_start", all_evs)
+        self.assertIn("speech_end", all_evs)
+
+    def test_normalize_audio_for_stt(self) -> None:
+        try:
+            import numpy as np
+        except ImportError:
+            self.skipTest("numpy not installed")
+        from ollama_gui.services.voice_engine import normalize_audio_for_stt
+
+        quiet = np.array([0.0, 0.04, -0.02, 0.01], dtype=np.float32)
+        normed = normalize_audio_for_stt(quiet)
+        self.assertAlmostEqual(float(np.max(np.abs(normed))), 0.5, places=4)
+
+        silence = np.array([0.0, 0.0005, -0.0003], dtype=np.float32)
+        np.testing.assert_allclose(normalize_audio_for_stt(silence), silence)
+
+        loud = np.array([0.0, 0.6, -0.4], dtype=np.float32)
+        np.testing.assert_allclose(normalize_audio_for_stt(loud), loud)
+
+    def test_silero_onnx_live_if_available(self) -> None:
+        try:
+            import numpy as np
+            from faster_whisper.vad import get_vad_model
+        except Exception:
+            self.skipTest("faster_whisper / onnxruntime / numpy not installed")
+        from ollama_gui.services.voice_engine import SileroStreamVAD
+
+        vad = SileroStreamVAD(session=get_vad_model().session)
+        vad.reset_states()
+        silence_chunk = np.zeros(512, dtype=np.float32)
+        probs = [vad.score_chunk(silence_chunk)[0] for _ in range(10)]
+        self.assertTrue(all(p < 0.25 for p in probs), f"Expected silence probs < 0.25, got {probs}")
+
 
 if __name__ == "__main__":
     unittest.main()
