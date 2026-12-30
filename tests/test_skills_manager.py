@@ -40,7 +40,13 @@ class TestSkillsManager(unittest.TestCase):
         )
         self.assertEqual(
             set(STARTER_SKILLS.keys()),
-            {"godot-gdscript", "python-architect", "code-reviewer", "game-designer"},
+            {
+                "godot-gdscript",
+                "python-architect",
+                "code-reviewer",
+                "game-designer",
+                "context-engineering",
+            },
         )
 
     def test_ensure_starter_skills_seeds_once_and_preserves_edits(self) -> None:

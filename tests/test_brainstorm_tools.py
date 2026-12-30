@@ -12,6 +12,7 @@ from unittest.mock import MagicMock, patch
 
 from ollama_gui.models.data_models import LocalModel
 from ollama_gui.services.brainstorm_tools import BrainstormToolRegistry
+from ollama_gui.services.context_offload import ScratchOffloader
 from ollama_gui.services.ollama_client import OllamaClient
 from ollama_gui.services.terminal_runner import CommandResult, normalize_permission_mode
 from ollama_gui.utils.hardware import GPUInfo
@@ -851,6 +852,188 @@ class TestLocalPermissionsEnforcement(unittest.TestCase):
         mcp_res = reg.execute("mcp__demo__ping", {})
         self.assertTrue(mcp_res.ok)
         approval_cb.assert_not_called()
+
+
+class TestV190OffloadingGuideAndSettingsTools(unittest.TestCase):
+    """Verify v1.9.0 scratch offloading, guide, and permission-gated Brainstorm settings tools."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name) / "proj"
+        self.root.mkdir()
+        self.scratch_dir = Path(self._tmp.name) / "scratch"
+        self.offloader = ScratchOffloader(
+            base_dir=self.scratch_dir,
+            threshold_chars=120,
+            preview_chars=60,
+        )
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_offloading_oversized_and_passthrough_small_plus_scratch_tools(self) -> None:
+        (self.root / "small.txt").write_text("short line\n", encoding="utf-8")
+        big_lines = [f"line {i:03d}: alpha beta gamma delta" for i in range(1, 35)]
+        big_lines[19] = "line 020: NEEDLE_FOUND_HERE"
+        (self.root / "big.txt").write_text("\n".join(big_lines) + "\n", encoding="utf-8")
+
+        reg = BrainstormToolRegistry(
+            lambda: str(self.root),
+            scratch_offloader=self.offloader,
+        )
+
+        # Small output passes through untouched
+        small_res = reg.execute("read_file", {"path": "small.txt"})
+        self.assertTrue(small_res.ok)
+        self.assertNotIn("[offloaded:", small_res.summary)
+        self.assertIn("short line", small_res.output)
+        self.assertFalse(self.scratch_dir.exists())
+
+        # Oversized output is offloaded and inspectable via read_scratch / search_scratch
+        big_res = reg.execute("read_file", {"path": "big.txt"})
+        self.assertTrue(big_res.ok)
+        self.assertIn("[offloaded:", big_res.summary)
+        self.assertIn("scratch_id=", big_res.output)
+        scratch_id = big_res.summary.split("[offloaded:", 1)[1].rstrip("]")
+
+        read_sc = reg.execute(
+            "read_scratch",
+            {"scratch_id": scratch_id, "start_line": 18, "end_line": 22},
+        )
+        self.assertTrue(read_sc.ok)
+        self.assertIn("NEEDLE_FOUND_HERE", read_sc.output)
+
+        search_sc = reg.execute(
+            "search_scratch",
+            {"scratch_id": scratch_id, "query": "NEEDLE_FOUND"},
+        )
+        self.assertTrue(search_sc.ok)
+        self.assertIn("NEEDLE_FOUND_HERE", search_sc.output)
+
+    def test_get_brainstorm_guide_topics_and_schema_availability(self) -> None:
+        reg = BrainstormToolRegistry(
+            lambda: str(self.root),
+            scratch_offloader=self.offloader,
+        )
+        names = {s["function"]["name"] for s in reg.get_ollama_tools(include_self=False, plan_mode=True)}
+        self.assertIn("read_scratch", names)
+        self.assertIn("search_scratch", names)
+        self.assertIn("get_brainstorm_guide", names)
+
+        noise = reg.execute("get_brainstorm_guide", {"topic": "noise"})
+        self.assertTrue(noise.ok)
+        self.assertIn("vad_prob", noise.output)
+
+        all_guide = reg.execute("get_brainstorm_guide", {"topic": "all"})
+        self.assertTrue(all_guide.ok)
+        self.assertIn("Noisy Rooms", all_guide.output)
+        self.assertIn("Call Mode", all_guide.output)
+
+        bad = reg.execute("get_brainstorm_guide", {"topic": "nonexistent_topic"})
+        self.assertFalse(bad.ok)
+        self.assertIn("Unknown guide topic", bad.output)
+
+    def test_get_and_update_brainstorm_settings_validation_and_permissions(self) -> None:
+        fake_cfg = {
+            "brainstorm_vad_prob": 0.45,
+            "brainstorm_silence_sec": 0.9,
+            "brainstorm_barge_in": True,
+            "brainstorm_kokoro_voice": "af_heart",
+            "brainstorm_speed": 1.1,
+            "brainstorm_whisper_model": "small.en",
+            "brainstorm_chimes": True,
+            "brainstorm_voice_sync": True,
+            "brainstorm_hands_free": True,
+            "local_permissions": "auto",
+        }
+        cb_calls: list[dict] = []
+        approval_cb = MagicMock(return_value=True)
+        reg = BrainstormToolRegistry(
+            lambda: str(self.root),
+            scratch_offloader=ScratchOffloader(base_dir=self.scratch_dir),
+            permission_mode_getter=lambda: fake_cfg["local_permissions"],
+            tool_approval_cb=approval_cb,
+            brainstorm_settings_cb=lambda updates: cb_calls.append(dict(updates)),
+        )
+
+        # Plan mode omits update_brainstorm_settings but keeps get_brainstorm_settings
+        plan_names = {s["function"]["name"] for s in reg.get_ollama_tools(plan_mode=True)}
+        self.assertIn("get_brainstorm_settings", plan_names)
+        self.assertNotIn("update_brainstorm_settings", plan_names)
+
+        with patch("ollama_gui.services.brainstorm_tools.config.get", side_effect=lambda k: fake_cfg.get(k)), \
+             patch("ollama_gui.services.brainstorm_tools.config.save", side_effect=lambda u: fake_cfg.update(u)) as mock_save:
+            got = reg.execute("get_brainstorm_settings")
+            self.assertTrue(got.ok)
+            parsed = json.loads(got.output)
+            self.assertEqual(parsed["current"]["brainstorm_vad_prob"], 0.45)
+            self.assertIn("af_heart", parsed["valid_options"]["kokoro_voice"])
+            self.assertIn("small.en", parsed["valid_options"]["whisper_model"])
+            approval_cb.assert_not_called()
+
+            # Valid update under auto -> prompts approval, saves, and fires callback
+            upd = reg.execute(
+                "update_brainstorm_settings",
+                {
+                    "vad_prob": 0.65,
+                    "silence_sec": 1.2,
+                    "barge_in": False,
+                    "kokoro_voice": "am_michael",
+                    "speed": 1.0,
+                    "whisper_model": "base.en",
+                    "chimes": False,
+                    "voice_sync": False,
+                    "hands_free": True,
+                    "local_permissions": "turbo",
+                },
+            )
+            self.assertTrue(upd.ok)
+            approval_cb.assert_called_once()
+            mock_save.assert_called_once()
+            expected_updates = {
+                "brainstorm_vad_prob": 0.65,
+                "brainstorm_silence_sec": 1.2,
+                "brainstorm_barge_in": False,
+                "brainstorm_kokoro_voice": "am_michael",
+                "brainstorm_speed": 1.0,
+                "brainstorm_whisper_model": "base.en",
+                "brainstorm_chimes": False,
+                "brainstorm_voice_sync": False,
+                "brainstorm_hands_free": True,
+                "local_permissions": "turbo",
+            }
+            self.assertEqual(cb_calls, [expected_updates])
+            self.assertIn("brainstorm_vad_prob: 0.65", upd.output)
+
+            # Invalid enum or out-of-range float rejected without calling save/cb
+            bad_vad = reg.execute("update_brainstorm_settings", {"vad_prob": 0.99})
+            self.assertFalse(bad_vad.ok)
+            self.assertIn("0.2", bad_vad.output)
+
+            bad_voice = reg.execute("update_brainstorm_settings", {"kokoro_voice": "unknown_voice"})
+            self.assertFalse(bad_voice.ok)
+            self.assertIn("Invalid kokoro_voice", bad_voice.output)
+
+            bad_perm = reg.execute("update_brainstorm_settings", {"local_permissions": "root"})
+            self.assertFalse(bad_perm.ok)
+            self.assertIn("Invalid local_permissions", bad_perm.output)
+
+            self.assertEqual(mock_save.call_count, 1)
+
+        # Denied under request_review
+        deny_cb = MagicMock(return_value=False)
+        reg_deny = BrainstormToolRegistry(
+            lambda: str(self.root),
+            scratch_offloader=self.offloader,
+            permission_mode_getter=lambda: "request_review",
+            tool_approval_cb=deny_cb,
+            brainstorm_settings_cb=lambda u: cb_calls.append(dict(u)),
+        )
+        with patch("ollama_gui.services.brainstorm_tools.config.save") as mock_save_deny:
+            denied = reg_deny.execute("update_brainstorm_settings", {"vad_prob": 0.55})
+            self.assertFalse(denied.ok)
+            self.assertEqual(denied.summary, "Denied by user (update_brainstorm_settings)")
+            mock_save_deny.assert_not_called()
 
 
 if __name__ == "__main__":

@@ -33,6 +33,8 @@ def generate_chime(kind: str, sample_rate: int = _DEFAULT_SAMPLE_RATE) -> Any:
     - ``"barge_in"``: crisp low-high tap (380 Hz -> 560 Hz, ~0.10s).
     - ``"tool_start"``: muted double-pip (640 Hz, two 0.04s pips).
     - ``"tool_done"``: warm resolve 2-note chord (523 Hz + 659 Hz, ~0.16s).
+    - ``"call_start"``: warm ascending 3-note connect chime (440 Hz -> 554 Hz -> 659 Hz, ~0.22s).
+    - ``"call_end"``: soft descending 2-note hang-up chime (554 Hz -> 392 Hz, ~0.18s).
 
     Raises ``ValueError`` for unknown chime kinds. Returns ``None`` if
     ``numpy`` is unavailable in the current environment.
@@ -62,6 +64,15 @@ def generate_chime(kind: str, sample_rate: int = _DEFAULT_SAMPLE_RATE) -> Any:
         root = _hann_sine(523.0, 0.160, sr, 0.06, np)
         third = _hann_sine(659.0, 0.160, sr, 0.06, np)
         audio = (root + third).astype(np.float32)
+    elif kind == "call_start":
+        note1 = _hann_sine(440.0, 0.070, sr, 0.10, np)
+        note2 = _hann_sine(554.0, 0.070, sr, 0.11, np)
+        note3 = _hann_sine(659.0, 0.080, sr, 0.12, np)
+        audio = np.concatenate([note1, note2, note3])
+    elif kind == "call_end":
+        note1 = _hann_sine(554.0, 0.085, sr, 0.11, np)
+        note2 = _hann_sine(392.0, 0.095, sr, 0.10, np)
+        audio = np.concatenate([note1, note2])
     else:
         raise ValueError(f"Unknown chime kind: {kind!r}")
 

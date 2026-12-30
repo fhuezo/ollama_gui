@@ -36,6 +36,7 @@
   - [🏷️ Persistent Model Nicknames](#️-persistent-model-nicknames)
   - [⚡ VSCode, Continue.dev & CLI Integration Helper](#-vscode-continuedev--cli-integration-helper)
   - [💬 Multi-Turn Test Chat with Thinking Traces](#-multi-turn-test-chat-with-thinking-traces)
+  - [✨ v1.9.0 Context Engineering, Self-Config & Studio Polish](#-v190-context-engineering-self-config--studio-polish)
   - [🎙️ v1.8.0 Voice-First Studio & Call Mode](#️-v180-voice-first-studio--call-mode)
   - [⚡ v1.7.0 Power-Pack](#-v170-power-pack)
   - [🧠 Brainstorm Agentic Studio & Local Antigravity (v1.6.0)](#-brainstorm-agentic-studio--local-antigravity-v160)
@@ -141,6 +142,12 @@ Ollama is fantastic for running LLMs locally, but working with long model tags (
 <p align="center">
   <img src="docs/screenshots/04_chat_playground.png" alt="Interactive Test Chat with Token Speed Metrics" width="850" />
 </p>
+
+### ✨ v1.9.0 Context Engineering, Self-Config & Studio Polish
+- **Lossless Tool-Output Offloading & KV-Cache Stability**: Oversized tool outputs (`>3500` chars) automatically offload to `~/.ollama_gui/scratch/` with compact previews inspectable via `read_scratch` and `search_scratch`; multi-step loops prune stale tool outputs, and system prompt sections are ordered from static to volatile for better Ollama KV-cache reuse.
+- **Persistent Knowledge Graph (`memory` MCP Preset) & `context-engineering` Skill**: Built-in `memory` MCP server preset (`@modelcontextprotocol/server-memory`) and starter `context-engineering` skill for clean context hygiene.
+- **Self-Config Guide & Live Brainstorm Settings Tools**: Models can consult `get_brainstorm_guide`, inspect `get_brainstorm_settings`, and tune VAD/voice/permission settings live via permission-gated `update_brainstorm_settings`.
+- **Call Chimes, Message Timestamps & Clearer Navigator Labels**: Distinct `call_start` / `call_end` chimes, local timestamps (`1:07 PM`) on transcript turns, and clearer **`+ Project`** / **`+ Workspace`** navigator buttons.
 
 ### 🎙️ v1.8.0 Voice-First Studio & Call Mode
 - **Explicit Call Mode (`📞 Start Call` / `📵 End Call`)**: Opens in clean Text Mode without grabbing the mic prematurely; prewarms Whisper STT & Kokoro TTS in the background when Brainstorm opens for zero-lag call start.

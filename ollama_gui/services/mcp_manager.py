@@ -91,6 +91,16 @@ MCP_PRESETS: dict[str, dict[str, Any]] = {
         "headers": {},
         "enabled": True,
     },
+    "memory": {
+        "transport": "stdio",
+        "command": "npx",
+        "args": ["-y", "@modelcontextprotocol/server-memory"],
+        "env": {},
+        "url": "",
+        "headers": {},
+        "enabled": True,
+        "description": "Anthropic's local Knowledge Graph memory bank for persistent facts across sessions.",
+    },
 }
 
 

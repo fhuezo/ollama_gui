@@ -13,6 +13,7 @@ import sys
 import threading
 import time
 import tkinter as tk
+from datetime import datetime, timezone
 from pathlib import Path
 from tkinter import filedialog
 from typing import TYPE_CHECKING, Any
@@ -294,6 +295,7 @@ class BrainstormView(ctk.CTkFrame):
         self._sync_turn_user_text: str = ""
         self._sync_turn_model_label: str = ""
         self._sync_turn_thread_model: str = ""
+        self._turn_user_ts: str = ""
         self._interrupted_remaining: str = ""
 
         # Plain floats/strings read by audio/VAD/tool worker threads (never touch Tk widgets off main thread)
@@ -363,6 +365,7 @@ class BrainstormView(ctk.CTkFrame):
             active_model_getter=lambda: self._active_model_name,
             permission_mode_getter=lambda: self._permission_mode,
             tool_approval_cb=self._approve_tool_action,
+            brainstorm_settings_cb=self._apply_live_brainstorm_settings,
         )
 
         self._deps_ok, self._missing_deps = self._voice.check_dependencies()
@@ -1353,10 +1356,29 @@ class BrainstormView(ctk.CTkFrame):
         self._update_context_labels()
 
     def _render_projects_tab(self) -> None:
+        add_proj_btn = ctk.CTkButton(
+            self._nav_toolbar,
+            text="+ Project",
+            width=72,
+            height=24,
+            corner_radius=6,
+            fg_color=theme.SURFACE,
+            hover_color=theme.SURFACE_HOVER,
+            text_color=self.TEXT,
+            font=ctk.CTkFont(size=10),
+            command=self._add_single_project,
+        )
+        add_proj_btn.pack(side="left", padx=(0, 4))
+        ToolTip(
+            add_proj_btn,
+            "Add a Single Project Folder\n\n"
+            "Pick a specific game or app repo (e.g. G:\\DevProjects\\my_game) to brainstorm on directly.",
+        )
+
         add_root_btn = ctk.CTkButton(
             self._nav_toolbar,
-            text="+ Root",
-            width=64,
+            text="+ Workspace",
+            width=90,
             height=24,
             corner_radius=6,
             fg_color=theme.SURFACE,
@@ -1368,30 +1390,14 @@ class BrainstormView(ctk.CTkFrame):
         add_root_btn.pack(side="left", padx=(0, 4))
         ToolTip(
             add_root_btn,
-            "Add Workspace Root\n\n"
-            "Pick a parent folder (like G:\\DevProjects) to automatically\n"
-            "discover and list all project subfolders inside it.",
+            "Add a Workspace Parent Directory\n\n"
+            "Pick a folder that contains multiple projects (e.g. G:\\DevProjects) to auto-discover every project inside it.",
         )
-
-        add_proj_btn = ctk.CTkButton(
-            self._nav_toolbar,
-            text="+ Folder",
-            width=72,
-            height=24,
-            corner_radius=6,
-            fg_color=theme.SURFACE,
-            hover_color=theme.SURFACE_HOVER,
-            text_color=self.TEXT,
-            font=ctk.CTkFont(size=10),
-            command=self._add_single_project,
-        )
-        add_proj_btn.pack(side="left", padx=(0, 4))
-        ToolTip(add_proj_btn, "Add Single Project\n\nPin an individual folder anywhere on your PC into the list.")
 
         rescan_btn = ctk.CTkButton(
             self._nav_toolbar,
             text="↻",
-            width=28,
+            width=26,
             height=24,
             corner_radius=6,
             fg_color=theme.SURFACE,
@@ -2145,12 +2151,14 @@ class BrainstormView(ctk.CTkFrame):
             role = m.get("role", "")
             content = str(m.get("content", ""))
             thinking = str(m.get("thinking", ""))
+            ts_val = m.get("ts")
+            ts_arg = ts_val if isinstance(ts_val, str) else ""
             if role == "user":
-                self._append_text("You\n", "user")
+                self._append_speaker_header("You", "user", ts_arg)
                 self._append_text(f"{content}\n\n")
             else:
-                model_label = m.get("model") or self._model_var.get()
-                self._append_text(f"{model_label}\n", "assistant")
+                model_label = str(m.get("model") or self._model_var.get())
+                self._append_speaker_header(model_label, "assistant", ts_arg)
                 if thinking:
                     self._append_text(f"💭 {thinking}\n", "thinking")
                 self._transcript.configure(state="normal")
@@ -2576,7 +2584,7 @@ class BrainstormView(ctk.CTkFrame):
             )
         if self._hands_free_var.get() and not self._voice.is_hands_free and not self._voice.is_recording:
             self._start_hands_free()
-        play_chime("listen", self._out_dev_idx, self._chimes_enabled)
+        play_chime("call_start", self._out_dev_idx, self._chimes_enabled)
         self._restore_idle_state()
 
     def _end_voice_call(self) -> None:
@@ -2605,6 +2613,7 @@ class BrainstormView(ctk.CTkFrame):
                 hover_color=theme.SURFACE_HOVER,
                 text_color=self.TEXT_DIM,
             )
+        play_chime("call_end", self._out_dev_idx, self._chimes_enabled)
         self._restore_idle_state()
 
     def _toggle_mic_mute(self) -> None:
@@ -2931,6 +2940,68 @@ class BrainstormView(ctk.CTkFrame):
         label, color = format_permission_pill(norm)
         if hasattr(self, "_perm_btn") and self._perm_btn.winfo_exists():
             self._perm_btn.configure(text=label, text_color=color)
+
+    def _apply_live_brainstorm_settings(self, updates: dict[str, Any]) -> None:
+        """Apply validated Brainstorm settings updates onto live UI/engine state on the main thread."""
+        if not isinstance(updates, dict) or not updates:
+            return
+        snapshot = dict(updates)
+
+        def _apply() -> None:
+            if "brainstorm_vad_prob" in snapshot:
+                val = round(max(0.20, min(0.85, float(snapshot["brainstorm_vad_prob"]))), 2)
+                self._vad_prob = val
+                if hasattr(self, "_vad_lbl") and self._vad_lbl.winfo_exists():
+                    self._vad_lbl.configure(text=f"VAD {val:.2f}")
+            if "brainstorm_silence_sec" in snapshot:
+                sec = round(max(0.6, min(1.6, float(snapshot["brainstorm_silence_sec"]))), 2)
+                self._silence_sec = sec
+                if hasattr(self, "_pause_var"):
+                    self._pause_var.set(f"{sec:.1f}s")
+            if "brainstorm_barge_in" in snapshot:
+                enabled = bool(snapshot["brainstorm_barge_in"])
+                if hasattr(self, "_barge_in_var"):
+                    self._barge_in_var.set(enabled)
+                if hasattr(self, "_voice"):
+                    self._voice.set_barge_in_enabled(enabled)
+            if "brainstorm_kokoro_voice" in snapshot:
+                voice_val = str(snapshot["brainstorm_kokoro_voice"])
+                if voice_val in KOKORO_VOICES and hasattr(self, "_voice_var"):
+                    self._voice_var.set(voice_val)
+            if "brainstorm_speed" in snapshot:
+                spd = round(max(0.8, min(1.5, float(snapshot["brainstorm_speed"]))), 1)
+                if hasattr(self, "_speed_var"):
+                    self._speed_var.set(f"{spd:.1f}x")
+            if "brainstorm_whisper_model" in snapshot:
+                w_val = str(snapshot["brainstorm_whisper_model"])
+                if w_val in WHISPER_MODELS:
+                    self._whisper_model_name = w_val
+                    if hasattr(self, "_whisper_var"):
+                        self._whisper_var.set(w_val)
+            if "brainstorm_chimes" in snapshot:
+                c_val = bool(snapshot["brainstorm_chimes"])
+                self._chimes_enabled = c_val
+                if hasattr(self, "_chimes_var"):
+                    self._chimes_var.set(c_val)
+            if "brainstorm_voice_sync" in snapshot:
+                vs_val = bool(snapshot["brainstorm_voice_sync"])
+                self._voice_sync_enabled = vs_val
+                if hasattr(self, "_voice_sync_var"):
+                    self._voice_sync_var.set(vs_val)
+            if "brainstorm_hands_free" in snapshot:
+                hf_val = bool(snapshot["brainstorm_hands_free"])
+                if hasattr(self, "_hands_free_var"):
+                    self._hands_free_var.set(hf_val)
+            if "local_permissions" in snapshot:
+                norm = normalize_permission_mode(str(snapshot["local_permissions"]))
+                self._permission_mode = norm
+                if hasattr(self, "_terminal"):
+                    self._terminal.policy = norm
+                label, color = format_permission_pill(norm)
+                if hasattr(self, "_perm_btn") and self._perm_btn.winfo_exists():
+                    self._perm_btn.configure(text=label, text_color=color)
+
+        self._post_ui(_apply)
 
     def _cancel_active_approvals(self) -> None:
         for dlg, finish_fn in list(getattr(self, "_active_approvals", [])):
@@ -3451,6 +3522,7 @@ class BrainstormView(ctk.CTkFrame):
         images: list[str] | None = None,
     ) -> list[dict[str, Any]]:
         in_call = bool(getattr(self, "_in_call", False))
+        # Order system prompt parts from most stable to most volatile to maximize Ollama KV-cache reuse.
         sys_parts = [VOICE_MODE_SYSTEM_PREFIX if in_call else TEXT_MODE_SYSTEM_PREFIX]
         if tools_enabled:
             sys_parts.append(
@@ -3459,13 +3531,7 @@ class BrainstormView(ctk.CTkFrame):
                 "call connected MCP tools, and inspect or manage Ollama GUI. Use tools when needed "
                 "instead of guessing file contents, and keep spoken replies concise after tool calls."
             )
-        if self._project_context_md:
-            sys_parts.append(f"\nAttached Project Context:\n\n{self._project_context_md}")
         proj_path = getattr(self, "_active_project_path", "")
-        if isinstance(proj_path, str):
-            mem_text = load_project_memory(proj_path).strip()
-            if mem_text:
-                sys_parts.append(f"\nPersistent Project Memory:\n\n{mem_text}")
         skills_mgr = getattr(self, "_skills", None)
         if skills_mgr is not None and hasattr(skills_mgr, "build_system_prompt_extras"):
             persona = getattr(self, "_persona_name", "Collaborative Partner")
@@ -3481,6 +3547,12 @@ class BrainstormView(ctk.CTkFrame):
         plan_enabled = getattr(self, "_plan_mode_enabled", False)
         if isinstance(plan_enabled, bool) and plan_enabled:
             sys_parts.append(f"\n{build_plan_mode_instruction()}")
+        if self._project_context_md:
+            sys_parts.append(f"\nAttached Project Context:\n\n{self._project_context_md}")
+        if isinstance(proj_path, str):
+            mem_text = load_project_memory(proj_path).strip()
+            if mem_text:
+                sys_parts.append(f"\nPersistent Project Memory:\n\n{mem_text}")
         msgs: list[dict[str, Any]] = [{"role": "system", "content": "\n".join(sys_parts)}]
         if self._active_thread:
             for m in self._active_thread.messages:
@@ -3681,13 +3753,16 @@ class BrainstormView(ctk.CTkFrame):
                     self._active_thread.messages = msgs
                 self._update_context_meter()
             elif self._sync_saved_turn_id != turn_id and self._sync_turn_user_text:
-                msgs.append({"role": "user", "content": self._sync_turn_user_text})
+                user_ts = getattr(self, "_turn_user_ts", "") or datetime.now(timezone.utc).isoformat()
+                asst_ts = datetime.now(timezone.utc).isoformat()
+                msgs.append({"role": "user", "content": self._sync_turn_user_text, "ts": user_ts})
                 msgs.append(
                     {
                         "role": "assistant",
                         "content": marked_content,
                         "thinking": "",
                         "model": self._sync_turn_model_label or self._model_var.get(),
+                        "ts": asst_ts,
                     }
                 )
                 self._sync_thread_msg_index = len(msgs) - 1
@@ -3898,14 +3973,15 @@ class BrainstormView(ctk.CTkFrame):
             m_map.get(model, self._model_var.get()) if isinstance(m_map, dict) else self._model_var.get()
         )
         self._sync_turn_thread_model = executor_model
+        self._turn_user_ts = datetime.now(timezone.utc).isoformat()
 
-        self._append_text("You\n", "user")
+        self._append_speaker_header("You", "user", self._turn_user_ts)
         if images:
             n_img = len(images)
             self._append_text(f"🖼 [{n_img} image{'s' if n_img != 1 else ''} attached]\n", "dim")
         self._append_text(f"{user_text}\n\n")
         nick = planner_display if use_planner else self._model_var.get()
-        self._append_text(f"{nick}\n", "assistant")
+        self._append_speaker_header(nick, "assistant", None)
         mark_name = f"asst_{turn_id}"
         self._assistant_mark = mark_name
         self._mark_assistant_segment_start(mark_name)
@@ -4048,9 +4124,14 @@ class BrainstormView(ctk.CTkFrame):
                     self._post_ui(
                         lambda tid=turn_id: tid == self._turn_id and self._set_state_ui("Thinking...", self.BLUE)
                     )
+                send_messages = (
+                    tools_reg._offloader.prune_old_tool_messages(loop_messages, keep_recent_tool_msgs=3)
+                    if step >= 2 and hasattr(tools_reg, "_offloader")
+                    else loop_messages
+                )
                 res = self._client.chat(
                     model=model,
-                    messages=loop_messages,
+                    messages=send_messages,
                     options=options or None,
                     think=think_val,
                     keep_alive=keep_alive,
@@ -4239,14 +4320,24 @@ class BrainstormView(ctk.CTkFrame):
             and not (turn_id is not None and getattr(self, "_sync_saved_turn_id", 0) == turn_id)
         ):
             msgs = list(self._active_thread.messages)
-            msgs.append({"role": "user", "content": user_text})
+            user_ts = getattr(self, "_turn_user_ts", "") or datetime.now(timezone.utc).isoformat()
+            asst_ts = datetime.now(timezone.utc).isoformat()
+            msgs.append({"role": "user", "content": user_text, "ts": user_ts})
             m_map = getattr(self, "_model_to_display", None)
             msg_model_label = m_map.get(model, self._model_var.get()) if isinstance(m_map, dict) else self._model_var.get()
             saved_content = content
             if getattr(self, "_sync_interrupted", False) is True and turn_id == getattr(self, "_sync_turn_id", None):
                 heard = getattr(self, "_sync_heard_text", "")
                 saved_content = f"{heard}\n\n{_INTERRUPTED_MARKER}" if heard else _INTERRUPTED_MARKER
-            msgs.append({"role": "assistant", "content": saved_content, "thinking": thinking, "model": msg_model_label})
+            msgs.append(
+                {
+                    "role": "assistant",
+                    "content": saved_content,
+                    "thinking": thinking,
+                    "model": msg_model_label,
+                    "ts": asst_ts,
+                }
+            )
             self._sync_thread_msg_index = len(msgs) - 1
             if turn_id is not None:
                 self._sync_saved_turn_id = turn_id
@@ -4385,6 +4476,35 @@ class BrainstormView(ctk.CTkFrame):
     # ------------------------------------------------------------------
     # Transcript & Notes Export
     # ------------------------------------------------------------------
+
+    @staticmethod
+    def _format_msg_timestamp(ts_str: str | None = None) -> str:
+        """Format an ISO timestamp (or current local time if None) as e.g. '1:07 PM'."""
+        if ts_str == "":
+            return ""
+        try:
+            if ts_str is None:
+                dt = datetime.now().astimezone()
+            else:
+                raw = str(ts_str).strip()
+                if not raw:
+                    return ""
+                if raw.endswith("Z"):
+                    raw = raw[:-1] + "+00:00"
+                dt = datetime.fromisoformat(raw)
+                if dt.tzinfo is not None:
+                    dt = dt.astimezone()
+            return dt.strftime("%I:%M %p").lstrip("0")
+        except (ValueError, TypeError):
+            return ""
+
+    def _append_speaker_header(self, speaker: str, tag: str, ts_str: str | None = None) -> None:
+        """Insert a speaker heading with an optional dimmed local timestamp suffix."""
+        self._append_text(speaker, tag)
+        ts_label = self._format_msg_timestamp(ts_str)
+        if ts_label:
+            self._append_text(f"  {ts_label}", "dim")
+        self._append_text("\n")
 
     def _append_text(self, text: str, tag: str | None = None) -> None:
         self._transcript.configure(state="normal")

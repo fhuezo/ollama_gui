@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import fnmatch
 import json
+import math
 import os
 import threading
 import uuid
@@ -15,11 +16,14 @@ from urllib.parse import parse_qs, unquote, urlparse
 
 import requests
 
+from ollama_gui.services.brainstorm_guide import GUIDE_TOPICS, get_guide_section
 from ollama_gui.services.brainstorm_memory import (
     append_project_memory,
     load_project_memory,
 )
+from ollama_gui.services.context_offload import ScratchOffloader
 from ollama_gui.services.terminal_runner import compute_unified_diff, normalize_permission_mode
+from ollama_gui.services.voice_engine import KOKORO_VOICES, WHISPER_MODELS
 from ollama_gui.utils import config, hardware
 
 _IGNORED_DIRS = frozenset(
@@ -61,7 +65,13 @@ class ToolResult:
 
 MUTATING_FILE_TOOLS = frozenset({"create_file", "edit_file"})
 SENSITIVE_CONFIG_TOOLS = frozenset(
-    {"update_model_settings", "add_mcp_server", "toggle_mcp_server", "apply_profile"}
+    {
+        "update_model_settings",
+        "update_brainstorm_settings",
+        "add_mcp_server",
+        "toggle_mcp_server",
+        "apply_profile",
+    }
 )
 
 _MUTATING_TOOLS = frozenset(
@@ -71,6 +81,7 @@ _MUTATING_TOOLS = frozenset(
         "run_command",
         "remember_decision",
         "update_model_settings",
+        "update_brainstorm_settings",
         "add_mcp_server",
         "toggle_mcp_server",
         "apply_profile",
@@ -269,6 +280,8 @@ class BrainstormToolRegistry:
         active_model_getter: Callable[[], str] | None = None,
         permission_mode_getter: Callable[[], str] | None = None,
         tool_approval_cb: Callable[[str, str], bool] | None = None,
+        scratch_offloader: ScratchOffloader | None = None,
+        brainstorm_settings_cb: Callable[[dict[str, Any]], None] | None = None,
     ) -> None:
         self._project_root_getter = project_root_getter
         self._app = app
@@ -278,6 +291,8 @@ class BrainstormToolRegistry:
         self._active_model_getter = active_model_getter
         self._permission_mode_getter = permission_mode_getter
         self._tool_approval_cb = tool_approval_cb
+        self._offloader = scratch_offloader or ScratchOffloader()
+        self._brainstorm_settings_cb = brainstorm_settings_cb
         self.undo_manager = UndoManager()
 
     # ------------------------------------------------------------------
@@ -967,6 +982,187 @@ class BrainstormToolRegistry:
         return ToolResult(ok=True, summary=f"Read {len(content)} chars", output=content)
 
     # ------------------------------------------------------------------
+    # Scratch Inspection, Brainstorm Guide & Self-Config Tools
+    # ------------------------------------------------------------------
+
+    def read_scratch(
+        self,
+        scratch_id: str,
+        start_line: int = 1,
+        end_line: int = 120,
+    ) -> ToolResult:
+        """Read a line slice from an offloaded tool output scratch file."""
+        ok, out = self._offloader.read_scratch(
+            scratch_id=scratch_id,
+            start_line=start_line,
+            end_line=end_line,
+        )
+        return ToolResult(
+            ok=ok,
+            summary=f"Read scratch {scratch_id}" if ok else "Read scratch failed",
+            output=out,
+        )
+
+    def search_scratch(self, scratch_id: str, query: str) -> ToolResult:
+        """Search case-insensitively inside an offloaded tool output scratch file."""
+        ok, out = self._offloader.search_scratch(scratch_id=scratch_id, query=query)
+        return ToolResult(
+            ok=ok,
+            summary=f"Searched scratch {scratch_id}" if ok else "Search scratch failed",
+            output=out,
+        )
+
+    def get_brainstorm_guide(self, topic: str = "all") -> ToolResult:
+        """Return Brainstorm voice/agent troubleshooting and configuration guidance."""
+        text = get_guide_section(topic)
+        ok = not text.startswith("Unknown guide topic:")
+        return ToolResult(
+            ok=ok,
+            summary=f"Brainstorm guide ({topic})" if ok else "Unknown guide topic",
+            output=text,
+        )
+
+    def get_brainstorm_settings(self) -> ToolResult:
+        """Read current Brainstorm studio settings and valid parameter ranges/choices."""
+        payload = {
+            "current": {
+                "brainstorm_vad_prob": config.get("brainstorm_vad_prob"),
+                "brainstorm_silence_sec": config.get("brainstorm_silence_sec"),
+                "brainstorm_barge_in": config.get("brainstorm_barge_in"),
+                "brainstorm_kokoro_voice": config.get("brainstorm_kokoro_voice"),
+                "brainstorm_speed": config.get("brainstorm_speed"),
+                "brainstorm_whisper_model": config.get("brainstorm_whisper_model"),
+                "brainstorm_chimes": config.get("brainstorm_chimes"),
+                "brainstorm_voice_sync": config.get("brainstorm_voice_sync"),
+                "brainstorm_hands_free": config.get("brainstorm_hands_free"),
+                "local_permissions": config.get("local_permissions"),
+            },
+            "valid_options": {
+                "vad_prob": "0.20–0.85",
+                "silence_sec": "0.6–1.6",
+                "speed": "0.8–1.5",
+                "kokoro_voice": list(KOKORO_VOICES),
+                "whisper_model": list(WHISPER_MODELS),
+                "local_permissions": ["request_review", "auto", "turbo"],
+                "barge_in": "boolean",
+                "chimes": "boolean",
+                "voice_sync": "boolean",
+                "hands_free": "boolean",
+            },
+        }
+        return ToolResult(
+            ok=True,
+            summary="Read Brainstorm settings",
+            output=json.dumps(payload, indent=2),
+        )
+
+    @staticmethod
+    def _validate_float_range(name: str, raw: Any, low: float, high: float) -> float:
+        if isinstance(raw, bool):
+            raise ValueError(f"{name} must be a number between {low} and {high} (got {raw!r}).")
+        try:
+            val = float(raw)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"{name} must be a number between {low} and {high} (got {raw!r}).") from exc
+        if not math.isfinite(val) or val < low or val > high:
+            raise ValueError(f"{name} must be between {low} and {high} (got {val}).")
+        return round(val, 2)
+
+    @staticmethod
+    def _validate_bool_arg(name: str, raw: Any) -> bool:
+        if isinstance(raw, bool):
+            return raw
+        if isinstance(raw, str):
+            low = raw.strip().lower()
+            if low == "true":
+                return True
+            if low == "false":
+                return False
+        raise ValueError(f"{name} must be a boolean (got {raw!r}).")
+
+    def update_brainstorm_settings(
+        self,
+        vad_prob: float | None = None,
+        silence_sec: float | None = None,
+        barge_in: bool | None = None,
+        kokoro_voice: str | None = None,
+        speed: float | None = None,
+        whisper_model: str | None = None,
+        chimes: bool | None = None,
+        voice_sync: bool | None = None,
+        hands_free: bool | None = None,
+        local_permissions: str | None = None,
+    ) -> ToolResult:
+        """Validate, persist, and live-apply Brainstorm voice and permission settings."""
+        config_updates: dict[str, Any] = {}
+        try:
+            if vad_prob is not None:
+                config_updates["brainstorm_vad_prob"] = self._validate_float_range(
+                    "vad_prob", vad_prob, 0.20, 0.85
+                )
+            if silence_sec is not None:
+                config_updates["brainstorm_silence_sec"] = self._validate_float_range(
+                    "silence_sec", silence_sec, 0.6, 1.6
+                )
+            if speed is not None:
+                config_updates["brainstorm_speed"] = self._validate_float_range(
+                    "speed", speed, 0.8, 1.5
+                )
+            if barge_in is not None:
+                config_updates["brainstorm_barge_in"] = self._validate_bool_arg("barge_in", barge_in)
+            if chimes is not None:
+                config_updates["brainstorm_chimes"] = self._validate_bool_arg("chimes", chimes)
+            if voice_sync is not None:
+                config_updates["brainstorm_voice_sync"] = self._validate_bool_arg("voice_sync", voice_sync)
+            if hands_free is not None:
+                config_updates["brainstorm_hands_free"] = self._validate_bool_arg("hands_free", hands_free)
+            if kokoro_voice is not None:
+                voice_val = str(kokoro_voice).strip()
+                if voice_val not in KOKORO_VOICES:
+                    raise ValueError(
+                        f"Invalid kokoro_voice {kokoro_voice!r}. Valid choices: {', '.join(KOKORO_VOICES)}."
+                    )
+                config_updates["brainstorm_kokoro_voice"] = voice_val
+            if whisper_model is not None:
+                whisper_val = str(whisper_model).strip()
+                if whisper_val not in WHISPER_MODELS:
+                    raise ValueError(
+                        f"Invalid whisper_model {whisper_model!r}. Valid choices: {', '.join(WHISPER_MODELS)}."
+                    )
+                config_updates["brainstorm_whisper_model"] = whisper_val
+            if local_permissions is not None:
+                perm_val = str(local_permissions).strip().lower()
+                if perm_val not in ("request_review", "auto", "turbo"):
+                    raise ValueError(
+                        f"Invalid local_permissions {local_permissions!r}. "
+                        "Valid choices: request_review, auto, turbo."
+                    )
+                config_updates["local_permissions"] = perm_val
+        except ValueError as exc:
+            return ToolResult(ok=False, summary="Invalid Brainstorm setting", output=str(exc))
+
+        if not config_updates:
+            return ToolResult(
+                ok=False,
+                summary="No settings provided",
+                output="Provide at least one Brainstorm setting parameter to update.",
+            )
+
+        config.save(config_updates)
+        if self._brainstorm_settings_cb is not None:
+            try:
+                self._brainstorm_settings_cb(dict(config_updates))
+            except Exception:
+                pass
+
+        lines = [f"- {k}: {v}" for k, v in config_updates.items()]
+        return ToolResult(
+            ok=True,
+            summary=f"Updated {len(config_updates)} Brainstorm setting(s)",
+            output="Updated Brainstorm settings:\n" + "\n".join(lines),
+        )
+
+    # ------------------------------------------------------------------
     # MCP Management Delegation Tools
     # ------------------------------------------------------------------
 
@@ -1132,6 +1328,76 @@ class BrainstormToolRegistry:
                     ),
                 ]
             )
+
+        if include_self:
+            tools.extend(
+                [
+                    _schema(
+                        "get_brainstorm_settings",
+                        "Read current Brainstorm studio voice/permission settings and valid ranges/choices.",
+                        {},
+                    ),
+                    _schema(
+                        "update_brainstorm_settings",
+                        "Update Brainstorm studio voice, VAD, TTS, STT, or local permission settings live.",
+                        {
+                            "vad_prob": {"type": "number", "description": "VAD speech probability threshold (0.20–0.85)."},
+                            "silence_sec": {"type": "number", "description": "End-of-speech pause in seconds (0.6–1.6)."},
+                            "barge_in": {"type": "boolean", "description": "Enable voice barge-in interruption."},
+                            "kokoro_voice": {
+                                "type": "string",
+                                "description": f"Kokoro TTS voice ({', '.join(KOKORO_VOICES)}).",
+                            },
+                            "speed": {"type": "number", "description": "TTS playback speed (0.8–1.5)."},
+                            "whisper_model": {
+                                "type": "string",
+                                "description": f"Whisper STT model ({', '.join(WHISPER_MODELS)}).",
+                            },
+                            "chimes": {"type": "boolean", "description": "Enable subtle audio chimes."},
+                            "voice_sync": {"type": "boolean", "description": "Sync text reveal with spoken TTS."},
+                            "hands_free": {"type": "boolean", "description": "Enable hands-free VAD listening."},
+                            "local_permissions": {
+                                "type": "string",
+                                "description": "Local tool permission mode: request_review, auto, or turbo.",
+                            },
+                        },
+                    ),
+                ]
+            )
+
+        tools.extend(
+            [
+                _schema(
+                    "read_scratch",
+                    "Read a line range from an offloaded tool output scratch file.",
+                    {
+                        "scratch_id": {"type": "string", "description": "Scratch ID from an offloaded output preview."},
+                        "start_line": {"type": "integer", "description": "1-indexed start line (default 1)."},
+                        "end_line": {"type": "integer", "description": "1-indexed end line (default 120)."},
+                    },
+                    required=["scratch_id"],
+                ),
+                _schema(
+                    "search_scratch",
+                    "Search for text inside an offloaded tool output scratch file.",
+                    {
+                        "scratch_id": {"type": "string", "description": "Scratch ID from an offloaded output preview."},
+                        "query": {"type": "string", "description": "Case-insensitive search text."},
+                    },
+                    required=["scratch_id", "query"],
+                ),
+                _schema(
+                    "get_brainstorm_guide",
+                    "Read Brainstorm troubleshooting and configuration tips for a topic or 'all'.",
+                    {
+                        "topic": {
+                            "type": "string",
+                            "description": f"Topic name ('all', {', '.join(GUIDE_TOPICS.keys())}).",
+                        },
+                    },
+                ),
+            ]
+        )
 
         if include_self and self._app is not None:
             tools.extend(
@@ -1305,36 +1571,58 @@ class BrainstormToolRegistry:
                 mgr = self._require_mcp()
                 ok, output = mgr.call_tool(name, args)
                 summary = f"{name} {'ok' if ok else 'failed'}"
-                return ToolResult(ok=bool(ok), summary=summary, output=str(output))
+                res = ToolResult(ok=bool(ok), summary=summary, output=str(output))
+            else:
+                handlers: dict[str, Callable[..., ToolResult]] = {
+                    "list_project_files": self.list_project_files,
+                    "search_in_files": self.search_in_files,
+                    "read_file": self.read_file,
+                    "create_file": self.create_file,
+                    "edit_file": self.edit_file,
+                    "web_search": self.web_search,
+                    "fetch_webpage": self.fetch_webpage,
+                    "list_ollama_models": self.list_ollama_models,
+                    "get_gpu_status": self.get_gpu_status,
+                    "load_ollama_model": self.load_ollama_model,
+                    "unload_ollama_model": self.unload_ollama_model,
+                    "get_model_settings": self.get_model_settings,
+                    "update_model_settings": self.update_model_settings,
+                    "list_profiles": self.list_profiles,
+                    "apply_profile": self.apply_profile,
+                    "delegate_to_model": self.delegate_to_model,
+                    "run_subagent": self.run_subagent,
+                    "run_command": self.run_command,
+                    "remember_decision": self.remember_decision,
+                    "read_project_memory": self.read_project_memory,
+                    "read_scratch": self.read_scratch,
+                    "search_scratch": self.search_scratch,
+                    "get_brainstorm_guide": self.get_brainstorm_guide,
+                    "get_brainstorm_settings": self.get_brainstorm_settings,
+                    "update_brainstorm_settings": self.update_brainstorm_settings,
+                    "list_mcp_servers": self.list_mcp_servers,
+                    "add_mcp_server": self.add_mcp_server,
+                    "toggle_mcp_server": self.toggle_mcp_server,
+                }
+                handler = handlers.get(name)
+                if handler is None:
+                    return ToolResult(ok=False, summary="Unknown tool", output=f"Unknown tool: {name}")
+                res = handler(**args)
 
-            handlers: dict[str, Callable[..., ToolResult]] = {
-                "list_project_files": self.list_project_files,
-                "search_in_files": self.search_in_files,
-                "read_file": self.read_file,
-                "create_file": self.create_file,
-                "edit_file": self.edit_file,
-                "web_search": self.web_search,
-                "fetch_webpage": self.fetch_webpage,
-                "list_ollama_models": self.list_ollama_models,
-                "get_gpu_status": self.get_gpu_status,
-                "load_ollama_model": self.load_ollama_model,
-                "unload_ollama_model": self.unload_ollama_model,
-                "get_model_settings": self.get_model_settings,
-                "update_model_settings": self.update_model_settings,
-                "list_profiles": self.list_profiles,
-                "apply_profile": self.apply_profile,
-                "delegate_to_model": self.delegate_to_model,
-                "run_subagent": self.run_subagent,
-                "run_command": self.run_command,
-                "remember_decision": self.remember_decision,
-                "read_project_memory": self.read_project_memory,
-                "list_mcp_servers": self.list_mcp_servers,
-                "add_mcp_server": self.add_mcp_server,
-                "toggle_mcp_server": self.toggle_mcp_server,
-            }
-            handler = handlers.get(name)
-            if handler is None:
-                return ToolResult(ok=False, summary="Unknown tool", output=f"Unknown tool: {name}")
-            return handler(**args)
+            if (
+                res.ok
+                and name not in ("read_scratch", "search_scratch", "get_brainstorm_guide")
+                and len(res.output) > self._offloader.threshold_chars
+            ):
+                compact, scratch_id = self._offloader.maybe_offload(name, res.output)
+                if scratch_id is not None:
+                    return ToolResult(
+                        ok=res.ok,
+                        summary=f"{res.summary} [offloaded:{scratch_id}]",
+                        output=compact,
+                        undo_id=res.undo_id,
+                        changed_files=res.changed_files,
+                        diff=res.diff,
+                    )
+            return res
         except Exception as exc:
             return ToolResult(ok=False, summary=f"{name} error", output=f"{type(exc).__name__}: {exc}")

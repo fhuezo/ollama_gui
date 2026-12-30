@@ -85,6 +85,18 @@ description: Practical game design framing for core loops, feel, pacing, and pla
 - Identify player friction early: onboarding clarity, difficulty spikes, and camera/UI readability.
 - Balance systems with concrete numbers and playtestable hypotheses rather than vague adjectives.
 """,
+    "context-engineering": """---
+name: context-engineering
+description: Keep the context window lean with targeted reads, scratch offloading, durable memory, and subagents.
+---
+
+# Context Engineering
+
+- Use targeted `read_file` ranges (`start_line` / `end_line`) after searching instead of reading entire large files.
+- When a tool output is offloaded (`scratch_id=...`), use `read_scratch(scratch_id=..., start_line=..., end_line=...)` or `search_scratch(scratch_id=..., query=...)` to inspect only the relevant slice.
+- Save durable architectural facts, preferences, and decisions with `remember_decision` so they persist across compactions instead of repeating them in chat.
+- Delegate noisy multi-file codebase exploration or cross-file searches to `run_subagent` so intermediate output stays out of the main conversation.
+""",
 }
 
 _PROJECT_RULE_FILES: tuple[str, ...] = ("AGENTS.md", "CLAUDE.md", ".cursorrules")
