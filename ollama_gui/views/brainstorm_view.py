@@ -23,6 +23,7 @@ from ollama_gui.services.audio_chimes import play_chime
 from ollama_gui.services.brainstorm_memory import (
     apply_compaction,
     build_compaction_prompt,
+    estimate_messages_tokens,
     load_project_memory,
     memory_file_path,
     save_project_memory,
@@ -63,6 +64,7 @@ from ollama_gui.utils.hotkeys import GlobalHotkeyManager
 from ollama_gui.utils.threading_utils import run_in_thread
 from ollama_gui.views.components.artifact_drawer import ArtifactDrawer
 from ollama_gui.views.components.confirmation_dialog import ConfirmationDialog
+from ollama_gui.views.components.markdown_transcript import MarkdownTranscriptHelper
 from ollama_gui.views.components.mcp_dialog import MCPManagerDialog
 from ollama_gui.views.components.skills_dialog import SkillsManagerDialog
 from ollama_gui.views.components.tooltip import ToolTip, create_help_icon
@@ -264,6 +266,9 @@ class BrainstormView(ctk.CTkFrame):
         self._project_context_md: str = ""
         self._project_labels: list[str] = []
         self._pending_image_b64: str | None = None
+        self._search_matches: list[tuple[str, str]] = []
+        self._search_idx: int = 0
+        self._compacting: bool = False
 
         self._skills = SkillsManager()
         try:
@@ -448,7 +453,7 @@ class BrainstormView(ctk.CTkFrame):
         self._main = ctk.CTkFrame(self, fg_color=self.BG, corner_radius=0)
         self._main.grid(row=0, column=1, sticky="nsew")
         self._main.grid_columnconfigure(0, weight=1)
-        self._main.grid_rowconfigure(3, weight=1)
+        self._main.grid_rowconfigure(4, weight=1)
 
         # Row 0: Header Bar
         top = ctk.CTkFrame(self._main, fg_color="transparent")
@@ -584,6 +589,21 @@ class BrainstormView(ctk.CTkFrame):
         )
         export_btn.pack(side="left", padx=(0, 4))
         ToolTip(export_btn, "Export Thread as Markdown\n\nSave the current brainstorm conversation to a .md file.")
+
+        self._search_btn = ctk.CTkButton(
+            actions,
+            text="🔍",
+            width=30,
+            height=28,
+            corner_radius=7,
+            fg_color=theme.SURFACE,
+            hover_color=theme.SURFACE_HOVER,
+            text_color=self.TEXT,
+            font=ctk.CTkFont(size=11),
+            command=self._toggle_search_bar,
+        )
+        self._search_btn.pack(side="left", padx=(0, 4))
+        ToolTip(self._search_btn, "Search Transcript (Ctrl+F)\n\nFind text across the active brainstorm conversation.")
 
         clear_btn = ctk.CTkButton(
             actions,
@@ -725,6 +745,35 @@ class BrainstormView(ctk.CTkFrame):
             "Plan Mode (Read-Only)\n\n"
             "Restricts tools to read-only research and asks the model for\n"
             "a step-by-step plan in the Inspector before making changes.",
+        )
+
+        ctk.CTkLabel(
+            agent_bar,
+            text="Planner:",
+            font=ctk.CTkFont(size=10),
+            text_color=self.TEXT_DIM,
+        ).pack(side="left", padx=(0, 4))
+        self._planner_var = ctk.StringVar(value="Same as Active")
+        self._planner_menu = ctk.CTkOptionMenu(
+            agent_bar,
+            variable=self._planner_var,
+            values=["Same as Active"],
+            width=136,
+            height=24,
+            corner_radius=6,
+            fg_color=theme.SURFACE,
+            button_color=theme.SURFACE_HOVER,
+            button_hover_color=self.BLUE,
+            text_color=self.TEXT,
+            font=ctk.CTkFont(size=10),
+            command=self._on_planner_changed,
+        )
+        self._planner_menu.pack(side="left", padx=(0, 8))
+        ToolTip(
+            self._planner_menu,
+            "Dual-Model Planner + Executor Pairing\n\n"
+            "When Plan Mode is ON, use a dedicated reasoning/planner model to draft\n"
+            "the plan, then switch back to the active Executor model on Proceed.",
         )
 
         self._skills_btn = ctk.CTkButton(
@@ -927,6 +976,40 @@ class BrainstormView(ctk.CTkFrame):
             "Audio Chimes\n\n"
             "Play subtle low-volume earcons on speech lock-on,\n"
             "barge-in interruption, and tool start/completion.",
+        )
+
+        self._compact_btn = ctk.CTkButton(
+            agent_bar2,
+            text="🗜 Compact",
+            width=84,
+            height=24,
+            corner_radius=6,
+            fg_color=theme.SURFACE,
+            hover_color=theme.SURFACE_HOVER,
+            text_color=self.TEXT,
+            font=ctk.CTkFont(size=10),
+            command=self._compact_now,
+        )
+        self._compact_btn.pack(side="right", padx=(6, 0))
+        ToolTip(
+            self._compact_btn,
+            "Compact Thread Now\n\n"
+            "Summarizes older turns into a concise handoff while keeping\n"
+            "the most recent 6 messages intact.",
+        )
+
+        self._ctx_meter_lbl = ctk.CTkLabel(
+            agent_bar2,
+            text="~0 / 8k · 0%",
+            font=ctk.CTkFont(size=10, weight="bold"),
+            text_color=self.GREEN,
+        )
+        self._ctx_meter_lbl.pack(side="right", padx=(6, 4))
+        ToolTip(
+            self._ctx_meter_lbl,
+            "Estimated Context Window Usage\n\n"
+            "Approximate tokens in the active thread vs. the active model's\n"
+            "configured num_ctx (Green < 55%, Amber 55–80%, Red > 80%).",
         )
 
         # Row 2: Voice Controls & Settings Card
@@ -1312,7 +1395,80 @@ class BrainstormView(ctk.CTkFrame):
             "Shorter feels snappier; longer gives more thinking time mid-sentence.",
         )
 
-        # Row 3: Transcript Box
+        # Row 3: Inline Search Bar (hidden until Ctrl+F / 🔍)
+        self._search_bar = ctk.CTkFrame(
+            self._main,
+            fg_color=self.CARD_BG,
+            corner_radius=8,
+            border_width=1,
+            border_color=theme.BORDER,
+        )
+        self._search_var = ctk.StringVar()
+        self._search_entry = ctk.CTkEntry(
+            self._search_bar,
+            textvariable=self._search_var,
+            placeholder_text="Search transcript...",
+            height=26,
+            fg_color=theme.SURFACE,
+            border_color=theme.BORDER,
+            text_color=self.TEXT,
+            font=ctk.CTkFont(size=11),
+        )
+        self._search_entry.pack(side="left", fill="x", expand=True, padx=(8, 6), pady=4)
+        self._search_entry.bind("<KeyRelease>", lambda _e: self._run_search())
+        self._search_entry.bind("<Return>", lambda _e: self._search_next())
+        self._search_entry.bind("<Shift-Return>", lambda _e: self._search_prev())
+        self._search_entry.bind("<Escape>", lambda _e: self._close_search_bar())
+
+        self._search_count_lbl = ctk.CTkLabel(
+            self._search_bar,
+            text="0/0",
+            font=ctk.CTkFont(size=10),
+            text_color=self.TEXT_DIM,
+            width=44,
+        )
+        self._search_count_lbl.pack(side="left", padx=(0, 4))
+
+        ctk.CTkButton(
+            self._search_bar,
+            text="↑",
+            width=26,
+            height=24,
+            corner_radius=6,
+            fg_color=theme.SURFACE,
+            hover_color=theme.SURFACE_HOVER,
+            text_color=self.TEXT,
+            font=ctk.CTkFont(size=11),
+            command=self._search_prev,
+        ).pack(side="left", padx=(0, 3))
+
+        ctk.CTkButton(
+            self._search_bar,
+            text="↓",
+            width=26,
+            height=24,
+            corner_radius=6,
+            fg_color=theme.SURFACE,
+            hover_color=theme.SURFACE_HOVER,
+            text_color=self.TEXT,
+            font=ctk.CTkFont(size=11),
+            command=self._search_next,
+        ).pack(side="left", padx=(0, 3))
+
+        ctk.CTkButton(
+            self._search_bar,
+            text="✕",
+            width=26,
+            height=24,
+            corner_radius=6,
+            fg_color=theme.SURFACE,
+            hover_color=theme.SURFACE_HOVER,
+            text_color=self.TEXT_DIM,
+            font=ctk.CTkFont(size=11),
+            command=self._close_search_bar,
+        ).pack(side="left", padx=(0, 8))
+
+        # Row 4: Transcript Box
         self._transcript = ctk.CTkTextbox(
             self._main,
             fg_color=self.CARD_BG,
@@ -1324,11 +1480,11 @@ class BrainstormView(ctk.CTkFrame):
             wrap="word",
             state="disabled",
         )
-        self._transcript.grid(row=3, column=0, sticky="nsew", padx=16, pady=(0, 6))
+        self._transcript.grid(row=4, column=0, sticky="nsew", padx=16, pady=(0, 6))
 
-        # Row 4: Hybrid Text Input
+        # Row 5: Hybrid Text Input
         input_row = ctk.CTkFrame(self._main, fg_color="transparent")
-        input_row.grid(row=4, column=0, sticky="ew", padx=16, pady=(0, 12))
+        input_row.grid(row=5, column=0, sticky="ew", padx=16, pady=(0, 12))
         input_row.grid_columnconfigure(0, weight=1)
 
         self._input_box = ctk.CTkTextbox(
@@ -1365,6 +1521,9 @@ class BrainstormView(ctk.CTkFrame):
         self._send_btn.grid(row=0, column=1)
         ToolTip(self._send_btn, "Send Text Message\n\nSends your typed prompt using the active project context and thread.")
 
+        for w in (self, self._transcript, self._transcript._textbox, self._input_box, self._input_box._textbox):
+            w.bind("<Control-f>", lambda _e: self._open_search_bar())
+
     def apply_theme_tags(self) -> None:
         tb = self._transcript._textbox
         dark = ctk.get_appearance_mode().lower() == "dark"
@@ -1379,6 +1538,7 @@ class BrainstormView(ctk.CTkFrame):
             background="#1e293b" if dark else "#e2e8f0",
             font=("Consolas", 11),
         )
+        MarkdownTranscriptHelper.apply_theme_tags(tb, dark)
         if hasattr(self, "_artifact_drawer"):
             self._artifact_drawer.apply_theme_tags()
 
@@ -2090,6 +2250,131 @@ class BrainstormView(ctk.CTkFrame):
         else:
             self._ctx_summary_lbl.configure(text="No files pinned", text_color=self.TEXT_DIM)
             self._nav_footer_lbl.configure(text="Context: 0 files pinned")
+        self._update_context_meter()
+
+    def _update_context_meter(self) -> None:
+        if not hasattr(self, "_ctx_meter_lbl"):
+            return
+        model_name = self._display_to_model.get(self._model_var.get(), "")
+        saved_cfg = config.get_model_config(model_name) if model_name else {}
+        num_ctx = int(saved_cfg.get("num_ctx") or 8192)
+        msgs = list(self._active_thread.messages) if (self._active_thread and self._active_thread.messages) else []
+        tokens = estimate_messages_tokens(msgs)
+        pct = min(100, int(round((tokens / max(1, num_ctx)) * 100)))
+        tokens_str = f"{tokens / 1000:.1f}k" if tokens >= 1000 else str(tokens)
+        ctx_str = format_ctx_short(num_ctx)
+        color = self.GREEN if pct < 55 else (self.AMBER if pct <= 80 else self.RED)
+        self._ctx_meter_lbl.configure(text=f"~{tokens_str} / {ctx_str} · {pct}%", text_color=color)
+
+    def _compact_now(self) -> None:
+        if self._generating or self._compacting:
+            return
+        if not self._active_thread or len(self._active_thread.messages) <= 6:
+            self._append_text("ℹ Need more than 6 messages before compacting.\n\n", "dim")
+            return
+        model = self._display_to_model.get(self._model_var.get(), "")
+        if not model:
+            self._append_text("⚠ Select an Ollama model first.\n\n", "error")
+            return
+
+        self._compacting = True
+        self._compact_btn.configure(text="Compacting...", state="disabled")
+        thread_id = self._active_thread.id
+        msgs = list(self._active_thread.messages)
+
+        def _work():
+            return self._client.chat(
+                model=model,
+                messages=build_compaction_prompt(msgs[:-6]),
+                think=False,
+            )
+
+        def _done(res: dict[str, Any]) -> None:
+            def _apply() -> None:
+                self._compacting = False
+                if not self.winfo_exists():
+                    return
+                self._compact_btn.configure(text="🗜 Compact", state="normal")
+                summary_text = str((res or {}).get("content") or "").strip()
+                if not summary_text:
+                    self._append_text("⚠ Compaction returned an empty summary.\n\n", "error")
+                    return
+                compacted = apply_compaction(msgs, summary_text, keep_recent=6)
+                updated = self._store.update_thread(thread_id, messages=compacted)
+                if updated is not None:
+                    self._active_thread = updated
+                elif self._active_thread and self._active_thread.id == thread_id:
+                    self._active_thread.messages = compacted
+                self._render_active_thread()
+                self._append_text("🗜 Compacted older turns.\n\n", "dim")
+
+            if self.winfo_exists():
+                self.after(0, _apply)
+
+        def _err(exc: Exception) -> None:
+            def _apply() -> None:
+                self._compacting = False
+                if not self.winfo_exists():
+                    return
+                self._compact_btn.configure(text="🗜 Compact", state="normal")
+                self._append_text(f"⚠ Compaction failed: {exc}\n\n", "error")
+
+            if self.winfo_exists():
+                self.after(0, _apply)
+
+        run_in_thread(_work, on_success=_done, on_error=_err)
+
+    def _open_search_bar(self) -> str:
+        if hasattr(self, "_search_bar"):
+            self._search_bar.grid(row=3, column=0, sticky="ew", padx=16, pady=(0, 6))
+            self._search_entry.focus_set()
+            self._search_entry.select_range(0, "end")
+            self._run_search()
+        return "break"
+
+    def _close_search_bar(self) -> None:
+        if hasattr(self, "_search_bar"):
+            self._search_bar.grid_forget()
+        self._search_matches = []
+        self._search_idx = 0
+        if hasattr(self, "_search_count_lbl"):
+            self._search_count_lbl.configure(text="0/0")
+        MarkdownTranscriptHelper.clear_search(self._transcript._textbox)
+
+    def _toggle_search_bar(self) -> None:
+        if hasattr(self, "_search_bar") and self._search_bar.winfo_ismapped():
+            self._close_search_bar()
+        else:
+            self._open_search_bar()
+
+    def _run_search(self) -> None:
+        query = self._search_var.get() if hasattr(self, "_search_var") else ""
+        tb = self._transcript._textbox
+        self._search_matches = MarkdownTranscriptHelper.search_all(tb, query)
+        self._search_idx = 0
+        if self._search_matches:
+            MarkdownTranscriptHelper.highlight_current(tb, self._search_matches, 0)
+            self._search_count_lbl.configure(text=f"1/{len(self._search_matches)}")
+        else:
+            self._search_count_lbl.configure(text="0/0")
+
+    def _search_next(self) -> str:
+        if not self._search_matches:
+            self._run_search()
+            return "break"
+        self._search_idx = (self._search_idx + 1) % len(self._search_matches)
+        MarkdownTranscriptHelper.highlight_current(self._transcript._textbox, self._search_matches, self._search_idx)
+        self._search_count_lbl.configure(text=f"{self._search_idx + 1}/{len(self._search_matches)}")
+        return "break"
+
+    def _search_prev(self) -> str:
+        if not self._search_matches:
+            self._run_search()
+            return "break"
+        self._search_idx = (self._search_idx - 1) % len(self._search_matches)
+        MarkdownTranscriptHelper.highlight_current(self._transcript._textbox, self._search_matches, self._search_idx)
+        self._search_count_lbl.configure(text=f"{self._search_idx + 1}/{len(self._search_matches)}")
+        return "break"
 
     def _render_active_thread(self) -> None:
         self._transcript.configure(state="normal")
@@ -2117,7 +2402,11 @@ class BrainstormView(ctk.CTkFrame):
                 self._append_text(f"{model_label}\n", "assistant")
                 if thinking:
                     self._append_text(f"💭 {thinking}\n", "thinking")
-                self._append_text(f"{content}\n\n")
+                self._transcript.configure(state="normal")
+                MarkdownTranscriptHelper.insert_markdown(self._transcript._textbox, content)
+                self._transcript._textbox.insert("end", "\n\n")
+                self._transcript.see("end")
+                self._transcript.configure(state="disabled")
         self._update_context_labels()
 
     # ------------------------------------------------------------------
@@ -2311,6 +2600,13 @@ class BrainstormView(ctk.CTkFrame):
                 fav_pick = m.name
 
         self._model_dropdown.configure(values=display_list)
+        if hasattr(self, "_planner_menu"):
+            self._planner_menu.configure(values=["Same as Active", *display_list])
+            saved_planner = str(config.get("brainstorm_planner_model") or "")
+            if saved_planner and saved_planner in self._model_to_display:
+                self._planner_var.set(self._model_to_display[saved_planner])
+            else:
+                self._planner_var.set("Same as Active")
 
         chosen = ""
         for candidate in (current_model, thread_model, saved_model, running_pick, gemma_pick, fav_pick, models[0].name):
@@ -2320,9 +2616,17 @@ class BrainstormView(ctk.CTkFrame):
         if chosen:
             self._model_var.set(self._model_to_display[chosen])
 
+        self._update_context_meter()
         last_status = getattr(self._app.monitor, "last_status", None)
         if last_status:
             self.on_status_update(last_status)
+
+    def _on_planner_changed(self, display_val: str) -> None:
+        if display_val == "Same as Active":
+            config.save({"brainstorm_planner_model": ""})
+        else:
+            model_name = self._display_to_model.get(display_val, "")
+            config.save({"brainstorm_planner_model": model_name})
 
     def _on_model_changed(self, display_val: str) -> None:
         model_name = self._display_to_model.get(display_val, "")
@@ -2330,6 +2634,7 @@ class BrainstormView(ctk.CTkFrame):
             config.save({"brainstorm_model": model_name})
             if self._active_thread:
                 self._active_thread = self._store.update_thread(self._active_thread.id, model=model_name)
+        self._update_context_meter()
         last_status = getattr(self._app.monitor, "last_status", None)
         if last_status:
             self.on_status_update(last_status)
@@ -2974,14 +3279,27 @@ class BrainstormView(ctk.CTkFrame):
         return msgs
 
     def _start_turn(self, user_text: str) -> None:
-        model = self._display_to_model.get(self._model_var.get(), "")
-        if not model:
+        executor_model = self._display_to_model.get(self._model_var.get(), "")
+        if not executor_model:
             self._append_text("⚠ Select an Ollama model first.\n", "error")
             self._voice.set_busy(False)
             return
 
+        plan_mode_active = isinstance(getattr(self, "_plan_mode_enabled", False), bool) and bool(
+            self._plan_mode_enabled
+        )
+        planner_var = getattr(self, "_planner_var", None)
+        planner_display = planner_var.get() if planner_var is not None else ""
+        use_planner = (
+            plan_mode_active
+            and isinstance(planner_display, str)
+            and planner_display != "Same as Active"
+            and planner_display in self._display_to_model
+        )
+        model = self._display_to_model[planner_display] if use_planner else executor_model
+
         if not self._active_thread:
-            self._active_thread = self._store.create_thread(project_path=self._active_project_path, model=model)
+            self._active_thread = self._store.create_thread(project_path=self._active_project_path, model=executor_model)
             config.save({"brainstorm_active_thread_id": self._active_thread.id})
 
         self._stop_event.clear()
@@ -3013,7 +3331,7 @@ class BrainstormView(ctk.CTkFrame):
         if image_b64:
             self._append_text("📷 [Screen snapshot attached]\n", "dim")
         self._append_text(f"{user_text}\n\n")
-        nick = self._model_var.get()
+        nick = planner_display if use_planner else self._model_var.get()
         self._append_text(f"{nick}\n", "assistant")
         self._set_state_ui("Thinking...", self.BLUE)
 
@@ -3294,14 +3612,20 @@ class BrainstormView(ctk.CTkFrame):
         if (content or thinking) and self._active_thread:
             msgs = list(self._active_thread.messages)
             msgs.append({"role": "user", "content": user_text})
-            msgs.append({"role": "assistant", "content": content, "thinking": thinking, "model": self._model_var.get()})
+            m_map = getattr(self, "_model_to_display", None)
+            msg_model_label = m_map.get(model, self._model_var.get()) if isinstance(m_map, dict) else self._model_var.get()
+            msgs.append({"role": "assistant", "content": content, "thinking": thinking, "model": msg_model_label})
             updated = self._store.update_thread(self._active_thread.id, messages=msgs, model=model)
             if updated:
                 self._active_thread = updated
+            if not aborted and content and hasattr(self, "_transcript"):
+                self._render_active_thread()
             if self._nav_tab == "Projects":
                 self._render_nav_content()
             else:
                 self._update_context_labels()
+
+        self._update_context_meter()
 
         if aborted:
             self._append_text("⏹ Interrupted.\n\n", "dim")

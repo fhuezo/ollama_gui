@@ -10,6 +10,7 @@ from PIL import Image, ImageTk
 
 from ollama_gui.models.data_models import ServerStatus
 from ollama_gui.services.api_proxy import APIProxyServer, ProxyLogEntry
+from ollama_gui.services.automation_runner import AutomationRunner
 from ollama_gui.services.brainstorm_tools import BrainstormToolRegistry
 from ollama_gui.services.mcp_manager import MCPManager
 from ollama_gui.services.model_manager import ModelManager
@@ -19,6 +20,7 @@ from ollama_gui.utils import config, theme
 from ollama_gui.utils.formatting import format_ctx_short
 from ollama_gui.utils.threading_utils import run_in_thread
 from ollama_gui.utils.tray import SystemTrayManager
+from ollama_gui.views.automations_view import AutomationsView
 from ollama_gui.views.benchmark_view import BenchmarkView
 from ollama_gui.views.brainstorm_view import BrainstormView
 from ollama_gui.views.chat_view import ChatView
@@ -83,6 +85,7 @@ class OllamaGUI(ctk.CTk):
             on_state_change=self._on_proxy_state,
         )
         self.mcp_manager = MCPManager()
+        self.automation_runner = AutomationRunner(lambda: self.client, app=self)
         self._gateway_tools = BrainstormToolRegistry(lambda: "", app=self, mcp_manager=self.mcp_manager)
         self.api_proxy.set_mcp_handler(self._handle_gateway_mcp)
         self.monitor = StatusMonitor(
@@ -138,6 +141,7 @@ class OllamaGUI(ctk.CTk):
         self._views["Chat"] = ChatView(self._content, app=self)
         self._views["Brainstorm"] = BrainstormView(self._content, app=self)
         self._views["MCP"] = MCPView(self._content, app=self)
+        self._views["Automations"] = AutomationsView(self._content, app=self)
         self._views["Benchmark"] = BenchmarkView(self._content, app=self)
         self._views["Remote"] = RemoteView(self._content, app=self)
         self._views["Settings"] = SettingsView(self._content, app=self)
@@ -146,6 +150,7 @@ class OllamaGUI(ctk.CTk):
         self.navigate("Dashboard")
 
         self.monitor.start()
+        self.automation_runner.start()
         if cfg.get("proxy_auto_start"):
             proxy_host = str(cfg.get("proxy_host") or "0.0.0.0")
             proxy_port = int(cfg.get("proxy_port") or 11435)
@@ -188,6 +193,8 @@ class OllamaGUI(ctk.CTk):
                 self._views["Brainstorm"].on_activated()
             elif target == "MCP":
                 self._views["MCP"].refresh()
+            elif target == "Automations":
+                self._views["Automations"].refresh()
             elif target == "Benchmark":
                 self._views["Benchmark"].refresh_models()
             elif target == "Remote":
@@ -197,7 +204,7 @@ class OllamaGUI(ctk.CTk):
             elif target == "Dashboard":
                 self._views["Dashboard"].refresh_profiles()
 
-        if view_name in ("Dashboard", "Models", "Running", "Chat", "Brainstorm", "MCP", "Benchmark", "Remote", "Settings"):
+        if view_name in ("Dashboard", "Models", "Running", "Chat", "Brainstorm", "MCP", "Automations", "Benchmark", "Remote", "Settings"):
             self._sidebar._set_active(view_name)
 
     def show_model_detail(self, name: str) -> None:
@@ -379,6 +386,7 @@ class OllamaGUI(ctk.CTk):
             interval=config.get("refresh_interval"),
         )
         self.monitor.start()
+        self.automation_runner.start()
 
         if self._current_view == "Models":
             self._views["Models"].refresh()
@@ -428,6 +436,7 @@ class OllamaGUI(ctk.CTk):
         self._tray.stop()
         if "Brainstorm" in self._views:
             self._views["Brainstorm"].shutdown()
+        self.automation_runner.stop()
         self.mcp_manager.shutdown_all()
         self.api_proxy.stop()
         self.monitor.stop()

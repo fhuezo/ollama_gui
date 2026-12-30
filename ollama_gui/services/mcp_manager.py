@@ -12,6 +12,7 @@ import os
 import queue
 import re
 import subprocess
+import sys
 import threading
 from collections import deque
 from dataclasses import dataclass, field
@@ -904,3 +905,76 @@ class MCPManager:
             names = list(self._clients.keys())
         for name in names:
             self.stop_server(name)
+
+
+def discover_local_mcp_configs(
+    extra_sources: list[tuple[str, Path]] | None = None,
+) -> list[dict[str, Any]]:
+    """Scan standard local AI tool MCP configs and return discovered server entries.
+
+    Each returned item has the shape:
+    ``{"source": str, "path": str, "name": str, "config": MCPServerConfig}``.
+    """
+    sources: list[tuple[str, Path]] = [
+        ("Antigravity", Path.home() / ".gemini" / "antigravity" / "mcp_config.json"),
+    ]
+    appdata = os.environ.get("APPDATA", "").strip()
+    if appdata:
+        sources.append(
+            ("Claude Desktop", Path(appdata) / "Claude" / "claude_desktop_config.json")
+        )
+    if sys.platform == "darwin":
+        sources.append(
+            (
+                "Claude Desktop",
+                Path.home()
+                / "Library"
+                / "Application Support"
+                / "Claude"
+                / "claude_desktop_config.json",
+            )
+        )
+    sources.extend(
+        [
+            ("Cursor", Path.home() / ".cursor" / "mcp.json"),
+            ("Windsurf", Path.home() / ".codeium" / "windsurf" / "mcp_config.json"),
+        ]
+    )
+    if extra_sources:
+        sources.extend((str(label), Path(path)) for label, path in extra_sources)
+
+    discovered: list[dict[str, Any]] = []
+    for source_name, raw_path in sources:
+        path = Path(raw_path)
+        if not path.is_file():
+            continue
+        try:
+            parsed = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if not isinstance(parsed, dict):
+            continue
+
+        entries = parsed.get("mcpServers") if "mcpServers" in parsed else parsed
+        if not isinstance(entries, dict):
+            continue
+
+        for raw_name, data in entries.items():
+            if not isinstance(data, dict):
+                continue
+            name = str(raw_name).strip()
+            if not name:
+                continue
+            cfg = MCPServerConfig.from_dict(name, data)
+            if not cfg.command and not cfg.url:
+                continue
+            discovered.append(
+                {
+                    "source": source_name,
+                    "path": str(path),
+                    "name": cfg.name,
+                    "config": cfg,
+                }
+            )
+
+    return discovered

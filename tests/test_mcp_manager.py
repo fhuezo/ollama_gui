@@ -15,6 +15,7 @@ from ollama_gui.services.mcp_manager import (
     MCPHttpClient,
     MCPManager,
     MCPServerConfig,
+    discover_local_mcp_configs,
 )
 
 MOCK_STDIO_SERVER_SCRIPT = textwrap.dedent(
@@ -366,6 +367,87 @@ class TestMCPHttpClient(unittest.TestCase):
         ok, out = client.call_tool("render", {})
         self.assertTrue(ok)
         self.assertIn("[image: image/png, 4 chars base64]", out)
+
+
+class TestDiscoverLocalMCPConfigs(unittest.TestCase):
+    """Tests for discover_local_mcp_configs() across formats and edge cases."""
+
+    def test_discovers_wrapped_flat_http_and_stdio_and_skips_invalid(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+
+            wrapped_path = tmp / "antigravity.json"
+            wrapped_path.write_text(
+                json.dumps(
+                    {
+                        "mcpServers": {
+                            "fs": {
+                                "command": "npx",
+                                "args": ["-y", "@modelcontextprotocol/server-filesystem", "."],
+                                "env": {"NODE_ENV": "production"},
+                            },
+                            "comfy": {
+                                "url": "http://127.0.0.1:8188/mcp",
+                                "headers": {"Authorization": "Bearer abc"},
+                            },
+                            "empty_entry": {"args": ["--foo"]},
+                            "not_a_dict": "bad",
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            flat_path = tmp / "cursor.json"
+            flat_path.write_text(
+                json.dumps(
+                    {
+                        "git": {"command": "uvx", "args": ["mcp-server-git"]},
+                        "invalid_blank": {"command": "   ", "url": ""},
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            malformed_path = tmp / "malformed.json"
+            malformed_path.write_text("{not valid json", encoding="utf-8")
+
+            non_dict_path = tmp / "list.json"
+            non_dict_path.write_text(json.dumps(["a", "b"]), encoding="utf-8")
+
+            missing_path = tmp / "does_not_exist.json"
+
+            with (
+                patch("ollama_gui.services.mcp_manager.Path.home", return_value=tmp / "fake_home"),
+                patch.dict("os.environ", {"APPDATA": ""}, clear=False),
+            ):
+                results = discover_local_mcp_configs(
+                    extra_sources=[
+                        ("CustomWrapped", wrapped_path),
+                        ("CustomFlat", flat_path),
+                        ("Malformed", malformed_path),
+                        ("NonDict", non_dict_path),
+                        ("Missing", missing_path),
+                    ]
+                )
+
+            self.assertEqual(len(results), 3)
+            by_name = {item["name"]: item for item in results}
+            self.assertEqual(set(by_name.keys()), {"fs", "comfy", "git"})
+
+            self.assertEqual(by_name["fs"]["source"], "CustomWrapped")
+            self.assertEqual(by_name["fs"]["path"], str(wrapped_path))
+            self.assertEqual(by_name["fs"]["config"].transport, "stdio")
+            self.assertEqual(by_name["fs"]["config"].command, "npx")
+            self.assertEqual(by_name["fs"]["config"].env, {"NODE_ENV": "production"})
+
+            self.assertEqual(by_name["comfy"]["config"].transport, "http")
+            self.assertEqual(by_name["comfy"]["config"].url, "http://127.0.0.1:8188/mcp")
+            self.assertEqual(by_name["comfy"]["config"].headers, {"Authorization": "Bearer abc"})
+
+            self.assertEqual(by_name["git"]["source"], "CustomFlat")
+            self.assertEqual(by_name["git"]["config"].transport, "stdio")
+            self.assertEqual(by_name["git"]["config"].args, ["mcp-server-git"])
 
 
 if __name__ == "__main__":

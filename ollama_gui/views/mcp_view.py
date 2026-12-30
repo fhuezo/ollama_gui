@@ -12,7 +12,7 @@ from ollama_gui.services.mcp_manager import MCP_PRESETS, MCPManager, MCPServerCo
 from ollama_gui.utils import theme
 from ollama_gui.utils.formatting import truncate
 from ollama_gui.utils.threading_utils import run_in_thread
-from ollama_gui.views.components.mcp_dialog import _ImportMCPJsonDialog
+from ollama_gui.views.components.mcp_dialog import _AutoDetectMCPDialog, _ImportMCPJsonDialog
 
 
 class MCPView(ctk.CTkFrame):
@@ -80,6 +80,19 @@ class MCPView(ctk.CTkFrame):
             command=self._on_preset_selected,
         )
         self._preset_menu.pack(side="left", padx=(0, 8))
+
+        ctk.CTkButton(
+            toolbar,
+            text="🔍 Auto-Detect",
+            width=118,
+            height=32,
+            corner_radius=8,
+            fg_color=theme.SURFACE,
+            hover_color=theme.SURFACE_HOVER,
+            text_color=theme.TEXT,
+            font=ctk.CTkFont(size=12),
+            command=self._open_autodetect_dialog,
+        ).pack(side="left", padx=(0, 8))
 
         ctk.CTkButton(
             toolbar,
@@ -355,6 +368,9 @@ class MCPView(ctk.CTkFrame):
             self.refresh()
 
         _ImportMCPJsonDialog(self, self._mcp, on_imported=_on_done)
+
+    def _open_autodetect_dialog(self) -> None:
+        _AutoDetectMCPDialog(self, self._mcp, on_imported=self.refresh)
 
     # ------------------------------------------------------------------
     # Server List & Cards

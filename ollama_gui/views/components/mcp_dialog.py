@@ -6,11 +6,16 @@ import json
 import shlex
 from pathlib import Path
 from tkinter import filedialog
-from typing import Any
+from typing import Any, Callable
 
 import customtkinter as ctk
 
-from ollama_gui.services.mcp_manager import MCP_PRESETS, MCPManager, MCPServerConfig
+from ollama_gui.services.mcp_manager import (
+    MCP_PRESETS,
+    MCPManager,
+    MCPServerConfig,
+    discover_local_mcp_configs,
+)
 from ollama_gui.utils import theme
 from ollama_gui.utils.formatting import truncate
 from ollama_gui.utils.threading_utils import run_in_thread
@@ -138,6 +143,259 @@ class _ImportMCPJsonDialog(ctk.CTkToplevel):
         self.destroy()
 
 
+class _AutoDetectMCPDialog(ctk.CTkToplevel):
+    """Modal dialog for 1-click discovery and import of local MCP server configs."""
+
+    def __init__(
+        self,
+        master,
+        mcp_manager: MCPManager,
+        on_imported: Callable[[], None] | None = None,
+    ) -> None:
+        super().__init__(master)
+        self.title("Auto-Detect Local MCP Servers")
+        self.configure(fg_color=theme.BG)
+        self.transient(master)
+        self.grab_set()
+        self.focus_force()
+        self.bind("<Escape>", lambda _: self.destroy())
+
+        self._mcp = mcp_manager
+        self._on_imported = on_imported
+        self._selections: list[tuple[ctk.BooleanVar, MCPServerConfig]] = []
+
+        self._build_ui()
+        theme.center_window(self, master, 640, 500)
+        self._start_scan()
+
+    def _build_ui(self) -> None:
+        self.grid_columnconfigure(0, weight=1)
+        self.grid_rowconfigure(2, weight=1)
+
+        hdr = ctk.CTkFrame(self, fg_color="transparent")
+        hdr.grid(row=0, column=0, sticky="ew", padx=18, pady=(16, 4))
+
+        ctk.CTkLabel(
+            hdr,
+            text="🔍 Auto-Detect Local MCP Servers",
+            font=ctk.CTkFont(size=16, weight="bold"),
+            text_color=theme.TEXT,
+            anchor="w",
+        ).pack(anchor="w")
+
+        self._status_lbl = ctk.CTkLabel(
+            self,
+            text="Scanning Antigravity, Claude Desktop, Cursor, and Windsurf configs...",
+            font=ctk.CTkFont(size=11),
+            text_color=theme.TEXT_DIM,
+            anchor="w",
+        )
+        self._status_lbl.grid(row=1, column=0, sticky="ew", padx=18, pady=(0, 8))
+
+        self._list_frame = ctk.CTkScrollableFrame(
+            self,
+            fg_color=theme.BG,
+            corner_radius=0,
+        )
+        self._list_frame.grid(row=2, column=0, sticky="nsew", padx=14, pady=(0, 8))
+        self._list_frame.grid_columnconfigure(0, weight=1)
+
+        footer = ctk.CTkFrame(self, fg_color="transparent")
+        footer.grid(row=3, column=0, sticky="ew", padx=18, pady=(0, 14))
+
+        self._import_btn = ctk.CTkButton(
+            footer,
+            text="Import Selected",
+            width=124,
+            height=30,
+            corner_radius=7,
+            fg_color=theme.BLUE,
+            hover_color=theme.BLUE_HOVER,
+            font=ctk.CTkFont(size=11, weight="bold"),
+            state="disabled",
+            command=self._import_selected,
+        )
+        self._import_btn.pack(side="right")
+
+        ctk.CTkButton(
+            footer,
+            text="Cancel",
+            width=82,
+            height=30,
+            corner_radius=7,
+            fg_color=theme.SURFACE,
+            hover_color=theme.SURFACE_HOVER,
+            text_color=theme.TEXT,
+            font=ctk.CTkFont(size=11),
+            command=self.destroy,
+        ).pack(side="right", padx=(0, 8))
+
+    def _start_scan(self) -> None:
+        def _on_success(items: list[dict[str, Any]]) -> None:
+            if self.winfo_exists():
+                self.after(0, lambda: self._populate_results(items))
+
+        def _on_error(exc: Exception) -> None:
+            if self.winfo_exists():
+                self.after(0, lambda: self._show_error(str(exc)))
+
+        run_in_thread(discover_local_mcp_configs, on_success=_on_success, on_error=_on_error)
+
+    def _show_error(self, msg: str) -> None:
+        if not self.winfo_exists():
+            return
+        self._status_lbl.configure(text=f"Scan failed: {msg}", text_color=theme.RED)
+
+    def _populate_results(self, items: list[dict[str, Any]]) -> None:
+        if not self.winfo_exists():
+            return
+        for child in self._list_frame.winfo_children():
+            child.destroy()
+        self._selections.clear()
+
+        if not items:
+            self._status_lbl.configure(
+                text="No local MCP configurations found.",
+                text_color=theme.TEXT_DIM,
+            )
+            ctk.CTkLabel(
+                self._list_frame,
+                text=(
+                    "No MCP servers were found in Antigravity, Claude Desktop,\n"
+                    "Cursor, or Windsurf config files on this machine."
+                ),
+                font=ctk.CTkFont(size=12),
+                text_color=theme.TEXT_DIM,
+                justify="center",
+            ).grid(row=0, column=0, pady=48)
+            self._import_btn.configure(state="disabled")
+            return
+
+        self._status_lbl.configure(
+            text=f"Found {len(items)} server(s). Select entries to import:",
+            text_color=theme.TEXT_DIM,
+        )
+        self._import_btn.configure(state="normal")
+
+        grouped: dict[str, list[dict[str, Any]]] = {}
+        for item in items:
+            grouped.setdefault(str(item["source"]), []).append(item)
+
+        row_idx = 0
+        for source, group_items in grouped.items():
+            hdr_row = ctk.CTkFrame(self._list_frame, fg_color="transparent")
+            hdr_row.grid(row=row_idx, column=0, sticky="ew", padx=4, pady=(8, 2))
+            row_idx += 1
+
+            ctk.CTkLabel(
+                hdr_row,
+                text=source,
+                font=ctk.CTkFont(size=12, weight="bold"),
+                text_color=theme.TEXT,
+            ).pack(side="left")
+
+            ctk.CTkLabel(
+                hdr_row,
+                text=truncate(str(group_items[0].get("path", "")), 64),
+                font=ctk.CTkFont(size=10),
+                text_color=theme.TEXT_DIM,
+            ).pack(side="left", padx=(8, 0))
+
+            for item in group_items:
+                cfg: MCPServerConfig = item["config"]
+                already_added = self._mcp.get_server(cfg.name) is not None
+                var = ctk.BooleanVar(value=not already_added)
+                self._selections.append((var, cfg))
+
+                card = ctk.CTkFrame(
+                    self._list_frame,
+                    fg_color=theme.CARD_BG,
+                    corner_radius=8,
+                    border_width=1,
+                    border_color=theme.BORDER,
+                )
+                card.grid(row=row_idx, column=0, sticky="ew", padx=4, pady=3)
+                card.grid_columnconfigure(1, weight=1)
+                row_idx += 1
+
+                ctk.CTkCheckBox(
+                    card,
+                    text="",
+                    variable=var,
+                    width=24,
+                    checkbox_width=18,
+                    checkbox_height=18,
+                    fg_color=theme.BLUE,
+                    hover_color=theme.BLUE_HOVER,
+                ).grid(row=0, column=0, padx=(10, 4), pady=8, sticky="nw")
+
+                info = ctk.CTkFrame(card, fg_color="transparent")
+                info.grid(row=0, column=1, sticky="ew", padx=(0, 10), pady=8)
+
+                title_row = ctk.CTkFrame(info, fg_color="transparent")
+                title_row.pack(fill="x")
+
+                ctk.CTkLabel(
+                    title_row,
+                    text=cfg.name,
+                    font=ctk.CTkFont(size=12, weight="bold"),
+                    text_color=theme.TEXT,
+                ).pack(side="left")
+
+                ctk.CTkLabel(
+                    title_row,
+                    text=cfg.transport.upper(),
+                    font=ctk.CTkFont(size=9, weight="bold"),
+                    text_color=theme.BLUE,
+                    fg_color=theme.SURFACE,
+                    corner_radius=4,
+                    padx=6,
+                    pady=1,
+                ).pack(side="left", padx=(8, 0))
+
+                if already_added:
+                    ctk.CTkLabel(
+                        title_row,
+                        text="Already added",
+                        font=ctk.CTkFont(size=9, weight="bold"),
+                        text_color=theme.AMBER,
+                        fg_color=theme.SURFACE,
+                        corner_radius=4,
+                        padx=6,
+                        pady=1,
+                    ).pack(side="left", padx=(6, 0))
+
+                endpoint = (
+                    cfg.url
+                    if cfg.transport == "http"
+                    else f"{cfg.command} {' '.join(cfg.args)}".strip()
+                )
+                ctk.CTkLabel(
+                    info,
+                    text=truncate(endpoint or "(no command/url)", 76),
+                    font=ctk.CTkFont(family="Consolas", size=10),
+                    text_color=theme.TEXT_DIM,
+                    anchor="w",
+                ).pack(fill="x", pady=(2, 0))
+
+    def _import_selected(self) -> None:
+        selected = [cfg for var, cfg in self._selections if var.get()]
+        for cfg in selected:
+            self._mcp.add_server(
+                name=cfg.name,
+                transport=cfg.transport,
+                command=cfg.command,
+                args=cfg.args,
+                url=cfg.url,
+                env=cfg.env,
+                headers=cfg.headers,
+                enabled=cfg.enabled,
+            )
+        if self._on_imported:
+            self._on_imported()
+        self.destroy()
+
+
 class MCPManagerDialog(ctk.CTkToplevel):
     """Modal dialog to configure, test, enable/disable, and import MCP servers."""
 
@@ -193,6 +451,19 @@ class MCPManagerDialog(ctk.CTkToplevel):
             command=self._on_preset_selected,
         )
         self._preset_menu.pack(side="left", padx=(0, 6))
+
+        ctk.CTkButton(
+            actions,
+            text="🔍 Auto-Detect",
+            width=112,
+            height=30,
+            corner_radius=7,
+            fg_color=theme.SURFACE,
+            hover_color=theme.SURFACE_HOVER,
+            text_color=theme.TEXT,
+            font=ctk.CTkFont(size=11),
+            command=self._open_autodetect_dialog,
+        ).pack(side="left", padx=(0, 6))
 
         ctk.CTkButton(
             actions,
@@ -455,6 +726,13 @@ class MCPManagerDialog(ctk.CTkToplevel):
             self._refresh_servers()
 
         _ImportMCPJsonDialog(self, self._mcp, on_imported=_on_done)
+
+    def _open_autodetect_dialog(self) -> None:
+        def _on_done() -> None:
+            self._set_feedback("Auto-detected MCP servers updated.", theme.GREEN)
+            self._refresh_servers()
+
+        _AutoDetectMCPDialog(self, self._mcp, on_imported=_on_done)
 
     def _refresh_servers(self) -> None:
         for child in self._list_frame.winfo_children():

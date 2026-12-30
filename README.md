@@ -36,6 +36,7 @@
   - [🏷️ Persistent Model Nicknames](#️-persistent-model-nicknames)
   - [⚡ VSCode, Continue.dev & CLI Integration Helper](#-vscode-continuedev--cli-integration-helper)
   - [💬 Multi-Turn Test Chat with Thinking Traces](#-multi-turn-test-chat-with-thinking-traces)
+  - [⚡ v1.7.0 Power-Pack](#-v170-power-pack)
   - [🧠 Brainstorm Agentic Studio & Local Antigravity (v1.6.0)](#-brainstorm-agentic-studio--local-antigravity-v160)
   - [⚖️ Side-by-Side A/B Model & Effort Benchmark](#️-side-by-side-ab-model--effort-benchmark)
   - [🌐 API Gateway & Remote / VM Access](#-api-gateway--remote--vm-access)
@@ -139,6 +140,13 @@ Ollama is fantastic for running LLMs locally, but working with long model tags (
 <p align="center">
   <img src="docs/screenshots/04_chat_playground.png" alt="Interactive Test Chat with Token Speed Metrics" width="850" />
 </p>
+
+### ⚡ v1.7.0 Power-Pack
+- **⏰ Scheduled Local Automations**: Create recurring daily or interval local LLM jobs (`Nightly Project Audit`, `Git Changes Digest`, `TODO & Tech Debt Scanner`, or custom prompts) with read-only tools, `▶ Run Now`, and expandable run history.
+- **🤝 Dual-Model Planner + Executor Pairing**: Choose a dedicated `Planner` model in Brainstorm when `📋 Plan` is enabled, then execute the approved plan on your active Executor model with **`▶ Proceed`**.
+- **🗜 Live Context Usage Meter & Compact Now**: Real-time token estimate vs. `num_ctx` (`~1.2k / 64k · 2%`, color-coded Green/Amber/Red) plus one-click **`🗜 Compact`** to summarize older turns cleanly.
+- **🔍 1-Click Local MCP Auto-Detect**: Import existing MCP server configs directly from **Antigravity**, **Claude Desktop**, **Cursor**, and **Windsurf** into `MCPView` or `MCPManagerDialog`.
+- **📝 Rich Markdown Transcript & `Ctrl+F` Search**: Styled headings, bold/italic, inline & fenced code blocks, quotes, and lists in Brainstorm, paired with an inline `Ctrl+F` / `🔍` search bar (`↑`/`↓`, match counter, `Esc` to close).
 
 ### 🧠 Brainstorm Agentic Studio & Local Antigravity (v1.6.0)
 - **Terminal Runner & Safety Policies**: Execute shell commands inside the active project via `run_command` with configurable policies (`Ask`, `Auto RO`, `Auto All`), catastrophic-command blocking, and thread-safe GUI approval prompts.
