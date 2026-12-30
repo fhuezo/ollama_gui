@@ -9,7 +9,7 @@ import threading
 import time
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Callable
+from typing import Any, Callable
 
 import requests
 
@@ -201,7 +201,124 @@ class _ProxyHandler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:  # noqa: N802
         self._handle_proxy("GET")
 
+    def _send_json_rpc(self, status: int, payload: dict[str, Any] | None) -> None:
+        self.send_response(status)
+        self._send_cors_headers()
+        if payload is None:
+            self.send_header("Content-Length", "0")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            return
+
+        raw = json.dumps(payload).encode("utf-8")
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(raw)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        try:
+            self.wfile.write(raw)
+            self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+
+    def _handle_mcp(self) -> None:
+        start_t = time.monotonic()
+        gateway: APIProxyServer = self.server.gateway  # type: ignore[attr-defined]
+        require_auth, expected_key = gateway._get_auth_snapshot()
+
+        if not self._is_authorized(require_auth, expected_key):
+            self._send_json_error(401, "Unauthorized: missing or invalid API key")
+            self._emit_log("POST", 401, start_t, note="unauthorized")
+            return
+
+        try:
+            content_length = int(self.headers.get("Content-Length", "0") or 0)
+        except ValueError:
+            self._send_json_rpc(400, {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Invalid Content-Length"}})
+            self._emit_log("POST", 400, start_t, note="mcp:parse_error")
+            return
+
+        raw_body = self.rfile.read(content_length) if content_length > 0 else b""
+        try:
+            req = json.loads(raw_body.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            self._send_json_rpc(400, {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": f"Parse error: {exc}"}})
+            self._emit_log("POST", 400, start_t, note="mcp:parse_error")
+            return
+
+        if not isinstance(req, dict):
+            self._send_json_rpc(400, {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request"}})
+            self._emit_log("POST", 400, start_t, note="mcp:invalid_request")
+            return
+
+        req_id = req.get("id")
+        method = str(req.get("method", ""))
+        params = req.get("params")
+        if params is None:
+            params = {}
+        elif not isinstance(params, dict):
+            self._send_json_rpc(
+                200,
+                {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32602, "message": "Invalid params: expected object"}},
+            )
+            self._emit_log("POST", 200, start_t, note=f"mcp:{method}")
+            return
+
+        if method == "initialize":
+            self._send_json_rpc(
+                200,
+                {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "protocolVersion": "2024-11-05",
+                        "capabilities": {"tools": {}},
+                        "serverInfo": {"name": "ollama_gui", "version": "1.6.0"},
+                    },
+                },
+            )
+            self._emit_log("POST", 200, start_t, note=f"mcp:{method}")
+            return
+
+        if method == "notifications/initialized":
+            self._send_json_rpc(202, None)
+            self._emit_log("POST", 202, start_t, note=f"mcp:{method}")
+            return
+
+        if method in ("tools/list", "tools/call"):
+            handler = gateway._get_mcp_handler()
+            if handler is None:
+                self._send_json_rpc(
+                    200,
+                    {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": "MCP handler not configured"}},
+                )
+                self._emit_log("POST", 200, start_t, note=f"mcp:{method}")
+                return
+
+            try:
+                result = handler(method, params)
+            except Exception as exc:
+                self._send_json_rpc(
+                    200,
+                    {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32603, "message": str(exc)}},
+                )
+                self._emit_log("POST", 200, start_t, note=f"mcp:{method}")
+                return
+
+            self._send_json_rpc(200, {"jsonrpc": "2.0", "id": req_id, "result": result})
+            self._emit_log("POST", 200, start_t, note=f"mcp:{method}")
+            return
+
+        self._send_json_rpc(
+            200,
+            {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": f"Method not found: {method}"}},
+        )
+        self._emit_log("POST", 200, start_t, note=f"mcp:{method}")
+
     def do_POST(self) -> None:  # noqa: N802
+        if self.path.split("?", 1)[0] == "/mcp":
+            self._handle_mcp()
+            return
         self._handle_proxy("POST")
 
     def do_PUT(self) -> None:  # noqa: N802
@@ -222,10 +339,12 @@ class APIProxyServer:
         target_url_getter: Callable[[], str],
         on_log: Callable[[ProxyLogEntry], None] | None = None,
         on_state_change: Callable[[bool, str], None] | None = None,
+        mcp_tool_handler: Callable[[str, dict[str, Any]], dict[str, Any]] | None = None,
     ) -> None:
         self._target_url_getter = target_url_getter
         self._on_log = on_log
         self._on_state_change = on_state_change
+        self._mcp_tool_handler = mcp_tool_handler
         self._lock = threading.Lock()
         self._server: _GatewayHTTPServer | None = None
         self._thread: threading.Thread | None = None
@@ -268,6 +387,18 @@ class APIProxyServer:
     def _get_auth_snapshot(self) -> tuple[bool, str]:
         with self._lock:
             return self._require_auth, self._api_key
+
+    def _get_mcp_handler(self) -> Callable[[str, dict[str, Any]], dict[str, Any]] | None:
+        with self._lock:
+            return self._mcp_tool_handler
+
+    def set_mcp_handler(
+        self,
+        handler: Callable[[str, dict[str, Any]], dict[str, Any]] | None,
+    ) -> None:
+        """Register or clear the MCP JSON-RPC tool handler."""
+        with self._lock:
+            self._mcp_tool_handler = handler
 
     def _record_log(self, entry: ProxyLogEntry) -> None:
         with self._lock:

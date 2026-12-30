@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import fnmatch
 import json
+import os
 import threading
 import uuid
 from dataclasses import dataclass, field
@@ -18,6 +19,7 @@ from ollama_gui.services.brainstorm_memory import (
     append_project_memory,
     load_project_memory,
 )
+from ollama_gui.services.terminal_runner import compute_unified_diff
 from ollama_gui.utils import config, hardware
 
 _IGNORED_DIRS = frozenset(
@@ -54,6 +56,23 @@ class ToolResult:
     output: str
     undo_id: str | None = None
     changed_files: list[str] = field(default_factory=list)
+    diff: str = ""
+
+
+_MUTATING_TOOLS = frozenset(
+    {
+        "create_file",
+        "edit_file",
+        "run_command",
+        "remember_decision",
+        "update_model_settings",
+        "add_mcp_server",
+        "toggle_mcp_server",
+        "apply_profile",
+        "load_ollama_model",
+        "unload_ollama_model",
+    }
+)
 
 
 class UndoManager:
@@ -238,10 +257,17 @@ class BrainstormToolRegistry:
         project_root_getter: Callable[[], str],
         app: Any = None,
         mcp_manager: Any = None,
+        *,
+        terminal_runner: Any = None,
+        stop_event_getter: Callable[[], threading.Event | None] | None = None,
+        active_model_getter: Callable[[], str] | None = None,
     ) -> None:
         self._project_root_getter = project_root_getter
         self._app = app
         self._mcp_manager = mcp_manager
+        self._terminal_runner = terminal_runner
+        self._stop_event_getter = stop_event_getter
+        self._active_model_getter = active_model_getter
         self.undo_manager = UndoManager()
 
     # ------------------------------------------------------------------
@@ -381,25 +407,30 @@ class BrainstormToolRegistry:
                     output=f"File '{rel}' already exists and overwrite=False.",
                 )
             prev_bytes = target.read_bytes()
+            old_text = prev_bytes.decode("utf-8", errors="replace")
             target.write_text(content, encoding="utf-8")
             undo_id = self.undo_manager.record_modify(target, prev_bytes)
+            diff_text = compute_unified_diff(old_text, content, rel)
             return ToolResult(
                 ok=True,
                 summary=f"Overwrote {rel}",
                 output=f"Overwrote {rel} ({len(content)} chars). undo_id={undo_id}",
                 undo_id=undo_id,
                 changed_files=[rel],
+                diff=diff_text,
             )
 
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(content, encoding="utf-8")
         undo_id = self.undo_manager.record_create(target)
+        diff_text = compute_unified_diff("", content, rel)
         return ToolResult(
             ok=True,
             summary=f"Created {rel}",
             output=f"Created {rel} ({len(content)} chars). undo_id={undo_id}",
             undo_id=undo_id,
             changed_files=[rel],
+            diff=diff_text,
         )
 
     def edit_file(self, path: str, target: str, replacement: str) -> ToolResult:
@@ -425,13 +456,45 @@ class BrainstormToolRegistry:
         new_text = text.replace(target, replacement)
         file_path.write_text(new_text, encoding="utf-8")
         undo_id = self.undo_manager.record_modify(file_path, prev_bytes)
+        diff_text = compute_unified_diff(text, new_text, rel)
         return ToolResult(
             ok=True,
             summary=f"Edited {rel} ({count} replacement(s))",
             output=f"Updated {rel} ({count} replacement(s)). undo_id={undo_id}",
             undo_id=undo_id,
             changed_files=[rel],
+            diff=diff_text,
         )
+
+    def run_command(self, command: str, timeout_sec: int = 60) -> ToolResult:
+        """Execute a terminal command via TerminalRunner in the active project root."""
+        if self._terminal_runner is None:
+            return ToolResult(
+                ok=False,
+                summary="Terminal runner unavailable",
+                output="Terminal runner is not configured.",
+            )
+        cwd = (self._project_root_getter() or "").strip() or os.getcwd()
+        stop_ev = self._stop_event_getter() if self._stop_event_getter is not None else None
+        res = self._terminal_runner.run(
+            command,
+            cwd=cwd,
+            timeout_sec=int(timeout_sec),
+            stop_event=stop_ev,
+        )
+        if res.timed_out:
+            summary = f"Timed out ({res.duration_sec:.2f}s)"
+        elif res.aborted:
+            summary = "Aborted"
+        else:
+            summary = f"Exit {res.exit_code} ({res.duration_sec:.2f}s)"
+
+        parts = [f"exit_code={res.exit_code} duration={res.duration_sec:.2f}s category={res.category}"]
+        if res.stdout:
+            parts.append(f"STDOUT:\n{res.stdout}")
+        if res.stderr:
+            parts.append(f"STDERR:\n{res.stderr}")
+        return ToolResult(ok=bool(res.ok), summary=summary, output="\n\n".join(parts))
 
     # ------------------------------------------------------------------
     # Web Tools
@@ -699,6 +762,112 @@ class BrainstormToolRegistry:
         output = f"{content}\n\n{token_summary}" if content else token_summary
         return ToolResult(ok=True, summary=f"Delegated to {target_model}", output=output)
 
+    def run_subagent(self, role: str, task: str, model: str = "") -> ToolResult:
+        """Run an isolated read-only subagent loop (max 4 steps) and return its summary."""
+        app = self._require_app()
+        client = getattr(app, "client", None)
+        if client is None:
+            return ToolResult(ok=False, summary="No Ollama client", output="App client is unavailable.")
+
+        clean_role = str(role or "Researcher").strip() or "Researcher"
+        clean_task = str(task or "").strip()
+        if not clean_task:
+            return ToolResult(ok=False, summary="Missing task", output="task must not be empty.")
+
+        target_model = str(model or "").strip()
+        if not target_model and self._active_model_getter is not None:
+            target_model = str(self._active_model_getter() or "").strip()
+        if not target_model:
+            return ToolResult(
+                ok=False,
+                summary="No model available",
+                output="No model specified and no active model is available.",
+            )
+
+        ro_tools = self.get_ollama_tools(
+            include_files=True,
+            include_web=True,
+            include_self=False,
+            include_mcp=False,
+            plan_mode=True,
+        )
+        allowed_names = {
+            t.get("function", {}).get("name", "")
+            for t in ro_tools
+            if isinstance(t, dict)
+        }
+        messages: list[dict[str, Any]] = [
+            {
+                "role": "system",
+                "content": (
+                    f"You are a focused read-only subagent acting as: {clean_role}. "
+                    "Use the provided read-only tools to investigate and return a concise, factual summary."
+                ),
+            },
+            {"role": "user", "content": clean_task},
+        ]
+        stop_ev = self._stop_event_getter() if self._stop_event_getter is not None else None
+        final_content = ""
+
+        for _step in range(4):
+            if stop_ev is not None and stop_ev.is_set():
+                return ToolResult(
+                    ok=False,
+                    summary=f"Subagent ({clean_role}) aborted",
+                    output="Subagent execution aborted.",
+                )
+
+            res = client.chat(
+                model=target_model,
+                messages=messages,
+                tools=ro_tools,
+                think=None,
+                stop_event=stop_ev,
+            )
+            if res.get("aborted"):
+                return ToolResult(
+                    ok=False,
+                    summary=f"Subagent ({clean_role}) aborted",
+                    output="Subagent call was aborted.",
+                )
+
+            final_content = str(res.get("content") or "").strip()
+            tool_calls = res.get("tool_calls") or []
+            assistant_msg: dict[str, Any] = {"role": "assistant", "content": final_content}
+            if tool_calls:
+                assistant_msg["tool_calls"] = tool_calls
+            messages.append(assistant_msg)
+
+            if not tool_calls:
+                break
+
+            for tc in tool_calls:
+                fn = tc.get("function") if isinstance(tc, dict) else {}
+                fn = fn if isinstance(fn, dict) else {}
+                tname = str(fn.get("name") or "").strip()
+                raw_args = fn.get("arguments")
+                if isinstance(raw_args, str):
+                    try:
+                        targs = json.loads(raw_args)
+                    except json.JSONDecodeError:
+                        targs = {}
+                elif isinstance(raw_args, dict):
+                    targs = raw_args
+                else:
+                    targs = {}
+
+                if tname not in allowed_names:
+                    tool_out = f"Tool '{tname}' is not allowed in read-only subagent."
+                else:
+                    tool_out = self.execute(tname, targs).output
+                messages.append({"role": "tool", "content": tool_out})
+
+        return ToolResult(
+            ok=True,
+            summary=f"Subagent ({clean_role}) finished",
+            output=final_content or "Subagent completed without a text summary.",
+        )
+
     # ------------------------------------------------------------------
     # Project Memory Tools
     # ------------------------------------------------------------------
@@ -794,6 +963,7 @@ class BrainstormToolRegistry:
         include_web: bool = True,
         include_self: bool = True,
         include_mcp: bool = True,
+        plan_mode: bool = False,
     ) -> list[dict[str, Any]]:
         """Return Ollama function-calling tool schemas for enabled categories."""
         tools: list[dict[str, Any]] = []
@@ -947,7 +1117,30 @@ class BrainstormToolRegistry:
                         },
                         required=["model", "prompt"],
                     ),
+                    _schema(
+                        "run_subagent",
+                        "Launch an isolated read-only subagent (max 4 steps) to research a focused question.",
+                        {
+                            "role": {"type": "string", "description": "Subagent role (e.g. 'Codebase Researcher')."},
+                            "task": {"type": "string", "description": "Clear research task and what to return."},
+                            "model": {"type": "string", "description": "Optional Ollama model override."},
+                        },
+                        required=["role", "task"],
+                    ),
                 ]
+            )
+
+        if self._terminal_runner is not None:
+            tools.append(
+                _schema(
+                    "run_command",
+                    "Execute a shell command in the active project directory (subject to terminal safety policy).",
+                    {
+                        "command": {"type": "string", "description": "Shell command to execute."},
+                        "timeout_sec": {"type": "integer", "description": "Timeout in seconds (default 60)."},
+                    },
+                    required=["command"],
+                )
             )
 
         if include_mcp and self._mcp_manager is not None:
@@ -987,6 +1180,13 @@ class BrainstormToolRegistry:
             except Exception:
                 pass
 
+        if plan_mode:
+            tools = [
+                t
+                for t in tools
+                if t.get("function", {}).get("name") not in _MUTATING_TOOLS
+            ]
+
         return tools
 
     def execute(self, name: str, arguments: dict[str, Any] | None = None) -> ToolResult:
@@ -1016,6 +1216,8 @@ class BrainstormToolRegistry:
                 "list_profiles": self.list_profiles,
                 "apply_profile": self.apply_profile,
                 "delegate_to_model": self.delegate_to_model,
+                "run_subagent": self.run_subagent,
+                "run_command": self.run_command,
                 "remember_decision": self.remember_decision,
                 "read_project_memory": self.read_project_memory,
                 "list_mcp_servers": self.list_mcp_servers,

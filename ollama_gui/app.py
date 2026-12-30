@@ -10,6 +10,7 @@ from PIL import Image, ImageTk
 
 from ollama_gui.models.data_models import ServerStatus
 from ollama_gui.services.api_proxy import APIProxyServer, ProxyLogEntry
+from ollama_gui.services.brainstorm_tools import BrainstormToolRegistry
 from ollama_gui.services.mcp_manager import MCPManager
 from ollama_gui.services.model_manager import ModelManager
 from ollama_gui.services.ollama_client import OllamaClient
@@ -82,6 +83,8 @@ class OllamaGUI(ctk.CTk):
             on_state_change=self._on_proxy_state,
         )
         self.mcp_manager = MCPManager()
+        self._gateway_tools = BrainstormToolRegistry(lambda: "", app=self, mcp_manager=self.mcp_manager)
+        self.api_proxy.set_mcp_handler(self._handle_gateway_mcp)
         self.monitor = StatusMonitor(
             client=self.client,
             on_status=self._on_status_update,
@@ -315,6 +318,38 @@ class OllamaGUI(ctk.CTk):
 
         if self.winfo_exists():
             self.after(0, _apply)
+
+    def _handle_gateway_mcp(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
+        """Expose Ollama GUI's self-management and MCP tools over POST /mcp."""
+        if method == "tools/list":
+            raw_tools = self._gateway_tools.get_ollama_tools(
+                include_files=False,
+                include_web=False,
+                include_self=True,
+                include_mcp=True,
+            )
+            mcp_tools: list[dict[str, Any]] = []
+            for item in raw_tools:
+                fn = item.get("function") or {}
+                mcp_tools.append(
+                    {
+                        "name": fn.get("name", ""),
+                        "description": fn.get("description", ""),
+                        "inputSchema": fn.get("parameters") or {"type": "object", "properties": {}},
+                    }
+                )
+            return {"tools": mcp_tools}
+
+        if method == "tools/call":
+            name = str(params.get("name") or "")
+            args = params.get("arguments") or {}
+            res = self._gateway_tools.execute(name, args)
+            return {
+                "content": [{"type": "text", "text": res.output}],
+                "isError": not res.ok,
+            }
+
+        return {}
 
     def refresh_status(self) -> None:
         """Force an immediate status refresh."""

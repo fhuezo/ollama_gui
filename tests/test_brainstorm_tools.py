@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -12,6 +13,7 @@ from unittest.mock import MagicMock, patch
 from ollama_gui.models.data_models import LocalModel
 from ollama_gui.services.brainstorm_tools import BrainstormToolRegistry
 from ollama_gui.services.ollama_client import OllamaClient
+from ollama_gui.services.terminal_runner import CommandResult
 from ollama_gui.utils.hardware import GPUInfo
 
 
@@ -405,6 +407,152 @@ class TestSelfAndMcpTools(unittest.TestCase):
             read_mem = reg.execute("read_project_memory")
             self.assertTrue(read_mem.ok)
             self.assertIn("Always use WAL mode.", read_mem.output)
+
+
+class TestV16ToolsAndPlanMode(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        (self.root / "app.py").write_text("x = 1\ny = 2\n", encoding="utf-8")
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_create_and_edit_populate_unified_diff(self) -> None:
+        reg = BrainstormToolRegistry(lambda: str(self.root))
+        created = reg.execute("create_file", {"path": "new.txt", "content": "hello\nworld\n"})
+        self.assertTrue(created.ok)
+        self.assertIn("--- a/new.txt", created.diff)
+        self.assertIn("+++ b/new.txt", created.diff)
+        self.assertIn("+hello", created.diff)
+
+        overwritten = reg.execute(
+            "create_file",
+            {"path": "new.txt", "content": "hello\nthere\n", "overwrite": True},
+        )
+        self.assertTrue(overwritten.ok)
+        self.assertIn("-world", overwritten.diff)
+        self.assertIn("+there", overwritten.diff)
+
+        edited = reg.execute(
+            "edit_file",
+            {"path": "app.py", "target": "y = 2", "replacement": "y = 42"},
+        )
+        self.assertTrue(edited.ok)
+        self.assertIn("--- a/app.py", edited.diff)
+        self.assertIn("-y = 2", edited.diff)
+        self.assertIn("+y = 42", edited.diff)
+
+    def test_run_command_schema_and_execution(self) -> None:
+        stop_ev = threading.Event()
+        mock_runner = MagicMock()
+        mock_runner.run.return_value = CommandResult(
+            ok=True,
+            exit_code=0,
+            stdout="All 5 tests passed",
+            stderr="",
+            duration_sec=0.42,
+            category="read_only",
+        )
+        reg = BrainstormToolRegistry(
+            lambda: str(self.root),
+            terminal_runner=mock_runner,
+            stop_event_getter=lambda: stop_ev,
+        )
+        tool_names = [s["function"]["name"] for s in reg.get_ollama_tools()]
+        self.assertIn("run_command", tool_names)
+
+        res = reg.execute("run_command", {"command": "pytest", "timeout_sec": 30})
+        self.assertTrue(res.ok)
+        self.assertIn("Exit 0", res.summary)
+        self.assertIn("All 5 tests passed", res.output)
+        mock_runner.run.assert_called_once_with(
+            "pytest",
+            cwd=str(self.root),
+            timeout_sec=30,
+            stop_event=stop_ev,
+        )
+
+    def test_plan_mode_omits_mutating_tools(self) -> None:
+        mock_runner = MagicMock()
+        mock_mcp = MagicMock()
+        mock_mcp.get_ollama_tools.return_value = []
+        app = SimpleNamespace(model_manager=MagicMock(), client=MagicMock())
+        reg = BrainstormToolRegistry(
+            lambda: str(self.root),
+            app=app,
+            mcp_manager=mock_mcp,
+            terminal_runner=mock_runner,
+        )
+        plan_names = {s["function"]["name"] for s in reg.get_ollama_tools(plan_mode=True)}
+        mutating = {
+            "create_file",
+            "edit_file",
+            "run_command",
+            "remember_decision",
+            "update_model_settings",
+            "add_mcp_server",
+            "toggle_mcp_server",
+            "apply_profile",
+            "load_ollama_model",
+            "unload_ollama_model",
+        }
+        self.assertTrue(plan_names.isdisjoint(mutating))
+        for ro_tool in (
+            "list_project_files",
+            "search_in_files",
+            "read_file",
+            "read_project_memory",
+            "web_search",
+            "fetch_webpage",
+            "list_ollama_models",
+            "run_subagent",
+        ):
+            self.assertIn(ro_tool, plan_names)
+
+    def test_run_subagent_uses_readonly_tools_and_active_model(self) -> None:
+        mock_client = MagicMock()
+        mock_client.chat.side_effect = [
+            {
+                "content": "",
+                "thinking": "",
+                "tool_calls": [
+                    {"function": {"name": "read_file", "arguments": {"path": "app.py"}}}
+                ],
+                "meta": {},
+                "aborted": False,
+            },
+            {
+                "content": "app.py defines x=1 and y=2.",
+                "thinking": "",
+                "tool_calls": [],
+                "meta": {},
+                "aborted": False,
+            },
+        ]
+        app = SimpleNamespace(model_manager=MagicMock(), client=mock_client)
+        reg = BrainstormToolRegistry(
+            lambda: str(self.root),
+            app=app,
+            terminal_runner=MagicMock(),
+            active_model_getter=lambda: "qwen3:8b",
+        )
+
+        res = reg.execute(
+            "run_subagent",
+            {"role": "Code Researcher", "task": "Inspect app.py"},
+        )
+        self.assertTrue(res.ok)
+        self.assertEqual(res.summary, "Subagent (Code Researcher) finished")
+        self.assertIn("app.py defines x=1 and y=2.", res.output)
+        self.assertEqual(mock_client.chat.call_count, 2)
+        first_call_kwargs = mock_client.chat.call_args_list[0].kwargs
+        self.assertEqual(first_call_kwargs["model"], "qwen3:8b")
+        sub_tool_names = {t["function"]["name"] for t in first_call_kwargs["tools"]}
+        self.assertIn("read_file", sub_tool_names)
+        self.assertNotIn("edit_file", sub_tool_names)
+        self.assertNotIn("run_command", sub_tool_names)
+        self.assertNotIn("run_subagent", sub_tool_names)
 
 
 if __name__ == "__main__":

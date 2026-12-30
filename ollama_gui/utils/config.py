@@ -54,6 +54,10 @@ _DEFAULTS: dict[str, Any] = {
     "brainstorm_barge_in": True,
     "brainstorm_tools_enabled": True,
     "brainstorm_chimes": True,
+    "brainstorm_persona": "Collaborative Partner",
+    "brainstorm_active_skills": [],
+    "brainstorm_cmd_policy": "auto_readonly",
+    "brainstorm_plan_mode": False,
     "minimize_to_tray": True,
 }
 
@@ -117,6 +121,10 @@ def load() -> dict[str, Any]:
         if not isinstance(_config.get("brainstorm_active_thread_id"), str):
             _config["brainstorm_active_thread_id"] = ""
         _config["brainstorm_roots_initialized"] = bool(_config.get("brainstorm_roots_initialized", False))
+        if "brainstorm_active_skills" not in _config or not isinstance(_config["brainstorm_active_skills"], list):
+            _config["brainstorm_active_skills"] = []
+        else:
+            _config["brainstorm_active_skills"] = [str(x) for x in _config["brainstorm_active_skills"] if x]
         return _config.copy()
 
 

@@ -36,7 +36,7 @@
   - [🏷️ Persistent Model Nicknames](#️-persistent-model-nicknames)
   - [⚡ VSCode, Continue.dev & CLI Integration Helper](#-vscode-continuedev--cli-integration-helper)
   - [💬 Multi-Turn Test Chat with Thinking Traces](#-multi-turn-test-chat-with-thinking-traces)
-  - [🧠 Brainstorm Agentic Studio (v1.5.0)](#-brainstorm-agentic-studio-v150)
+  - [🧠 Brainstorm Agentic Studio & Local Antigravity (v1.6.0)](#-brainstorm-agentic-studio--local-antigravity-v160)
   - [⚖️ Side-by-Side A/B Model & Effort Benchmark](#️-side-by-side-ab-model--effort-benchmark)
   - [🌐 API Gateway & Remote / VM Access](#-api-gateway--remote--vm-access)
   - [📊 Real-Time Memory, VRAM & Running Monitor](#-real-time-memory-vram--running-monitor)
@@ -140,7 +140,12 @@ Ollama is fantastic for running LLMs locally, but working with long model tags (
   <img src="docs/screenshots/04_chat_playground.png" alt="Interactive Test Chat with Token Speed Metrics" width="850" />
 </p>
 
-### 🧠 Brainstorm Agentic Studio (v1.5.0)
+### 🧠 Brainstorm Agentic Studio & Local Antigravity (v1.6.0)
+- **Terminal Runner & Safety Policies**: Execute shell commands inside the active project via `run_command` with configurable policies (`Ask`, `Auto RO`, `Auto All`), catastrophic-command blocking, and thread-safe GUI approval prompts.
+- **Plan Mode (`📋 Plan`) & Inspector/Diff Drawer (`◨ Panel`)**: Restrict tools to read-only research, auto-parse step checklists into a collapsible right-hand **Inspector** drawer (`Plan`, `Diffs`, `Artifacts`) with one-click **`▶ Proceed / Execute Plan`** and per-diff **`↩ Undo`**.
+- **Skills, Personas (`🎭 Skills`) & Project Rules**: Choose constructive, model-agnostic personas, toggle reusable Markdown skills, and auto-load `AGENTS.md`, `CLAUDE.md`, or `.cursorrules` from the active repo.
+- **Git Status Badges & Local Researcher Subagents**: Live `M`, `A`, `D`, `?` status badges in the `Files` tab, plus `run_subagent` for isolated read-only codebase research.
+- **External `/mcp` Gateway Endpoint**: Expose Ollama GUI's self-management and connected MCP tools over authenticated `POST /mcp` (JSON-RPC 2.0) on the built-in API Gateway.
 - **Hands-Free Voice & Barge-In**: Local CPU **Silero VAD v6** + Faster-Whisper STT + **Kokoro TTS** streaming with automatic **Voice Barge-In** (`turn_id` guarded), global hotkey, and tunable VAD/Pause controls.
 - **Workspace File Tools + Undo**: Let models list, search, read, create, and edit files inside the active project with strict path-traversal protection and one-click **`↩ Undo`**.
 - **Web Search & Fetch**: Zero-dependency DuckDuckGo HTML search and clean webpage text extraction.

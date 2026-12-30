@@ -42,6 +42,13 @@ from ollama_gui.services.brainstorm_tools import BrainstormToolRegistry
 from ollama_gui.services.mcp_manager import MCPManager
 from ollama_gui.services.model_manager import ModelManager
 from ollama_gui.services.ollama_client import OllamaClient
+from ollama_gui.services.plan_tracker import (
+    PlanState,
+    build_plan_mode_instruction,
+    parse_plan_from_markdown,
+)
+from ollama_gui.services.skills_manager import SkillsManager
+from ollama_gui.services.terminal_runner import TerminalRunner, get_git_status_map
 from ollama_gui.services.voice_engine import (
     BRAINSTORM_SYSTEM_PROMPT,
     KOKORO_VOICES,
@@ -54,8 +61,10 @@ from ollama_gui.utils import config, theme
 from ollama_gui.utils.formatting import format_ctx_short, format_relative_time, truncate
 from ollama_gui.utils.hotkeys import GlobalHotkeyManager
 from ollama_gui.utils.threading_utils import run_in_thread
+from ollama_gui.views.components.artifact_drawer import ArtifactDrawer
 from ollama_gui.views.components.confirmation_dialog import ConfirmationDialog
 from ollama_gui.views.components.mcp_dialog import MCPManagerDialog
+from ollama_gui.views.components.skills_dialog import SkillsManagerDialog
 from ollama_gui.views.components.tooltip import ToolTip, create_help_icon
 
 if TYPE_CHECKING:
@@ -256,6 +265,23 @@ class BrainstormView(ctk.CTkFrame):
         self._project_labels: list[str] = []
         self._pending_image_b64: str | None = None
 
+        self._skills = SkillsManager()
+        try:
+            self._skills.ensure_starter_skills()
+        except Exception:
+            pass
+        self._persona_name: str = str(config.get("brainstorm_persona") or "Collaborative Partner")
+        self._active_skills: list[str] = list(config.get("brainstorm_active_skills") or [])
+        self._plan_mode_enabled: bool = bool(config.get("brainstorm_plan_mode"))
+        self._plan_state: PlanState = PlanState()
+        self._drawer_visible: bool = False
+        self._git_status_map: dict[str, str] = {}
+
+        cmd_policy = str(config.get("brainstorm_cmd_policy") or "auto_readonly")
+        if cmd_policy not in ("ask", "auto_readonly", "auto_all"):
+            cmd_policy = "auto_readonly"
+        self._terminal = TerminalRunner(policy=cmd_policy, approval_cb=self._approve_command)
+
         shared_mcp = getattr(app, "mcp_manager", None)
         self._owns_mcp = shared_mcp is None
         self._mcp = shared_mcp if shared_mcp is not None else MCPManager()
@@ -263,6 +289,9 @@ class BrainstormView(ctk.CTkFrame):
             lambda: self._active_project_path,
             app=self._app,
             mcp_manager=self._mcp,
+            terminal_runner=self._terminal,
+            stop_event_getter=lambda: self._stop_event,
+            active_model_getter=lambda: self._display_to_model.get(self._model_var.get(), ""),
         )
 
         self._deps_ok, self._missing_deps = self._voice.check_dependencies()
@@ -298,10 +327,18 @@ class BrainstormView(ctk.CTkFrame):
     def _build(self) -> None:
         self.grid_columnconfigure(0, weight=0)
         self.grid_columnconfigure(1, weight=1)
+        self.grid_columnconfigure(2, weight=0)
         self.grid_rowconfigure(0, weight=1)
 
         self._build_navigator()
         self._build_main_studio()
+        self._artifact_drawer = ArtifactDrawer(
+            self,
+            width=340,
+            on_proceed=self._proceed_from_plan,
+            on_undo=self._undo_by_id,
+            on_close=self._toggle_artifact_drawer,
+        )
 
     def _build_navigator(self) -> None:
         self._nav_panel = ctk.CTkFrame(
@@ -644,9 +681,9 @@ class BrainstormView(ctk.CTkFrame):
         files_btn.grid(row=0, column=4, padx=(0, 8), pady=6)
         ToolTip(files_btn, "Open Files Tab\n\nQuickly jump to the Files tab to inspect or pin project files into context.")
 
-        # Row 1 inside strip: Compact Agentic Studio Toolbar
+        # Row 1 inside strip: Compact Agentic Studio Toolbar (row 1 + row 2)
         agent_bar = ctk.CTkFrame(strip, fg_color="transparent")
-        agent_bar.grid(row=1, column=0, columnspan=5, sticky="ew", padx=10, pady=(0, 6))
+        agent_bar.grid(row=1, column=0, columnspan=5, sticky="ew", padx=10, pady=(0, 4))
 
         self._tools_var = ctk.BooleanVar(value=bool(config.get("brainstorm_tools_enabled")))
         self._tools_sw = ctk.CTkSwitch(
@@ -656,8 +693,8 @@ class BrainstormView(ctk.CTkFrame):
             font=ctk.CTkFont(size=10, weight="bold"),
             text_color=self.TEXT,
             progress_color=self.GREEN,
-            width=76,
-            switch_width=32,
+            width=72,
+            switch_width=30,
             switch_height=16,
             command=self._on_tools_toggled,
         )
@@ -666,11 +703,119 @@ class BrainstormView(ctk.CTkFrame):
             self._tools_sw,
             "Enable Agentic Tools\n\n"
             "Lets the model read/search/create/edit files in the active project,\n"
-            "search the web, call connected MCP servers, and manage Ollama GUI.",
+            "run commands, search the web, call MCP servers, and manage Ollama GUI.",
         )
 
-        self._mcp_btn = ctk.CTkButton(
+        self._plan_mode_var = ctk.BooleanVar(value=self._plan_mode_enabled)
+        self._plan_sw = ctk.CTkSwitch(
             agent_bar,
+            text="📋 Plan",
+            variable=self._plan_mode_var,
+            font=ctk.CTkFont(size=10, weight="bold"),
+            text_color=self.TEXT,
+            progress_color=self.BLUE,
+            width=68,
+            switch_width=30,
+            switch_height=16,
+            command=self._on_plan_mode_toggled,
+        )
+        self._plan_sw.pack(side="left", padx=(0, 8))
+        ToolTip(
+            self._plan_sw,
+            "Plan Mode (Read-Only)\n\n"
+            "Restricts tools to read-only research and asks the model for\n"
+            "a step-by-step plan in the Inspector before making changes.",
+        )
+
+        self._skills_btn = ctk.CTkButton(
+            agent_bar,
+            text="🎭 Skills",
+            width=66,
+            height=24,
+            corner_radius=6,
+            fg_color=theme.SURFACE,
+            hover_color=theme.SURFACE_HOVER,
+            text_color=self.TEXT,
+            font=ctk.CTkFont(size=10),
+            command=self._open_skills_dialog,
+        )
+        self._skills_btn.pack(side="left", padx=(0, 6))
+        ToolTip(
+            self._skills_btn,
+            "Skills, Persona & Project Rules\n\n"
+            "Choose a constructive persona, toggle reusable Markdown skills,\n"
+            "and view auto-loaded AGENTS.md / CLAUDE.md project rules.",
+        )
+
+        _policy_to_label = {"ask": "Ask", "auto_readonly": "Auto RO", "auto_all": "Auto All"}
+        self._cmd_policy_var = ctk.StringVar(value=_policy_to_label.get(self._terminal.policy, "Auto RO"))
+        self._cmd_policy_menu = ctk.CTkOptionMenu(
+            agent_bar,
+            variable=self._cmd_policy_var,
+            values=["Ask", "Auto RO", "Auto All"],
+            width=82,
+            height=24,
+            corner_radius=6,
+            fg_color=theme.SURFACE,
+            button_color=theme.SURFACE_HOVER,
+            button_hover_color=self.BLUE,
+            text_color=self.TEXT,
+            font=ctk.CTkFont(size=10),
+            command=self._on_cmd_policy_changed,
+        )
+        self._cmd_policy_menu.pack(side="left", padx=(0, 6))
+        ToolTip(
+            self._cmd_policy_menu,
+            "Terminal Command Policy\n\n"
+            "• Ask: Prompt before every command.\n"
+            "• Auto RO: Auto-run read-only checks (git status, pytest, ruff); ask for mutating.\n"
+            "• Auto All: Run non-blocked commands without prompting.",
+        )
+
+        self._panel_btn = ctk.CTkButton(
+            agent_bar,
+            text="◨ Panel",
+            width=66,
+            height=24,
+            corner_radius=6,
+            fg_color=theme.SURFACE,
+            hover_color=theme.SURFACE_HOVER,
+            text_color=self.TEXT,
+            font=ctk.CTkFont(size=10),
+            command=self._toggle_artifact_drawer,
+        )
+        self._panel_btn.pack(side="right", padx=(6, 0))
+        ToolTip(
+            self._panel_btn,
+            "Toggle Inspector Panel\n\n"
+            "Show or hide the right-hand Plan, Diffs, and Artifacts drawer.",
+        )
+
+        self._undo_btn = ctk.CTkButton(
+            agent_bar,
+            text="↩ Undo",
+            width=64,
+            height=24,
+            corner_radius=6,
+            fg_color=theme.SURFACE,
+            hover_color=theme.SURFACE_HOVER,
+            text_color=self.TEXT,
+            font=ctk.CTkFont(size=10),
+            state="disabled",
+            command=self._on_undo_clicked,
+        )
+        self._undo_btn.pack(side="right")
+        ToolTip(
+            self._undo_btn,
+            "Undo Last File Change\n\n"
+            "Reverts the most recent file creation or edit made by Brainstorm tools.",
+        )
+
+        agent_bar2 = ctk.CTkFrame(strip, fg_color="transparent")
+        agent_bar2.grid(row=2, column=0, columnspan=5, sticky="ew", padx=10, pady=(0, 6))
+
+        self._mcp_btn = ctk.CTkButton(
+            agent_bar2,
             text="🔌 MCP",
             width=64,
             height=24,
@@ -690,7 +835,7 @@ class BrainstormView(ctk.CTkFrame):
         )
 
         self._screen_btn = ctk.CTkButton(
-            agent_bar,
+            agent_bar2,
             text="📷 Screen",
             width=74,
             height=24,
@@ -710,7 +855,7 @@ class BrainstormView(ctk.CTkFrame):
         )
 
         self._shot_badge = ctk.CTkButton(
-            agent_bar,
+            agent_bar2,
             text="📷 1 shot ✕",
             width=78,
             height=22,
@@ -724,7 +869,7 @@ class BrainstormView(ctk.CTkFrame):
         ToolTip(self._shot_badge, "Pending Screenshot\n\nWill be sent on your next turn. Click to dismiss.")
 
         self._spec_btn = ctk.CTkButton(
-            agent_bar,
+            agent_bar2,
             text="📋 Spec",
             width=64,
             height=24,
@@ -744,7 +889,7 @@ class BrainstormView(ctk.CTkFrame):
         )
 
         self._mem_btn = ctk.CTkButton(
-            agent_bar,
+            agent_bar2,
             text="🧠 Mem",
             width=66,
             height=24,
@@ -765,14 +910,14 @@ class BrainstormView(ctk.CTkFrame):
 
         self._chimes_var = ctk.BooleanVar(value=self._chimes_enabled)
         self._chimes_sw = ctk.CTkSwitch(
-            agent_bar,
+            agent_bar2,
             text="🔔",
             variable=self._chimes_var,
             font=ctk.CTkFont(size=10, weight="bold"),
             text_color=self.TEXT,
             progress_color=self.GREEN,
             width=54,
-            switch_width=32,
+            switch_width=30,
             switch_height=16,
             command=self._on_chimes_toggled,
         )
@@ -782,26 +927,6 @@ class BrainstormView(ctk.CTkFrame):
             "Audio Chimes\n\n"
             "Play subtle low-volume earcons on speech lock-on,\n"
             "barge-in interruption, and tool start/completion.",
-        )
-
-        self._undo_btn = ctk.CTkButton(
-            agent_bar,
-            text="↩ Undo",
-            width=68,
-            height=24,
-            corner_radius=6,
-            fg_color=theme.SURFACE,
-            hover_color=theme.SURFACE_HOVER,
-            text_color=self.TEXT,
-            font=ctk.CTkFont(size=10),
-            state="disabled",
-            command=self._on_undo_clicked,
-        )
-        self._undo_btn.pack(side="right")
-        ToolTip(
-            self._undo_btn,
-            "Undo Last File Change\n\n"
-            "Reverts the most recent file creation or edit made by Brainstorm tools.",
         )
 
         # Row 2: Voice Controls & Settings Card
@@ -1254,6 +1379,8 @@ class BrainstormView(ctk.CTkFrame):
             background="#1e293b" if dark else "#e2e8f0",
             font=("Consolas", 11),
         )
+        if hasattr(self, "_artifact_drawer"):
+            self._artifact_drawer.apply_theme_tags()
 
     # ------------------------------------------------------------------
     # Left Navigator: Projects, Threads & Files
@@ -1641,6 +1768,7 @@ class BrainstormView(ctk.CTkFrame):
         pinned = list(self._active_thread.pinned_files) if self._active_thread else []
         pinned_set = set(pinned)
         q = self._nav_search_var.get().strip().lower()
+        self._git_status_map = get_git_status_map(self._active_project_path) if self._active_project_path else {}
 
         # External absolute files first
         ext_files = [f for f in pinned if Path(f).is_absolute()]
@@ -1712,6 +1840,25 @@ class BrainstormView(ctk.CTkFrame):
         )
         eye_btn.pack(side="right")
         ToolTip(eye_btn, f"Preview {display_label}\n\nOpen a read-only viewer for this file.")
+
+        git_code = self._git_status_map.get(key_path, "")
+        if git_code:
+            badge_color = self.AMBER
+            if git_code in ("A", "?", "??"):
+                badge_color = self.GREEN
+            elif git_code == "D":
+                badge_color = self.RED
+            elif git_code == "R":
+                badge_color = self.BLUE
+            git_lbl = ctk.CTkLabel(
+                row,
+                text=git_code[:2],
+                font=ctk.CTkFont(family="Consolas", size=9, weight="bold"),
+                text_color=badge_color,
+                width=16,
+            )
+            git_lbl.pack(side="right", padx=(0, 2))
+            ToolTip(git_lbl, f"Git Status: {git_code}")
 
     # ------------------------------------------------------------------
     # Project / Thread / File Actions
@@ -2463,6 +2610,158 @@ class BrainstormView(ctk.CTkFrame):
     def _on_tools_toggled(self) -> None:
         config.save({"brainstorm_tools_enabled": bool(self._tools_var.get())})
 
+    def _on_plan_mode_toggled(self) -> None:
+        enabled = bool(self._plan_mode_var.get())
+        self._plan_mode_enabled = enabled
+        config.save({"brainstorm_plan_mode": enabled})
+
+    def _open_skills_dialog(self) -> None:
+        SkillsManagerDialog(
+            self,
+            self._skills,
+            self._active_project_path,
+            self._persona_name,
+            list(self._active_skills),
+            on_apply=self._on_skills_applied,
+        )
+
+    def _on_skills_applied(self, persona: str, active_skills: list[str]) -> None:
+        self._persona_name = persona
+        self._active_skills = list(active_skills)
+        config.save(
+            {
+                "brainstorm_persona": persona,
+                "brainstorm_active_skills": self._active_skills,
+            }
+        )
+        self._append_text(
+            f"🎭 Applied persona '{persona}' ({len(self._active_skills)} active skill(s)).\n\n",
+            "dim",
+        )
+
+    def _on_cmd_policy_changed(self, label: str) -> None:
+        mapping = {"Ask": "ask", "Auto RO": "auto_readonly", "Auto All": "auto_all"}
+        policy = mapping.get(label, "auto_readonly")
+        self._terminal.policy = policy
+        config.save({"brainstorm_cmd_policy": policy})
+
+    def _toggle_artifact_drawer(self) -> None:
+        if self._drawer_visible:
+            self._drawer_visible = False
+            self._artifact_drawer.grid_forget()
+        else:
+            self._show_artifact_drawer()
+
+    def _show_artifact_drawer(self, tab_name: str | None = None) -> None:
+        if not self.winfo_exists():
+            return
+        if not self._drawer_visible:
+            self._drawer_visible = True
+            self._artifact_drawer.grid(row=0, column=2, sticky="nsew")
+            self._artifact_drawer.grid_propagate(False)
+        if tab_name:
+            self._artifact_drawer.select_tab(tab_name)
+
+    def _approve_command(self, command: str, category: str) -> bool:
+        """Prompt user on the Tk main thread before running a terminal command."""
+        if not self.winfo_exists():
+            return False
+        done_evt = threading.Event()
+        decision = {"allow": False}
+
+        def _show_modal() -> None:
+            if not self.winfo_exists():
+                done_evt.set()
+                return
+            dlg = ctk.CTkToplevel(self)
+            dlg.title("Approve Terminal Command")
+            dlg.configure(fg_color=theme.BG)
+            dlg.transient(self)
+            dlg.grab_set()
+            dlg.focus_force()
+
+            def _finish(allow: bool) -> None:
+                if not done_evt.is_set():
+                    decision["allow"] = allow
+                    done_evt.set()
+                if dlg.winfo_exists():
+                    dlg.destroy()
+
+            dlg.protocol("WM_DELETE_WINDOW", lambda: _finish(False))
+            dlg.bind("<Escape>", lambda _: _finish(False))
+
+            ctk.CTkLabel(
+                dlg,
+                text=f"Run {category} command?",
+                font=ctk.CTkFont(size=14, weight="bold"),
+                text_color=theme.TEXT,
+                anchor="w",
+            ).pack(fill="x", padx=16, pady=(14, 6))
+
+            cmd_box = ctk.CTkTextbox(
+                dlg,
+                height=82,
+                fg_color=theme.CARD_BG,
+                border_color=theme.BORDER,
+                border_width=1,
+                text_color=theme.TEXT,
+                font=ctk.CTkFont(family="Consolas", size=11),
+                wrap="word",
+            )
+            cmd_box.pack(fill="both", expand=True, padx=16, pady=(0, 12))
+            cmd_box.insert("1.0", command)
+            cmd_box.configure(state="disabled")
+
+            btn_row = ctk.CTkFrame(dlg, fg_color="transparent")
+            btn_row.pack(fill="x", padx=16, pady=(0, 14))
+            ctk.CTkButton(
+                btn_row,
+                text="Deny",
+                width=84,
+                height=30,
+                corner_radius=6,
+                fg_color=theme.SURFACE,
+                hover_color=theme.SURFACE_HOVER,
+                text_color=theme.TEXT,
+                command=lambda: _finish(False),
+            ).pack(side="right", padx=(8, 0))
+            ctk.CTkButton(
+                btn_row,
+                text="Allow",
+                width=84,
+                height=30,
+                corner_radius=6,
+                fg_color=theme.GREEN,
+                hover_color=theme.GREEN_HOVER,
+                text_color="#ffffff",
+                font=ctk.CTkFont(weight="bold"),
+                command=lambda: _finish(True),
+            ).pack(side="right")
+
+            theme.center_window(dlg, self, 460, 220)
+
+        self.after(0, _show_modal)
+        done_evt.wait(timeout=120.0)
+        return bool(decision["allow"])
+
+    def _proceed_from_plan(self) -> None:
+        if self._generating:
+            self._append_text("⚠ Wait for the current turn to finish before executing the plan.\n\n", "error")
+            return
+        self._plan_mode_var.set(False)
+        self._plan_mode_enabled = False
+        config.save({"brainstorm_plan_mode": False})
+        self._plan_state.approved = True
+        self._start_turn("Proceed with the approved plan and execute each step cleanly, verifying your work.")
+
+    def _undo_by_id(self, undo_id: str) -> None:
+        ok, msg = self._tools.undo_manager.undo(undo_id)
+        self._append_text(f"↩ {msg}\n\n", "dim" if ok else "error")
+        self._refresh_project_files()
+        self._rebuild_context()
+        self._render_nav_content()
+        self._refresh_undo_button()
+
     def _on_chimes_toggled(self) -> None:
         enabled = bool(self._chimes_var.get())
         self._chimes_enabled = enabled
@@ -2649,6 +2948,21 @@ class BrainstormView(ctk.CTkFrame):
             mem_text = load_project_memory(proj_path).strip()
             if mem_text:
                 sys_parts.append(f"\nPersistent Project Memory:\n\n{mem_text}")
+        skills_mgr = getattr(self, "_skills", None)
+        if skills_mgr is not None and hasattr(skills_mgr, "build_system_prompt_extras"):
+            persona = getattr(self, "_persona_name", "Collaborative Partner")
+            active_skills = getattr(self, "_active_skills", [])
+            if isinstance(persona, str) and isinstance(active_skills, list):
+                extras = skills_mgr.build_system_prompt_extras(
+                    proj_path if isinstance(proj_path, str) else "",
+                    active_skills,
+                    persona,
+                )
+                if isinstance(extras, str) and extras.strip():
+                    sys_parts.append(f"\n{extras.strip()}")
+        plan_enabled = getattr(self, "_plan_mode_enabled", False)
+        if isinstance(plan_enabled, bool) and plan_enabled:
+            sys_parts.append(f"\n{build_plan_mode_instruction()}")
         msgs: list[dict[str, Any]] = [{"role": "system", "content": "\n".join(sys_parts)}]
         if self._active_thread:
             for m in self._active_thread.messages:
@@ -2789,9 +3103,15 @@ class BrainstormView(ctk.CTkFrame):
                             and self._append_text("🧠 Auto-compacted older turns.\n", "dim"),
                         )
 
+            plan_mode_active = isinstance(getattr(self, "_plan_mode_enabled", False), bool) and bool(
+                self._plan_mode_enabled
+            )
             ollama_tools: list[dict[str, Any]] | None = None
             if tools_enabled and tools_reg is not None:
-                raw_tools = tools_reg.get_ollama_tools()
+                try:
+                    raw_tools = tools_reg.get_ollama_tools(plan_mode=plan_mode_active)
+                except TypeError:
+                    raw_tools = tools_reg.get_ollama_tools()
                 if isinstance(raw_tools, list) and raw_tools:
                     ollama_tools = raw_tools
 
@@ -2881,6 +3201,24 @@ class BrainstormView(ctk.CTkFrame):
                     tool_res = tools_reg.execute(t_name, t_args)
                     play_chime("tool_done", out_dev, chimes_on)
                     log_line = f"🔧 {t_name} → {tool_res.summary}\n"
+                    diff_text = getattr(tool_res, "diff", "")
+                    if isinstance(diff_text, str) and diff_text.strip() and self.winfo_exists():
+                        path_label = str(
+                            t_args.get("path")
+                            or (tool_res.changed_files[0] if tool_res.changed_files else t_name)
+                        )
+                        self.after(
+                            0,
+                            lambda pl=path_label, dt=diff_text, uid=tool_res.undo_id, tid=turn_id: (
+                                tid == self._turn_id
+                                and self.winfo_exists()
+                                and hasattr(self, "_artifact_drawer")
+                                and (
+                                    self._artifact_drawer.add_diff(pl, dt, undo_id=uid),
+                                    self._show_artifact_drawer("Diffs"),
+                                )
+                            ),
+                        )
                     if self.winfo_exists():
                         self.after(
                             0,
@@ -2890,7 +3228,10 @@ class BrainstormView(ctk.CTkFrame):
                         )
                     loop_messages.append({"role": "tool", "content": tool_res.output})
 
-                refreshed = tools_reg.get_ollama_tools()
+                try:
+                    refreshed = tools_reg.get_ollama_tools(plan_mode=plan_mode_active)
+                except TypeError:
+                    refreshed = tools_reg.get_ollama_tools()
                 if isinstance(refreshed, list) and refreshed:
                     ollama_tools = refreshed
 
@@ -2979,6 +3320,19 @@ class BrainstormView(ctk.CTkFrame):
             if eval_tokens:
                 parts.append(f"{eval_tokens} out")
             self._append_text(f"📊 {' · '.join(parts)}\n\n", "dim")
+
+            if (
+                content
+                and isinstance(getattr(self, "_plan_mode_enabled", False), bool)
+                and self._plan_mode_enabled
+            ):
+                steps = parse_plan_from_markdown(content)
+                if steps:
+                    self._plan_state = PlanState(goal=user_text, steps=steps, raw_markdown=content)
+                    if hasattr(self, "_artifact_drawer"):
+                        self._artifact_drawer.set_plan(self._plan_state)
+                        self._artifact_drawer.add_artifact("Plan", content)
+                        self._show_artifact_drawer("Plan")
 
         if not speak_enabled and not self._hf_hearing_speech and not self._transcribing:
             self._voice.set_busy(False)
