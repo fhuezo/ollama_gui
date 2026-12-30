@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import base64
+import io
+import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -15,6 +19,15 @@ from typing import TYPE_CHECKING, Any
 import customtkinter as ctk
 
 from ollama_gui.models.data_models import ServerStatus
+from ollama_gui.services.audio_chimes import play_chime
+from ollama_gui.services.brainstorm_memory import (
+    apply_compaction,
+    build_compaction_prompt,
+    load_project_memory,
+    memory_file_path,
+    save_project_memory,
+    should_compact_thread,
+)
 from ollama_gui.services.brainstorm_store import (
     BrainstormStore,
     BrainstormThread,
@@ -25,6 +38,8 @@ from ollama_gui.services.brainstorm_store import (
     list_project_files,
     list_projects,
 )
+from ollama_gui.services.brainstorm_tools import BrainstormToolRegistry
+from ollama_gui.services.mcp_manager import MCPManager
 from ollama_gui.services.model_manager import ModelManager
 from ollama_gui.services.ollama_client import OllamaClient
 from ollama_gui.services.voice_engine import (
@@ -40,6 +55,7 @@ from ollama_gui.utils.formatting import format_ctx_short, format_relative_time, 
 from ollama_gui.utils.hotkeys import GlobalHotkeyManager
 from ollama_gui.utils.threading_utils import run_in_thread
 from ollama_gui.views.components.confirmation_dialog import ConfirmationDialog
+from ollama_gui.views.components.mcp_dialog import MCPManagerDialog
 from ollama_gui.views.components.tooltip import ToolTip, create_help_icon
 
 if TYPE_CHECKING:
@@ -101,6 +117,86 @@ class _FilePreviewDialog(ctk.CTkToplevel):
         theme.center_window(self, master, 760, 560)
 
 
+class _MemoryEditorDialog(ctk.CTkToplevel):
+    """Modal editor for viewing and updating persistent project memory (BRAINSTORM_MEMORY.md)."""
+
+    def __init__(self, master, project_path: str) -> None:
+        super().__init__(master)
+        self._project_path = project_path
+        mem_path = memory_file_path(project_path)
+        self.title("Project Memory — Brainstorm")
+        self.configure(fg_color=theme.BG)
+        self.transient(master)
+        self.grab_set()
+        self.focus_force()
+        self.bind("<Escape>", lambda _: self.destroy())
+
+        hdr = ctk.CTkFrame(self, fg_color="transparent")
+        hdr.pack(fill="x", padx=16, pady=(14, 6))
+        ctk.CTkLabel(
+            hdr,
+            text="🧠 Persistent Project Memory",
+            font=ctk.CTkFont(size=14, weight="bold"),
+            text_color=theme.TEXT,
+            anchor="w",
+        ).pack(side="left")
+
+        ctk.CTkLabel(
+            self,
+            text=str(mem_path),
+            font=ctk.CTkFont(family="Consolas", size=11),
+            text_color=theme.TEXT_DIM,
+            anchor="w",
+        ).pack(fill="x", padx=16, pady=(0, 8))
+
+        self._box = ctk.CTkTextbox(
+            self,
+            fg_color=theme.CARD_BG,
+            border_color=theme.BORDER,
+            border_width=1,
+            corner_radius=8,
+            text_color=theme.TEXT,
+            font=ctk.CTkFont(family="Consolas", size=12),
+            wrap="word",
+        )
+        self._box.pack(fill="both", expand=True, padx=16, pady=(0, 10))
+        existing = load_project_memory(project_path, max_chars=200_000)
+        if existing:
+            self._box.insert("1.0", existing)
+
+        footer = ctk.CTkFrame(self, fg_color="transparent")
+        footer.pack(fill="x", padx=16, pady=(0, 14))
+        ctk.CTkButton(
+            footer,
+            text="Cancel",
+            width=80,
+            height=28,
+            corner_radius=6,
+            fg_color=theme.SURFACE,
+            hover_color=theme.SURFACE_HOVER,
+            text_color=theme.TEXT,
+            command=self.destroy,
+        ).pack(side="right", padx=(8, 0))
+        ctk.CTkButton(
+            footer,
+            text="Save Memory",
+            width=104,
+            height=28,
+            corner_radius=6,
+            fg_color=theme.BLUE,
+            hover_color=theme.BLUE_HOVER,
+            text_color="#ffffff",
+            command=self._save,
+        ).pack(side="right")
+
+        theme.center_window(self, master, 700, 520)
+
+    def _save(self) -> None:
+        content = self._box.get("1.0", "end-1c")
+        save_project_memory(self._project_path, content)
+        self.destroy()
+
+
 class BrainstormView(ctk.CTkFrame):
     """Codex-inspired workspace navigator + real-time CPU voice brainstorming studio."""
 
@@ -138,7 +234,11 @@ class BrainstormView(ctk.CTkFrame):
         # Plain floats read by audio/VAD worker threads (never touch Tk widgets off main thread)
         self._vad_prob: float = max(0.20, min(0.85, float(config.get("brainstorm_vad_prob") or 0.45)))
         self._silence_sec: float = float(config.get("brainstorm_silence_sec") or 0.9)
+        self._turn_id: int = 0
         self._hf_hearing_speech: bool = False
+        self._chimes_enabled: bool = bool(config.get("brainstorm_chimes"))
+        self._out_dev_idx: int | None = None
+        self._voice.set_barge_in_enabled(bool(config.get("brainstorm_barge_in")))
 
         self._display_to_model: dict[str, str] = {}
         self._model_to_display: dict[str, str] = {}
@@ -154,6 +254,16 @@ class BrainstormView(ctk.CTkFrame):
         self._active_thread: BrainstormThread | None = None
         self._project_context_md: str = ""
         self._project_labels: list[str] = []
+        self._pending_image_b64: str | None = None
+
+        shared_mcp = getattr(app, "mcp_manager", None)
+        self._owns_mcp = shared_mcp is None
+        self._mcp = shared_mcp if shared_mcp is not None else MCPManager()
+        self._tools = BrainstormToolRegistry(
+            lambda: self._active_project_path,
+            app=self._app,
+            mcp_manager=self._mcp,
+        )
 
         self._deps_ok, self._missing_deps = self._voice.check_dependencies()
         self._init_workspace_roots()
@@ -534,6 +644,166 @@ class BrainstormView(ctk.CTkFrame):
         files_btn.grid(row=0, column=4, padx=(0, 8), pady=6)
         ToolTip(files_btn, "Open Files Tab\n\nQuickly jump to the Files tab to inspect or pin project files into context.")
 
+        # Row 1 inside strip: Compact Agentic Studio Toolbar
+        agent_bar = ctk.CTkFrame(strip, fg_color="transparent")
+        agent_bar.grid(row=1, column=0, columnspan=5, sticky="ew", padx=10, pady=(0, 6))
+
+        self._tools_var = ctk.BooleanVar(value=bool(config.get("brainstorm_tools_enabled")))
+        self._tools_sw = ctk.CTkSwitch(
+            agent_bar,
+            text="🔧 Tools",
+            variable=self._tools_var,
+            font=ctk.CTkFont(size=10, weight="bold"),
+            text_color=self.TEXT,
+            progress_color=self.GREEN,
+            width=76,
+            switch_width=32,
+            switch_height=16,
+            command=self._on_tools_toggled,
+        )
+        self._tools_sw.pack(side="left", padx=(0, 8))
+        ToolTip(
+            self._tools_sw,
+            "Enable Agentic Tools\n\n"
+            "Lets the model read/search/create/edit files in the active project,\n"
+            "search the web, call connected MCP servers, and manage Ollama GUI.",
+        )
+
+        self._mcp_btn = ctk.CTkButton(
+            agent_bar,
+            text="🔌 MCP",
+            width=64,
+            height=24,
+            corner_radius=6,
+            fg_color=theme.SURFACE,
+            hover_color=theme.SURFACE_HOVER,
+            text_color=self.TEXT,
+            font=ctk.CTkFont(size=10),
+            command=self._open_mcp_dialog,
+        )
+        self._mcp_btn.pack(side="left", padx=(0, 6))
+        ToolTip(
+            self._mcp_btn,
+            "Manage MCP Servers\n\n"
+            "Configure, test, and import external STDIO or HTTP\n"
+            "Model Context Protocol servers.",
+        )
+
+        self._screen_btn = ctk.CTkButton(
+            agent_bar,
+            text="📷 Screen",
+            width=74,
+            height=24,
+            corner_radius=6,
+            fg_color=theme.SURFACE,
+            hover_color=theme.SURFACE_HOVER,
+            text_color=self.TEXT,
+            font=ctk.CTkFont(size=10),
+            command=self._capture_screenshot,
+        )
+        self._screen_btn.pack(side="left", padx=(0, 6))
+        ToolTip(
+            self._screen_btn,
+            "Attach Screen Snapshot (Vision)\n\n"
+            "Captures your screen (max 1280px PNG) and attaches it to\n"
+            "your next turn for vision-capable models like Gemma 4.",
+        )
+
+        self._shot_badge = ctk.CTkButton(
+            agent_bar,
+            text="📷 1 shot ✕",
+            width=78,
+            height=22,
+            corner_radius=6,
+            fg_color=self.BLUE,
+            hover_color=theme.BLUE_HOVER,
+            text_color="#ffffff",
+            font=ctk.CTkFont(size=10, weight="bold"),
+            command=self._clear_pending_screenshot,
+        )
+        ToolTip(self._shot_badge, "Pending Screenshot\n\nWill be sent on your next turn. Click to dismiss.")
+
+        self._spec_btn = ctk.CTkButton(
+            agent_bar,
+            text="📋 Spec",
+            width=64,
+            height=24,
+            corner_radius=6,
+            fg_color=theme.SURFACE,
+            hover_color=theme.SURFACE_HOVER,
+            text_color=self.TEXT,
+            font=ctk.CTkFont(size=10),
+            command=self._generate_spec_doc,
+        )
+        self._spec_btn.pack(side="left", padx=(0, 6))
+        ToolTip(
+            self._spec_btn,
+            "Generate Engineering Spec\n\n"
+            "Distills this brainstorm thread into a structured Markdown spec\n"
+            "saved to docs/<slug>_spec.md in the active project.",
+        )
+
+        self._mem_btn = ctk.CTkButton(
+            agent_bar,
+            text="🧠 Mem",
+            width=66,
+            height=24,
+            corner_radius=6,
+            fg_color=theme.SURFACE,
+            hover_color=theme.SURFACE_HOVER,
+            text_color=self.TEXT,
+            font=ctk.CTkFont(size=10),
+            command=self._open_memory_dialog,
+        )
+        self._mem_btn.pack(side="left", padx=(0, 8))
+        ToolTip(
+            self._mem_btn,
+            "Persistent Project Memory\n\n"
+            "View or edit BRAINSTORM_MEMORY.md for the active project.\n"
+            "Injected automatically into the system prompt on every turn.",
+        )
+
+        self._chimes_var = ctk.BooleanVar(value=self._chimes_enabled)
+        self._chimes_sw = ctk.CTkSwitch(
+            agent_bar,
+            text="🔔",
+            variable=self._chimes_var,
+            font=ctk.CTkFont(size=10, weight="bold"),
+            text_color=self.TEXT,
+            progress_color=self.GREEN,
+            width=54,
+            switch_width=32,
+            switch_height=16,
+            command=self._on_chimes_toggled,
+        )
+        self._chimes_sw.pack(side="left", padx=(0, 8))
+        ToolTip(
+            self._chimes_sw,
+            "Audio Chimes\n\n"
+            "Play subtle low-volume earcons on speech lock-on,\n"
+            "barge-in interruption, and tool start/completion.",
+        )
+
+        self._undo_btn = ctk.CTkButton(
+            agent_bar,
+            text="↩ Undo",
+            width=68,
+            height=24,
+            corner_radius=6,
+            fg_color=theme.SURFACE,
+            hover_color=theme.SURFACE_HOVER,
+            text_color=self.TEXT,
+            font=ctk.CTkFont(size=10),
+            state="disabled",
+            command=self._on_undo_clicked,
+        )
+        self._undo_btn.pack(side="right")
+        ToolTip(
+            self._undo_btn,
+            "Undo Last File Change\n\n"
+            "Reverts the most recent file creation or edit made by Brainstorm tools.",
+        )
+
         # Row 2: Voice Controls & Settings Card
         voice_card = ctk.CTkFrame(
             self._main,
@@ -714,7 +984,7 @@ class BrainstormView(ctk.CTkFrame):
             button_color=theme.SURFACE_HOVER,
             text_color=self.TEXT,
             font=ctk.CTkFont(size=10),
-            command=lambda v: config.save({"brainstorm_output_device": v}),
+            command=self._on_spk_changed,
         )
         self._spk_menu.pack(side="left", padx=(0, 5))
         ToolTip(self._spk_menu, "Speaker Output Device\n\nChoose which headphones/speakers play Kokoro TTS replies.")
@@ -841,6 +1111,28 @@ class BrainstormView(ctk.CTkFrame):
         self._hk_status_lbl.pack(side="left", padx=(0, 6))
         ToolTip(self._hk_status_lbl, "Global Hotkey Status\n\nGreen means the hotkey is registered system-wide with Windows.")
 
+        self._barge_in_var = ctk.BooleanVar(value=bool(config.get("brainstorm_barge_in")))
+        self._barge_in_sw = ctk.CTkSwitch(
+            cfg_row2,
+            text="Barge-In",
+            variable=self._barge_in_var,
+            font=ctk.CTkFont(size=10),
+            text_color=self.TEXT,
+            progress_color=self.AMBER,
+            width=76,
+            switch_width=32,
+            switch_height=16,
+            command=self._on_barge_in_toggled,
+        )
+        self._barge_in_sw.pack(side="left", padx=(2, 6))
+        ToolTip(
+            self._barge_in_sw,
+            "Automatic Voice Barge-In\n\n"
+            "Keep talking while the AI is thinking or speaking to automatically\n"
+            "interrupt it and capture your new sentence.\n"
+            "Best with headphones; turn off if loud speakers echo into your mic.",
+        )
+
         self._vad_lbl = ctk.CTkLabel(
             cfg_row2,
             text=f"VAD {self._vad_prob:.2f}",
@@ -868,6 +1160,32 @@ class BrainstormView(ctk.CTkFrame):
         )
         ToolTip(self._vad_lbl, vad_tip)
         ToolTip(self._vad_slider, vad_tip)
+
+        pause_values = ["0.6s", "0.9s", "1.2s", "1.6s"]
+        pause_label = f"{self._silence_sec:.1f}s"
+        if pause_label not in pause_values:
+            pause_label = "0.9s"
+        self._pause_var = ctk.StringVar(value=pause_label)
+        pause_menu = ctk.CTkOptionMenu(
+            cfg_row2,
+            variable=self._pause_var,
+            values=pause_values,
+            width=60,
+            height=22,
+            corner_radius=6,
+            fg_color=theme.SURFACE,
+            button_color=theme.SURFACE_HOVER,
+            text_color=self.TEXT,
+            font=ctk.CTkFont(size=10),
+            command=self._on_pause_changed,
+        )
+        pause_menu.pack(side="right", padx=(0, 6))
+        ToolTip(
+            pause_menu,
+            "End-of-Speech Pause Delay\n\n"
+            "How long of a pause sends your spoken phrase to Whisper.\n"
+            "Shorter feels snappier; longer gives more thinking time mid-sentence.",
+        )
 
         # Row 3: Transcript Box
         self._transcript = ctk.CTkTextbox(
@@ -1731,6 +2049,11 @@ class BrainstormView(ctk.CTkFrame):
         saved_out = str(config.get("brainstorm_output_device") or "System Default")
         self._mic_var.set(saved_in if saved_in in self._input_dev_map else "System Default")
         self._spk_var.set(saved_out if saved_out in self._output_dev_map else "System Default")
+        self._out_dev_idx = self._output_dev_map.get(self._spk_var.get())
+
+    def _on_spk_changed(self, value: str) -> None:
+        self._out_dev_idx = self._output_dev_map.get(value)
+        config.save({"brainstorm_output_device": value})
 
     def _on_mic_changed(self, value: str) -> None:
         config.save({"brainstorm_input_device": value})
@@ -1751,6 +2074,19 @@ class BrainstormView(ctk.CTkFrame):
         if hasattr(self, "_vad_lbl"):
             self._vad_lbl.configure(text=f"VAD {val:.2f}")
         config.save({"brainstorm_vad_prob": val})
+
+    def _on_pause_changed(self, value: str) -> None:
+        try:
+            sec = round(float(value.rstrip("s")), 2)
+        except ValueError:
+            sec = 0.9
+        self._silence_sec = sec
+        config.save({"brainstorm_silence_sec": sec})
+
+    def _on_barge_in_toggled(self) -> None:
+        enabled = bool(self._barge_in_var.get())
+        self._voice.set_barge_in_enabled(enabled)
+        config.save({"brainstorm_barge_in": enabled})
 
     def _on_hotkey_changed(self, value: str) -> None:
         config.save({"brainstorm_hotkey": value})
@@ -1993,14 +2329,25 @@ class BrainstormView(ctk.CTkFrame):
         dev_idx = self._input_dev_map.get(self._mic_var.get())
         try:
             self._hf_hearing_speech = False
-            self._voice.set_busy(
-                self._generating or self._transcribing or self._voice.is_speaking or self._voice.is_speech_session_active
-            )
+            self._voice.set_busy(self._transcribing)
+            self._voice.set_generating(self._generating)
+            self._voice.set_barge_in_enabled(bool(self._barge_in_var.get()))
 
             def _on_speech_start() -> None:
                 self._hf_hearing_speech = True
+                play_chime("listen", self._out_dev_idx, self._chimes_enabled)
                 if self.winfo_exists():
                     self.after(0, lambda: self._set_state_ui("Hearing you...", self.AMBER))
+
+            def _on_barge_in() -> None:
+                self._stop_event.set()
+                self._generating = False
+                self._turn_id += 1
+                self._hf_hearing_speech = True
+                play_chime("barge_in", self._out_dev_idx, self._chimes_enabled)
+                logger.info("UI barge-in: interrupting active turn")
+                if self.winfo_exists():
+                    self.after(0, self._handle_barge_in_ui)
 
             self._voice.start_hands_free(
                 device_index=dev_idx,
@@ -2009,8 +2356,15 @@ class BrainstormView(ctk.CTkFrame):
                 on_level=self._on_level,
                 on_speech_start=_on_speech_start,
                 on_utterance_audio=self._on_hands_free_utterance,
+                on_barge_in=_on_barge_in,
             )
-            logger.info("UI Hands-Free activated: mic=%s prob=%.2f", self._mic_var.get(), self._vad_prob)
+            logger.info(
+                "UI Hands-Free activated: mic=%s prob=%.2f pause=%.2fs barge_in=%s",
+                self._mic_var.get(),
+                self._vad_prob,
+                self._silence_sec,
+                bool(self._barge_in_var.get()),
+            )
             self._set_state_ui("Ready (Just talk)", self.GREEN)
         except Exception as exc:
             logger.exception("UI Hands-Free failed to start")
@@ -2018,6 +2372,12 @@ class BrainstormView(ctk.CTkFrame):
             self._hf_hearing_speech = False
             self._append_text(f"❌ Hands-free mic error: {exc}\n", "error")
             self._set_state_ui("Idle", self.TEXT_DIM)
+
+    def _handle_barge_in_ui(self) -> None:
+        if not self.winfo_exists():
+            return
+        self._append_text("\n⏹ Interrupted (barge-in).\n\n", "dim")
+        self._set_state_ui("Hearing you...", self.AMBER)
 
     def _stop_hands_free(self) -> None:
         get_voice_logger().info("UI Hands-Free stopped")
@@ -2100,15 +2460,203 @@ class BrainstormView(ctk.CTkFrame):
             return False
         return eff.lower()
 
-    def _build_api_messages(self, user_text: str) -> list[dict[str, str]]:
+    def _on_tools_toggled(self) -> None:
+        config.save({"brainstorm_tools_enabled": bool(self._tools_var.get())})
+
+    def _on_chimes_toggled(self) -> None:
+        enabled = bool(self._chimes_var.get())
+        self._chimes_enabled = enabled
+        config.save({"brainstorm_chimes": enabled})
+
+    def _open_memory_dialog(self) -> None:
+        _MemoryEditorDialog(self, self._active_project_path)
+
+    def _open_mcp_dialog(self) -> None:
+        MCPManagerDialog(self, self._mcp)
+
+    def _capture_screenshot(self) -> None:
+        try:
+            from PIL import ImageGrab
+        except Exception as exc:
+            self._append_text(f"⚠ Screenshot unavailable (Pillow missing): {exc}\n\n", "error")
+            return
+        try:
+            img = ImageGrab.grab()
+            img.thumbnail((1280, 1280))
+            buf = io.BytesIO()
+            img.save(buf, format="PNG")
+            self._pending_image_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+        except Exception as exc:
+            self._append_text(f"⚠ Screenshot capture failed: {exc}\n\n", "error")
+            return
+
+        if self._shot_badge.winfo_manager() == "":
+            self._shot_badge.pack(side="left", padx=(0, 6), after=self._screen_btn)
+        self._append_text("📷 Attached screen snapshot for your next turn.\n\n", "dim")
+
+    def _clear_pending_screenshot(self) -> None:
+        self._pending_image_b64 = None
+        if hasattr(self, "_shot_badge") and self._shot_badge.winfo_exists():
+            self._shot_badge.pack_forget()
+
+    def _refresh_undo_button(self) -> None:
+        undo_btn = getattr(self, "_undo_btn", None)
+        tools_reg = getattr(self, "_tools", None)
+        if undo_btn is None or tools_reg is None or not undo_btn.winfo_exists():
+            return
+        latest = tools_reg.undo_manager.latest_undo_id()
+        undo_btn.configure(state="normal" if latest is not None else "disabled")
+
+    def _on_undo_clicked(self) -> None:
+        latest = self._tools.undo_manager.latest_undo_id()
+        if not latest:
+            self._refresh_undo_button()
+            return
+        ok, msg = self._tools.undo_manager.undo(latest)
+        self._append_text(f"↩ {msg}\n\n", "dim" if ok else "error")
+        self._refresh_project_files()
+        self._rebuild_context()
+        self._render_nav_content()
+        self._refresh_undo_button()
+
+    def _on_tool_executed(
+        self,
+        log_line: str,
+        ok: bool,
+        changed_files: list[str],
+        undo_id: str | None,
+    ) -> None:
+        if not self.winfo_exists():
+            return
+        if self._in_thinking_block:
+            self._in_thinking_block = False
+            self._append_text("\n")
+        self._append_text(log_line, "dim" if ok else "error")
+        if changed_files:
+            self._refresh_project_files()
+            self._rebuild_context()
+            self._render_nav_content()
+        if undo_id:
+            self._refresh_undo_button()
+
+    def _generate_spec_doc(self) -> None:
+        if self._generating:
+            self._append_text("⚠ Wait for the current turn to finish before generating a spec.\n\n", "error")
+            return
+        if not self._active_thread or not self._active_thread.messages:
+            self._append_text("⚠ Start a brainstorm conversation first before generating a spec.\n\n", "error")
+            return
+        model = self._display_to_model.get(self._model_var.get(), "")
+        if not model:
+            self._append_text("⚠ Select an Ollama model first.\n\n", "error")
+            return
+
+        title = self._active_thread.title or "brainstorm"
+        slug = re.sub(r"[^a-z0-9]+", "_", title.lower()).strip("_") or "brainstorm"
+        rel_path = f"docs/{slug}_spec.md"
+
+        if self._active_project_path and bool(self._tools_var.get()):
+            prompt = (
+                f"Distill our brainstorm conversation so far into a clean, structured Markdown "
+                f"engineering specification (overview, goals, architecture, components, interfaces, "
+                f"edge cases, and next steps) and save it to '{rel_path}' using create_file "
+                f"(with overwrite=True). Then give a brief spoken summary of what you wrote."
+            )
+            self._start_turn(prompt)
+            return
+
+        if self._active_project_path:
+            target_path = Path(self._active_project_path) / rel_path
+        else:
+            chosen = filedialog.asksaveasfilename(
+                parent=self,
+                title="Save Engineering Spec",
+                defaultextension=".md",
+                filetypes=[("Markdown", "*.md"), ("Text", "*.txt")],
+                initialfile=f"{slug}_spec.md",
+            )
+            if not chosen:
+                return
+            target_path = Path(chosen)
+
+        self._set_state_ui("Writing spec...", self.BLUE)
+        self._append_text(f"📋 Generating engineering spec → {target_path.name}...\n", "dim")
+        spec_prompt = (
+            "Distill the entire brainstorm conversation above into a clean, structured Markdown "
+            "engineering specification with sections for Overview, Goals, Architecture, Components & "
+            "Interfaces, Edge Cases, and Next Steps. Output ONLY the Markdown document."
+        )
+        msgs = self._build_api_messages(spec_prompt, tools_enabled=False)
+
+        def _work() -> str:
+            res = self._client.chat(model=model, messages=msgs, think=False)
+            return str(res.get("content") or "").strip()
+
+        def _done(md_text: str) -> None:
+            if not self.winfo_exists():
+                return
+            if not md_text:
+                self._append_text("⚠ Model returned an empty spec.\n\n", "error")
+                self._restore_idle_state()
+                return
+            try:
+                target_path.parent.mkdir(parents=True, exist_ok=True)
+                target_path.write_text(md_text + "\n", encoding="utf-8")
+            except OSError as exc:
+                self._append_text(f"❌ Failed to save spec: {exc}\n\n", "error")
+                self._restore_idle_state()
+                return
+            self._append_text(f"📋 Saved engineering spec to {target_path}\n\n", "dim")
+            if self._active_project_path:
+                self._refresh_project_files()
+                self._render_nav_content()
+            self._restore_idle_state()
+
+        def _err(exc: Exception) -> None:
+            if self.winfo_exists():
+                self.after(
+                    0,
+                    lambda msg=str(exc): (
+                        self._append_text(f"❌ Spec generation failed: {msg}\n\n", "error"),
+                        self._restore_idle_state(),
+                    ),
+                )
+
+        run_in_thread(
+            _work,
+            on_success=lambda md: self.winfo_exists() and self.after(0, lambda: _done(md)),
+            on_error=_err,
+        )
+
+    def _build_api_messages(
+        self,
+        user_text: str,
+        tools_enabled: bool = False,
+        image_b64: str | None = None,
+    ) -> list[dict[str, Any]]:
         sys_parts = [BRAINSTORM_SYSTEM_PROMPT]
+        if tools_enabled:
+            sys_parts.append(
+                "\nAgentic Tools Enabled:\n"
+                "You can read, search, create, and edit files in the active project, search the web, "
+                "call connected MCP tools, and inspect or manage Ollama GUI. Use tools when needed "
+                "instead of guessing file contents, and keep spoken replies concise after tool calls."
+            )
         if self._project_context_md:
             sys_parts.append(f"\nAttached Project Context:\n\n{self._project_context_md}")
-        msgs: list[dict[str, str]] = [{"role": "system", "content": "\n".join(sys_parts)}]
+        proj_path = getattr(self, "_active_project_path", "")
+        if isinstance(proj_path, str):
+            mem_text = load_project_memory(proj_path).strip()
+            if mem_text:
+                sys_parts.append(f"\nPersistent Project Memory:\n\n{mem_text}")
+        msgs: list[dict[str, Any]] = [{"role": "system", "content": "\n".join(sys_parts)}]
         if self._active_thread:
             for m in self._active_thread.messages:
                 msgs.append({"role": str(m.get("role", "user")), "content": str(m.get("content", ""))})
-        msgs.append({"role": "user", "content": user_text})
+        user_msg: dict[str, Any] = {"role": "user", "content": user_text}
+        if image_b64:
+            user_msg["images"] = [image_b64]
+        msgs.append(user_msg)
         return msgs
 
     def _start_turn(self, user_text: str) -> None:
@@ -2124,14 +2672,32 @@ class BrainstormView(ctk.CTkFrame):
 
         self._stop_event.clear()
         self._splitter.reset()
+        self._turn_id += 1
+        turn_id = self._turn_id
         self._generating = True
-        self._voice.set_busy(True)
+        self._voice.set_busy(False)
+        self._voice.set_generating(True)
         self._first_token_at = None
         self._turn_t0 = time.perf_counter()
         self._last_meta = None
         self._in_thinking_block = False
 
+        tools_var = getattr(self, "_tools_var", None)
+        tools_reg = getattr(self, "_tools", None)
+        tools_enabled = bool(
+            tools_var is not None
+            and isinstance(tools_var.get(), bool)
+            and tools_var.get()
+            and tools_reg is not None
+        )
+        pending_b64 = getattr(self, "_pending_image_b64", None)
+        image_b64 = pending_b64 if isinstance(pending_b64, str) and pending_b64 else None
+        if image_b64:
+            self._clear_pending_screenshot()
+
         self._append_text("You\n", "user")
+        if image_b64:
+            self._append_text("📷 [Screen snapshot attached]\n", "dim")
         self._append_text(f"{user_text}\n\n")
         nick = self._model_var.get()
         self._append_text(f"{nick}\n", "assistant")
@@ -2151,7 +2717,11 @@ class BrainstormView(ctk.CTkFrame):
                 on_session_done=self._on_speech_session_done,
             )
 
-        api_messages = self._build_api_messages(user_text)
+        api_messages = self._build_api_messages(
+            user_text,
+            tools_enabled=tools_enabled,
+            image_b64=image_b64,
+        )
         saved_cfg = config.get_model_config(model)
         options: dict[str, Any] = {}
         if saved_cfg.get("num_ctx"):
@@ -2164,6 +2734,8 @@ class BrainstormView(ctk.CTkFrame):
         keep_alive = saved_cfg.get("keep_alive")
 
         def _on_chunk(content: str, thinking: str, done: bool, meta: dict[str, Any] | None) -> None:
+            if turn_id != self._turn_id:
+                return
             if meta:
                 self._last_meta = meta
             if self._first_token_at is None and (content or thinking):
@@ -2172,21 +2744,161 @@ class BrainstormView(ctk.CTkFrame):
                 for sent in self._splitter.feed(content):
                     self._voice.enqueue_sentence(sent)
             if (content or thinking) and self.winfo_exists():
-                self.after(0, lambda c=content, t=thinking: self._append_stream_chunk(c, t))
+                self.after(0, lambda c=content, t=thinking, tid=turn_id: tid == self._turn_id and self._append_stream_chunk(c, t))
 
         def _work():
             config.record_model_used(model, min_interval_seconds=30)
-            return self._client.chat(
-                model=model,
-                messages=api_messages,
-                options=options or None,
-                think=think_val,
-                keep_alive=keep_alive,
-                callback=_on_chunk,
-                stop_event=self._stop_event,
-            )
+            work_messages: list[dict[str, Any]] = list(api_messages)
+            active_thread = getattr(self, "_active_thread", None)
+            thread_msgs = getattr(active_thread, "messages", None)
+            num_ctx_val = int(saved_cfg.get("num_ctx") or 8192)
+            if (
+                active_thread is not None
+                and isinstance(thread_msgs, list)
+                and should_compact_thread(thread_msgs, num_ctx_val)
+                and len(thread_msgs) > 6
+            ):
+                comp_res = self._client.chat(
+                    model=model,
+                    messages=build_compaction_prompt(thread_msgs[:-6]),
+                    think=False,
+                    stop_event=self._stop_event,
+                )
+                summary_text = str(comp_res.get("content") or "").strip()
+                if summary_text and not self._stop_event.is_set() and turn_id == self._turn_id:
+                    compacted = apply_compaction(thread_msgs, summary_text, keep_recent=6)
+                    store = getattr(self, "_store", None)
+                    thread_id = getattr(active_thread, "id", None)
+                    if store is not None and isinstance(thread_id, str):
+                        updated = store.update_thread(thread_id, messages=compacted)
+                        if updated is not None:
+                            self._active_thread = updated
+                        else:
+                            active_thread.messages = compacted
+                    else:
+                        active_thread.messages = compacted
+                    work_messages = self._build_api_messages(
+                        user_text,
+                        tools_enabled=tools_enabled,
+                        image_b64=image_b64,
+                    )
+                    if self.winfo_exists():
+                        self.after(
+                            0,
+                            lambda tid=turn_id: tid == self._turn_id
+                            and self._append_text("🧠 Auto-compacted older turns.\n", "dim"),
+                        )
+
+            ollama_tools: list[dict[str, Any]] | None = None
+            if tools_enabled and tools_reg is not None:
+                raw_tools = tools_reg.get_ollama_tools()
+                if isinstance(raw_tools, list) and raw_tools:
+                    ollama_tools = raw_tools
+
+            if not ollama_tools:
+                return self._client.chat(
+                    model=model,
+                    messages=work_messages,
+                    options=options or None,
+                    think=think_val,
+                    keep_alive=keep_alive,
+                    callback=_on_chunk,
+                    stop_event=self._stop_event,
+                )
+
+            loop_messages: list[dict[str, Any]] = list(work_messages)
+            last_result: dict[str, Any] = {
+                "content": "",
+                "thinking": "",
+                "tool_calls": [],
+                "meta": None,
+                "aborted": False,
+            }
+            max_steps = 8
+            for step in range(max_steps):
+                if self._stop_event.is_set() or turn_id != self._turn_id:
+                    last_result["aborted"] = True
+                    break
+                if step > 0 and self.winfo_exists():
+                    self.after(
+                        0,
+                        lambda tid=turn_id: tid == self._turn_id and self._set_state_ui("Thinking...", self.BLUE),
+                    )
+                res = self._client.chat(
+                    model=model,
+                    messages=loop_messages,
+                    options=options or None,
+                    think=think_val,
+                    keep_alive=keep_alive,
+                    tools=ollama_tools,
+                    callback=_on_chunk,
+                    stop_event=self._stop_event,
+                )
+                last_result = res
+                tool_calls = res.get("tool_calls") or []
+                if (
+                    res.get("aborted")
+                    or self._stop_event.is_set()
+                    or turn_id != self._turn_id
+                    or not tool_calls
+                ):
+                    break
+
+                loop_messages.append(
+                    {
+                        "role": "assistant",
+                        "content": res.get("content", ""),
+                        "tool_calls": tool_calls,
+                    }
+                )
+
+                for tc in tool_calls:
+                    if self._stop_event.is_set() or turn_id != self._turn_id:
+                        break
+                    fn = tc.get("function") or {}
+                    t_name = str(fn.get("name") or "")
+                    raw_args = fn.get("arguments")
+                    if isinstance(raw_args, str):
+                        try:
+                            t_args = json.loads(raw_args) if raw_args.strip() else {}
+                        except json.JSONDecodeError:
+                            t_args = {}
+                    elif isinstance(raw_args, dict):
+                        t_args = raw_args
+                    else:
+                        t_args = {}
+
+                    if self.winfo_exists():
+                        self.after(
+                            0,
+                            lambda n=t_name, tid=turn_id: tid == self._turn_id
+                            and self._set_state_ui(f"Tool: {truncate(n, 14)}", self.AMBER),
+                        )
+
+                    chimes_on = bool(getattr(self, "_chimes_enabled", False))
+                    out_dev = getattr(self, "_out_dev_idx", None)
+                    play_chime("tool_start", out_dev, chimes_on)
+                    tool_res = tools_reg.execute(t_name, t_args)
+                    play_chime("tool_done", out_dev, chimes_on)
+                    log_line = f"🔧 {t_name} → {tool_res.summary}\n"
+                    if self.winfo_exists():
+                        self.after(
+                            0,
+                            lambda line=log_line, ok=tool_res.ok, changed=list(tool_res.changed_files), uid=tool_res.undo_id, tid=turn_id: (
+                                tid == self._turn_id and self._on_tool_executed(line, ok, changed, uid)
+                            ),
+                        )
+                    loop_messages.append({"role": "tool", "content": tool_res.output})
+
+                refreshed = tools_reg.get_ollama_tools()
+                if isinstance(refreshed, list) and refreshed:
+                    ollama_tools = refreshed
+
+            return last_result
 
         def _done(result: dict[str, Any]):
+            if turn_id != self._turn_id:
+                return
             if speak_enabled and not result.get("aborted") and not self._stop_event.is_set():
                 for sent in self._splitter.flush():
                     self._voice.enqueue_sentence(sent)
@@ -2194,14 +2906,16 @@ class BrainstormView(ctk.CTkFrame):
             elif speak_enabled:
                 self._voice.stop_speaking()
             if self.winfo_exists():
-                self.after(0, lambda r=result: self._finish_turn(user_text, model, r, speak_enabled))
+                self.after(0, lambda r=result, tid=turn_id: self._finish_turn(user_text, model, r, speak_enabled, tid))
 
         def _err(exc):
+            if turn_id != self._turn_id:
+                return
             if speak_enabled:
                 self._voice.stop_speaking()
             err_msg = str(exc)
             if self.winfo_exists():
-                self.after(0, lambda msg=err_msg: self._turn_error(msg))
+                self.after(0, lambda msg=err_msg, tid=turn_id: tid == self._turn_id and self._turn_error(msg))
 
         run_in_thread(_work, on_success=_done, on_error=_err)
 
@@ -2219,8 +2933,18 @@ class BrainstormView(ctk.CTkFrame):
                 self._append_text("\n")
             self._append_text(content)
 
-    def _finish_turn(self, user_text: str, model: str, result: dict[str, Any], speak_enabled: bool) -> None:
+    def _finish_turn(
+        self,
+        user_text: str,
+        model: str,
+        result: dict[str, Any],
+        speak_enabled: bool,
+        turn_id: int | None = None,
+    ) -> None:
+        if turn_id is not None and turn_id != self._turn_id:
+            return
         self._generating = False
+        self._voice.set_generating(False)
         self._append_text("\n")
         content = result.get("content", "")
         thinking = result.get("thinking", "")
@@ -2256,12 +2980,13 @@ class BrainstormView(ctk.CTkFrame):
                 parts.append(f"{eval_tokens} out")
             self._append_text(f"📊 {' · '.join(parts)}\n\n", "dim")
 
-        if not speak_enabled:
+        if not speak_enabled and not self._hf_hearing_speech and not self._transcribing:
             self._voice.set_busy(False)
             self._restore_idle_state()
 
     def _turn_error(self, msg: str) -> None:
         self._generating = False
+        self._voice.set_generating(False)
         self._voice.set_busy(False)
         self._append_text(f"\n❌ Error: {msg}\n\n", "error")
         self._restore_idle_state()
@@ -2271,9 +2996,15 @@ class BrainstormView(ctk.CTkFrame):
             if not self.winfo_exists():
                 return
             if speaking:
-                self._voice.set_busy(True)
-                self._set_state_ui("Speaking...", self.GREEN)
-            elif not self._generating and not self._transcribing and not self._voice.is_recording and not self._voice.is_speech_session_active:
+                if not self._hf_hearing_speech and not self._transcribing:
+                    self._set_state_ui("Speaking...", self.GREEN)
+            elif (
+                not self._generating
+                and not self._transcribing
+                and not self._voice.is_recording
+                and not self._voice.is_speech_session_active
+                and not self._hf_hearing_speech
+            ):
                 self._voice.set_busy(False)
                 self._restore_idle_state()
 
@@ -2284,7 +3015,12 @@ class BrainstormView(ctk.CTkFrame):
         def _apply() -> None:
             if not self.winfo_exists():
                 return
-            if not self._generating and not self._transcribing and not self._voice.is_recording:
+            if (
+                not self._generating
+                and not self._transcribing
+                and not self._voice.is_recording
+                and not self._hf_hearing_speech
+            ):
                 self._voice.set_busy(False)
                 self._restore_idle_state()
 
@@ -2292,9 +3028,11 @@ class BrainstormView(ctk.CTkFrame):
             self.after(0, _apply)
 
     def _interrupt_all(self) -> None:
+        self._turn_id += 1
         self._stop_event.set()
         self._voice.stop_speaking()
         self._generating = False
+        self._voice.set_generating(False)
         self._voice.set_busy(False)
         self._restore_idle_state()
 
@@ -2358,7 +3096,9 @@ class BrainstormView(ctk.CTkFrame):
             self._render_nav_content()
 
     def shutdown(self) -> None:
-        """Cleanly stop hotkeys, microphone streams, and TTS playback."""
+        """Cleanly stop hotkeys, microphone streams, TTS playback, and MCP servers."""
         self._stop_event.set()
         self._hotkey.stop()
         self._voice.shutdown()
+        if getattr(self, "_owns_mcp", False) and getattr(self, "_mcp", None) is not None:
+            self._mcp.shutdown_all()

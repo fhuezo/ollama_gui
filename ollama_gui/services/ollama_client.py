@@ -362,14 +362,15 @@ class OllamaClient:
     def chat(
         self,
         model: str,
-        messages: list[dict[str, str]],
+        messages: list[dict[str, Any]],
         options: dict[str, Any] | None = None,
         think: bool | str | None = None,
         keep_alive: str | int | None = None,
         callback: Callable[[str, str, bool, dict[str, Any] | None], None] | None = None,
         stop_event: threading.Event | None = None,
+        tools: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
-        """POST /api/chat — stream a multi-turn chat completion with optional thinking trace."""
+        """POST /api/chat — stream a multi-turn chat completion with optional thinking trace and tools."""
         payload: dict[str, Any] = {
             "model": model,
             "messages": messages,
@@ -381,6 +382,8 @@ class OllamaClient:
             payload["think"] = think
         if keep_alive is not None:
             payload["keep_alive"] = keep_alive
+        if tools:
+            payload["tools"] = tools
 
         r = self._session.post(
             f"{self.base_url}/api/chat",
@@ -391,6 +394,7 @@ class OllamaClient:
         self._check(r)
         full_content = ""
         full_thinking = ""
+        tool_calls: list[dict[str, Any]] = []
         last_meta: dict[str, Any] | None = None
         aborted = False
 
@@ -410,6 +414,11 @@ class OllamaClient:
                 msg = data.get("message") or {}
                 content_chunk = msg.get("content", "")
                 thinking_chunk = msg.get("thinking", "")
+                chunk_tool_calls = msg.get("tool_calls")
+                if isinstance(chunk_tool_calls, list):
+                    for tc in chunk_tool_calls:
+                        if isinstance(tc, dict):
+                            tool_calls.append(tc)
                 done = bool(data.get("done", False))
                 full_content += content_chunk
                 full_thinking += thinking_chunk
@@ -427,6 +436,7 @@ class OllamaClient:
         return {
             "content": full_content,
             "thinking": full_thinking,
+            "tool_calls": tool_calls,
             "meta": last_meta,
             "aborted": aborted,
         }

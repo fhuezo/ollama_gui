@@ -1,0 +1,1030 @@
+"""Agentic tool registry, undo manager, and built-in tools for Brainstorm."""
+
+from __future__ import annotations
+
+import fnmatch
+import json
+import threading
+import uuid
+from dataclasses import dataclass, field
+from html.parser import HTMLParser
+from pathlib import Path
+from typing import Any, Callable
+from urllib.parse import parse_qs, unquote, urlparse
+
+import requests
+
+from ollama_gui.services.brainstorm_memory import (
+    append_project_memory,
+    load_project_memory,
+)
+from ollama_gui.utils import config, hardware
+
+_IGNORED_DIRS = frozenset(
+    {
+        ".git",
+        ".hg",
+        ".svn",
+        "__pycache__",
+        ".pytest_cache",
+        ".mypy_cache",
+        ".ruff_cache",
+        "node_modules",
+        ".venv",
+        "venv",
+        "dist",
+        "build",
+    }
+)
+
+_HTTP_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+    )
+}
+
+
+@dataclass
+class ToolResult:
+    """Structured result returned by every Brainstorm tool execution."""
+
+    ok: bool
+    summary: str
+    output: str
+    undo_id: str | None = None
+    changed_files: list[str] = field(default_factory=list)
+
+
+class UndoManager:
+    """In-memory snapshot store for reverting file creations and edits."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._entries: dict[str, tuple[Path, bytes | None]] = {}
+
+    def _new_id(self) -> str:
+        return uuid.uuid4().hex[:8]
+
+    def record_create(self, path: Path) -> str:
+        """Record that *path* was newly created (undo deletes it)."""
+        undo_id = self._new_id()
+        with self._lock:
+            self._entries[undo_id] = (Path(path), None)
+        return undo_id
+
+    def record_modify(self, path: Path, previous_bytes: bytes) -> str:
+        """Record *previous_bytes* of *path* prior to modification."""
+        undo_id = self._new_id()
+        with self._lock:
+            self._entries[undo_id] = (Path(path), previous_bytes)
+        return undo_id
+
+    def undo(self, undo_id: str) -> tuple[bool, str]:
+        """Revert the mutation identified by *undo_id*."""
+        with self._lock:
+            entry = self._entries.pop(undo_id, None)
+        if entry is None:
+            return False, f"Undo ID '{undo_id}' not found."
+
+        path, previous_bytes = entry
+        try:
+            if previous_bytes is None:
+                if path.exists():
+                    path.unlink()
+                return True, f"Removed created file: {path}"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(previous_bytes)
+            return True, f"Restored file: {path}"
+        except OSError as exc:
+            return False, f"Failed to undo '{undo_id}': {exc}"
+
+    def latest_undo_id(self) -> str | None:
+        """Return the most recently recorded undo ID, or None if empty."""
+        with self._lock:
+            if not self._entries:
+                return None
+            return next(reversed(self._entries))
+
+    def list_undo_ids(self) -> list[str]:
+        """Return all active undo IDs in insertion order."""
+        with self._lock:
+            return list(self._entries.keys())
+
+
+class _DuckDuckGoParser(HTMLParser):
+    """Extract search results from DuckDuckGo's HTML endpoint."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.results: list[dict[str, str]] = []
+        self._in_title = False
+        self._in_snippet = False
+        self._title_buf: list[str] = []
+        self._snippet_buf: list[str] = []
+        self._current_url = ""
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        attr_map = dict(attrs)
+        cls = (attr_map.get("class") or "").split()
+        if tag == "a" and "result__a" in cls:
+            self._in_title = True
+            self._title_buf = []
+            self._current_url = self._clean_ddg_url(attr_map.get("href") or "")
+        elif "result__snippet" in cls:
+            self._in_snippet = True
+            self._snippet_buf = []
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "a" and self._in_title:
+            self._in_title = False
+            title = " ".join("".join(self._title_buf).split())
+            if title and self._current_url:
+                self.results.append(
+                    {"title": title, "url": self._current_url, "snippet": ""}
+                )
+        elif self._in_snippet and tag in ("a", "div", "span", "td"):
+            self._in_snippet = False
+            snippet = " ".join("".join(self._snippet_buf).split())
+            if self.results and not self.results[-1]["snippet"]:
+                self.results[-1]["snippet"] = snippet
+
+    def handle_data(self, data: str) -> None:
+        if self._in_title:
+            self._title_buf.append(data)
+        elif self._in_snippet:
+            self._snippet_buf.append(data)
+
+    @staticmethod
+    def _clean_ddg_url(raw_url: str) -> str:
+        if not raw_url:
+            return ""
+        parsed = urlparse(raw_url)
+        if parsed.path.startswith("/l/"):
+            qs = parse_qs(parsed.query)
+            if "uddg" in qs and qs["uddg"]:
+                return unquote(qs["uddg"][0])
+        if raw_url.startswith("//"):
+            return f"https:{raw_url}"
+        return raw_url
+
+
+class _ReadableTextParser(HTMLParser):
+    """Strip non-content tags and extract clean readable text from HTML."""
+
+    _SKIP_TAGS = frozenset({"script", "style", "nav", "footer", "noscript"})
+    _BLOCK_TAGS = frozenset(
+        {"p", "div", "section", "article", "li", "tr", "h1", "h2", "h3", "h4", "h5", "h6", "br", "pre"}
+    )
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self._skip_depth = 0
+        self._parts: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        tag_low = tag.lower()
+        if tag_low in self._SKIP_TAGS:
+            self._skip_depth += 1
+            return
+        if self._skip_depth == 0 and tag_low in self._BLOCK_TAGS:
+            self._parts.append("\n")
+
+    def handle_endtag(self, tag: str) -> None:
+        tag_low = tag.lower()
+        if tag_low in self._SKIP_TAGS:
+            if self._skip_depth > 0:
+                self._skip_depth -= 1
+            return
+        if self._skip_depth == 0 and tag_low in self._BLOCK_TAGS:
+            self._parts.append("\n")
+
+    def handle_data(self, data: str) -> None:
+        if self._skip_depth == 0:
+            self._parts.append(data)
+
+    def get_text(self) -> str:
+        raw = "".join(self._parts)
+        lines = [" ".join(line.split()) for line in raw.splitlines()]
+        cleaned = [line for line in lines if line]
+        return "\n".join(cleaned)
+
+
+def _schema(
+    name: str,
+    description: str,
+    properties: dict[str, Any],
+    required: list[str] | None = None,
+) -> dict[str, Any]:
+    return {
+        "type": "function",
+        "function": {
+            "name": name,
+            "description": description,
+            "parameters": {
+                "type": "object",
+                "properties": properties,
+                "required": required or [],
+            },
+        },
+    }
+
+
+class BrainstormToolRegistry:
+    """Registry and executor for Brainstorm's workspace, web, self-management, and MCP tools."""
+
+    def __init__(
+        self,
+        project_root_getter: Callable[[], str],
+        app: Any = None,
+        mcp_manager: Any = None,
+    ) -> None:
+        self._project_root_getter = project_root_getter
+        self._app = app
+        self._mcp_manager = mcp_manager
+        self.undo_manager = UndoManager()
+
+    # ------------------------------------------------------------------
+    # Path safety
+    # ------------------------------------------------------------------
+
+    def _get_project_root(self) -> Path:
+        raw_root = (self._project_root_getter() or "").strip()
+        if not raw_root:
+            raise ValueError("No active project directory is selected.")
+        root = Path(raw_root).resolve()
+        if not root.exists() or not root.is_dir():
+            raise ValueError(f"Active project directory does not exist: {root}")
+        return root
+
+    def _resolve_project_path(self, rel_path: str, *, allow_root: bool = False) -> tuple[Path, Path]:
+        root = self._get_project_root()
+        cleaned = (rel_path or "").strip()
+        if not cleaned or cleaned == ".":
+            if allow_root:
+                return root, root
+            raise ValueError("File path is required.")
+
+        candidate_raw = Path(cleaned)
+        if candidate_raw.is_absolute():
+            raise ValueError(f"Path must be relative to the project root: {rel_path}")
+
+        target = (root / candidate_raw).resolve()
+        try:
+            target.relative_to(root)
+        except ValueError as exc:
+            raise ValueError(f"Path escapes active project directory: {rel_path}") from exc
+        return root, target
+
+    # ------------------------------------------------------------------
+    # Workspace File Tools
+    # ------------------------------------------------------------------
+
+    def list_project_files(self, subdir: str = "", pattern: str = "") -> ToolResult:
+        """List files within the active project directory."""
+        root, base = self._resolve_project_path(subdir, allow_root=True)
+        if not base.exists() or not base.is_dir():
+            return ToolResult(ok=False, summary="Directory not found", output=f"Not a directory: {subdir}")
+
+        matches: list[str] = []
+        max_files = 250
+        truncated = False
+        pat = (pattern or "").strip()
+
+        for path in sorted(base.rglob("*")):
+            if any(part in _IGNORED_DIRS for part in path.parts):
+                continue
+            if not path.is_file():
+                continue
+            rel = path.relative_to(root).as_posix()
+            if pat and not (fnmatch.fnmatch(rel, pat) or fnmatch.fnmatch(path.name, pat)):
+                continue
+            matches.append(rel)
+            if len(matches) >= max_files:
+                truncated = True
+                break
+
+        if not matches:
+            return ToolResult(ok=True, summary="0 files found", output="No matching files found.")
+
+        out = "\n".join(matches)
+        if truncated:
+            out += f"\n... (truncated at {max_files} files)"
+        return ToolResult(ok=True, summary=f"{len(matches)} file(s)", output=out)
+
+    def search_in_files(self, query: str, glob: str = "") -> ToolResult:
+        """Search for *query* across text files in the active project."""
+        if not query:
+            return ToolResult(ok=False, summary="Empty query", output="Search query must not be empty.")
+
+        root = self._get_project_root()
+        pat = (glob or "").strip()
+        needle = query.lower()
+        hits: list[str] = []
+        max_hits = 60
+
+        for path in sorted(root.rglob("*")):
+            if any(part in _IGNORED_DIRS for part in path.parts):
+                continue
+            if not path.is_file():
+                continue
+            rel = path.relative_to(root).as_posix()
+            if pat and not (fnmatch.fnmatch(rel, pat) or fnmatch.fnmatch(path.name, pat)):
+                continue
+            try:
+                raw = path.read_bytes()
+            except OSError:
+                continue
+            if b"\x00" in raw[:4096]:
+                continue
+            text = raw.decode("utf-8", errors="replace")
+            for idx, line in enumerate(text.splitlines(), start=1):
+                if needle in line.lower():
+                    hits.append(f"{rel}:{idx}: {line.strip()[:200]}")
+                    if len(hits) >= max_hits:
+                        break
+            if len(hits) >= max_hits:
+                break
+
+        if not hits:
+            return ToolResult(ok=True, summary="0 matches", output=f"No matches for '{query}'.")
+        return ToolResult(ok=True, summary=f"{len(hits)} match(es)", output="\n".join(hits))
+
+    def read_file(self, path: str, start_line: int = 1, end_line: int = 200) -> ToolResult:
+        """Read a line range from a file inside the active project."""
+        _, target = self._resolve_project_path(path)
+        if not target.exists() or not target.is_file():
+            return ToolResult(ok=False, summary="File not found", output=f"File not found: {path}")
+
+        lines = target.read_text(encoding="utf-8", errors="replace").splitlines()
+        total = len(lines)
+        start = max(1, int(start_line))
+        end = max(start, int(end_line))
+        slice_lines = lines[start - 1 : end]
+        numbered = [f"{i}: {ln}" for i, ln in enumerate(slice_lines, start=start)]
+        header = f"{path} (lines {start}-{min(end, total)} of {total})"
+        body = "\n".join(numbered) if numbered else "(empty range)"
+        return ToolResult(ok=True, summary=header, output=f"{header}\n{body}")
+
+    def create_file(self, path: str, content: str, overwrite: bool = False) -> ToolResult:
+        """Create (or optionally overwrite) a file in the active project, recording undo state."""
+        root, target = self._resolve_project_path(path)
+        rel = target.relative_to(root).as_posix()
+
+        if target.exists():
+            if not target.is_file():
+                return ToolResult(ok=False, summary="Target is a directory", output=f"Not a file: {rel}")
+            if not overwrite:
+                return ToolResult(
+                    ok=False,
+                    summary="File already exists",
+                    output=f"File '{rel}' already exists and overwrite=False.",
+                )
+            prev_bytes = target.read_bytes()
+            target.write_text(content, encoding="utf-8")
+            undo_id = self.undo_manager.record_modify(target, prev_bytes)
+            return ToolResult(
+                ok=True,
+                summary=f"Overwrote {rel}",
+                output=f"Overwrote {rel} ({len(content)} chars). undo_id={undo_id}",
+                undo_id=undo_id,
+                changed_files=[rel],
+            )
+
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+        undo_id = self.undo_manager.record_create(target)
+        return ToolResult(
+            ok=True,
+            summary=f"Created {rel}",
+            output=f"Created {rel} ({len(content)} chars). undo_id={undo_id}",
+            undo_id=undo_id,
+            changed_files=[rel],
+        )
+
+    def edit_file(self, path: str, target: str, replacement: str) -> ToolResult:
+        """Replace exact occurrences of *target* with *replacement* in a project file."""
+        if not target:
+            return ToolResult(ok=False, summary="Empty target", output="Target string must not be empty.")
+
+        root, file_path = self._resolve_project_path(path)
+        rel = file_path.relative_to(root).as_posix()
+        if not file_path.exists() or not file_path.is_file():
+            return ToolResult(ok=False, summary="File not found", output=f"File not found: {rel}")
+
+        prev_bytes = file_path.read_bytes()
+        text = prev_bytes.decode("utf-8", errors="replace")
+        count = text.count(target)
+        if count == 0:
+            return ToolResult(
+                ok=False,
+                summary="Target text not found",
+                output=f"Target text was not found in '{rel}'.",
+            )
+
+        new_text = text.replace(target, replacement)
+        file_path.write_text(new_text, encoding="utf-8")
+        undo_id = self.undo_manager.record_modify(file_path, prev_bytes)
+        return ToolResult(
+            ok=True,
+            summary=f"Edited {rel} ({count} replacement(s))",
+            output=f"Updated {rel} ({count} replacement(s)). undo_id={undo_id}",
+            undo_id=undo_id,
+            changed_files=[rel],
+        )
+
+    # ------------------------------------------------------------------
+    # Web Tools
+    # ------------------------------------------------------------------
+
+    def web_search(self, query: str, max_results: int = 5) -> ToolResult:
+        """Search the web via DuckDuckGo's HTML endpoint."""
+        clean_q = (query or "").strip()
+        if not clean_q:
+            return ToolResult(ok=False, summary="Empty query", output="Search query must not be empty.")
+
+        limit = max(1, min(int(max_results), 20))
+        resp = requests.post(
+            "https://html.duckduckgo.com/html/",
+            data={"q": clean_q},
+            headers=_HTTP_HEADERS,
+            timeout=15,
+        )
+        resp.raise_for_status()
+
+        parser = _DuckDuckGoParser()
+        parser.feed(resp.text)
+        parser.close()
+
+        items = parser.results[:limit]
+        if not items:
+            return ToolResult(ok=True, summary="0 results", output=f"No web results for '{clean_q}'.")
+
+        lines: list[str] = []
+        for idx, item in enumerate(items, start=1):
+            lines.append(f"{idx}. **[{item['title']}]({item['url']})**")
+            if item["snippet"]:
+                lines.append(f"   {item['snippet']}")
+        return ToolResult(
+            ok=True,
+            summary=f"{len(items)} web result(s)",
+            output="\n".join(lines),
+        )
+
+    def fetch_webpage(self, url: str, max_chars: int = 8000) -> ToolResult:
+        """Fetch an http(s) webpage and return stripped readable text."""
+        clean_url = (url or "").strip()
+        parsed = urlparse(clean_url)
+        if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+            return ToolResult(
+                ok=False,
+                summary="Invalid URL",
+                output=f"Only http:// and https:// URLs are supported: {url}",
+            )
+
+        resp = requests.get(clean_url, headers=_HTTP_HEADERS, timeout=15)
+        resp.raise_for_status()
+
+        parser = _ReadableTextParser()
+        parser.feed(resp.text)
+        parser.close()
+        text = parser.get_text()
+
+        limit = max(100, int(max_chars))
+        if len(text) > limit:
+            text = text[:limit].rstrip() + "\n...[truncated]"
+
+        return ToolResult(
+            ok=True,
+            summary=f"Fetched {parsed.netloc} ({len(text)} chars)",
+            output=text or "(no readable text extracted)",
+        )
+
+    # ------------------------------------------------------------------
+    # Ollama GUI Self-Management Tools
+    # ------------------------------------------------------------------
+
+    def _require_app(self) -> Any:
+        if self._app is None:
+            raise RuntimeError("Ollama GUI app context is not available.")
+        return self._app
+
+    def list_ollama_models(self) -> ToolResult:
+        """List local Ollama models with running status, VRAM, and context limits."""
+        app = self._require_app()
+        mgr = getattr(app, "model_manager", None)
+        if mgr is None:
+            return ToolResult(ok=False, summary="No model manager", output="App model_manager is unavailable.")
+
+        models = mgr.refresh_models()
+        if not models:
+            return ToolResult(ok=True, summary="0 models", output="No local Ollama models found.")
+
+        lines: list[str] = []
+        for m in models:
+            status = "RUNNING" if getattr(m, "is_running", False) else "idle"
+            nick = f" ({m.nickname})" if getattr(m, "nickname", "") else ""
+            ctx_parts = []
+            if getattr(m, "active_context_length", None):
+                ctx_parts.append(f"active_ctx={m.active_context_length}")
+            if getattr(m, "max_context_length", None):
+                ctx_parts.append(f"max_ctx={m.max_context_length}")
+            ctx_str = ", ".join(ctx_parts) if ctx_parts else "ctx=?"
+            proc = f", {m.processor}" if getattr(m, "processor", None) else ""
+            lines.append(f"- {m.name}{nick} [{status}, {getattr(m, 'size_display', '?')}, {ctx_str}{proc}]")
+        return ToolResult(ok=True, summary=f"{len(models)} model(s)", output="\n".join(lines))
+
+    def get_gpu_status(self) -> ToolResult:
+        """Report local NVIDIA GPU VRAM usage and running models."""
+        self._require_app()
+        gpus = hardware.get_gpu_info()
+        lines: list[str] = []
+        if gpus:
+            for g in gpus:
+                lines.append(
+                    f"GPU: {g.name} — {g.vram_used_mb} / {g.vram_total_mb} MB ({g.usage_percent:.1f}%)"
+                )
+        else:
+            lines.append("GPU: No NVIDIA GPU telemetry available.")
+
+        mgr = getattr(self._app, "model_manager", None)
+        if mgr is not None:
+            try:
+                models = mgr.refresh_models()
+                running = [m for m in models if getattr(m, "is_running", False)]
+                if running:
+                    lines.append("Running models:")
+                    for m in running:
+                        lines.append(f"- {m.name} ({getattr(m, 'processor', 'unknown')})")
+            except Exception:
+                pass
+
+        return ToolResult(ok=True, summary=f"{len(gpus)} GPU(s)", output="\n".join(lines))
+
+    def load_ollama_model(
+        self,
+        name: str,
+        num_ctx: int | None = None,
+        keep_alive: str = "1h",
+    ) -> ToolResult:
+        """Preload an Ollama model into memory."""
+        app = self._require_app()
+        mgr = getattr(app, "model_manager", None)
+        if mgr is None:
+            return ToolResult(ok=False, summary="No model manager", output="App model_manager is unavailable.")
+
+        mgr.launch_model(name=name, num_ctx=num_ctx, keep_alive=keep_alive)
+        ctx_msg = f" with num_ctx={num_ctx}" if num_ctx else ""
+        return ToolResult(
+            ok=True,
+            summary=f"Loaded {name}",
+            output=f"Loaded {name}{ctx_msg} (keep_alive={keep_alive}).",
+        )
+
+    def unload_ollama_model(self, name: str) -> ToolResult:
+        """Unload an Ollama model from memory."""
+        app = self._require_app()
+        mgr = getattr(app, "model_manager", None)
+        if mgr is None:
+            return ToolResult(ok=False, summary="No model manager", output="App model_manager is unavailable.")
+
+        mgr.stop_model(name)
+        return ToolResult(ok=True, summary=f"Unloaded {name}", output=f"Unloaded {name} from memory.")
+
+    def get_model_settings(self, name: str) -> ToolResult:
+        """Read saved per-model settings and nickname."""
+        self._require_app()
+        cfg = config.get_model_config(name)
+        nick = config.get_nickname(name)
+        payload = {"name": name, "nickname": nick, "config": cfg}
+        return ToolResult(
+            ok=True,
+            summary=f"Settings for {name}",
+            output=json.dumps(payload, indent=2),
+        )
+
+    def update_model_settings(
+        self,
+        name: str,
+        num_ctx: int | None = None,
+        temperature: float | None = None,
+        top_p: float | None = None,
+        top_k: int | None = None,
+        repeat_penalty: float | None = None,
+        keep_alive: str | None = None,
+        system_prompt: str | None = None,
+    ) -> ToolResult:
+        """Update saved per-model runtime and sampling settings."""
+        self._require_app()
+        partial: dict[str, Any] = {}
+        if num_ctx is not None:
+            partial["num_ctx"] = int(num_ctx)
+        if temperature is not None:
+            partial["temperature"] = float(temperature)
+        if top_p is not None:
+            partial["top_p"] = float(top_p)
+        if top_k is not None:
+            partial["top_k"] = int(top_k)
+        if repeat_penalty is not None:
+            partial["repeat_penalty"] = float(repeat_penalty)
+        if keep_alive is not None:
+            partial["keep_alive"] = keep_alive
+        if system_prompt is not None:
+            partial["system"] = system_prompt
+
+        config.update_model_config(name, partial)
+        updated = config.get_model_config(name)
+        return ToolResult(
+            ok=True,
+            summary=f"Updated settings for {name}",
+            output=json.dumps({"name": name, "config": updated}, indent=2),
+        )
+
+    def list_profiles(self) -> ToolResult:
+        """List saved workspace profiles."""
+        self._require_app()
+        profiles = config.get_profiles()
+        startup = config.get("startup_profile") or ""
+        if not profiles:
+            return ToolResult(ok=True, summary="0 profiles", output="No workspace profiles saved.")
+        lines: list[str] = []
+        for pname, pdata in profiles.items():
+            mark = " (startup)" if pname == startup else ""
+            models = [m.get("name", "?") for m in (pdata.get("models") or [])]
+            lines.append(f"- {pname}{mark}: {', '.join(models) if models else '(empty)'}")
+        return ToolResult(ok=True, summary=f"{len(profiles)} profile(s)", output="\n".join(lines))
+
+    def apply_profile(self, name: str) -> ToolResult:
+        """Activate a saved workspace profile."""
+        app = self._require_app()
+        mgr = getattr(app, "model_manager", None)
+        if mgr is None:
+            return ToolResult(ok=False, summary="No model manager", output="App model_manager is unavailable.")
+
+        mgr.apply_profile(name)
+        return ToolResult(ok=True, summary=f"Applied profile {name}", output=f"Applied profile '{name}'.")
+
+    def delegate_to_model(self, model: str, prompt: str, system: str = "") -> ToolResult:
+        """Delegate a sub-task to another local Ollama model synchronously."""
+        app = self._require_app()
+        client = getattr(app, "client", None)
+        if client is None:
+            return ToolResult(ok=False, summary="No Ollama client", output="App client is unavailable.")
+        target_model = str(model or "").strip()
+        target_prompt = str(prompt or "").strip()
+        if not target_model:
+            return ToolResult(ok=False, summary="Missing model", output="model must not be empty.")
+        if not target_prompt:
+            return ToolResult(ok=False, summary="Missing prompt", output="prompt must not be empty.")
+
+        messages: list[dict[str, str]] = []
+        if system and str(system).strip():
+            messages.append({"role": "system", "content": str(system).strip()})
+        messages.append({"role": "user", "content": target_prompt})
+
+        res = client.chat(model=target_model, messages=messages, think=None)
+        if res.get("aborted"):
+            return ToolResult(ok=False, summary=f"{target_model} aborted", output="Delegated call was aborted.")
+        content = str(res.get("content") or "").strip()
+        meta = res.get("meta") if isinstance(res.get("meta"), dict) else {}
+        prompt_tokens = meta.get("prompt_eval_count")
+        eval_tokens = meta.get("eval_count")
+        if prompt_tokens is not None or eval_tokens is not None:
+            token_summary = (
+                f"[model={target_model}, prompt_tokens={prompt_tokens or 0}, "
+                f"completion_tokens={eval_tokens or 0}]"
+            )
+        else:
+            token_summary = f"[model={target_model}]"
+        output = f"{content}\n\n{token_summary}" if content else token_summary
+        return ToolResult(ok=True, summary=f"Delegated to {target_model}", output=output)
+
+    # ------------------------------------------------------------------
+    # Project Memory Tools
+    # ------------------------------------------------------------------
+
+    def remember_decision(self, note: str) -> ToolResult:
+        """Append a dated decision or fact to the active project's memory file."""
+        clean_note = str(note or "").strip()
+        if not clean_note:
+            return ToolResult(ok=False, summary="Empty note", output="note must not be empty.")
+        path = append_project_memory((self._project_root_getter() or "").strip(), clean_note)
+        return ToolResult(
+            ok=True,
+            summary="Saved to project memory",
+            output=f"Recorded decision in {path}: {clean_note}",
+        )
+
+    def read_project_memory(self) -> ToolResult:
+        """Read persistent markdown memory for the active project."""
+        content = load_project_memory((self._project_root_getter() or "").strip())
+        if not content.strip():
+            return ToolResult(ok=True, summary="Memory empty", output="No project memory recorded yet.")
+        return ToolResult(ok=True, summary=f"Read {len(content)} chars", output=content)
+
+    # ------------------------------------------------------------------
+    # MCP Management Delegation Tools
+    # ------------------------------------------------------------------
+
+    def _require_mcp(self) -> Any:
+        if self._mcp_manager is None:
+            raise RuntimeError("MCP manager is not configured.")
+        return self._mcp_manager
+
+    def list_mcp_servers(self) -> ToolResult:
+        """List configured MCP servers and their live status."""
+        mgr = self._require_mcp()
+        servers = mgr.list_servers()
+        if not servers:
+            return ToolResult(ok=True, summary="0 MCP servers", output="No MCP servers configured.")
+        lines: list[str] = []
+        for srv in servers:
+            st = mgr.get_server_status(srv.name)
+            conn = "connected" if st.get("connected") else "disconnected"
+            en = "enabled" if srv.enabled else "disabled"
+            tools_cnt = st.get("tool_count", 0)
+            lines.append(f"- {srv.name} [{srv.transport}, {en}, {conn}, {tools_cnt} tool(s)]")
+        return ToolResult(ok=True, summary=f"{len(servers)} MCP server(s)", output="\n".join(lines))
+
+    def add_mcp_server(
+        self,
+        name: str,
+        transport: str,
+        command: str = "",
+        args: list[str] | None = None,
+        url: str = "",
+        env: dict[str, str] | None = None,
+        headers: dict[str, str] | None = None,
+        enabled: bool = True,
+    ) -> ToolResult:
+        """Add or update an MCP server configuration."""
+        mgr = self._require_mcp()
+        cfg = mgr.add_server(
+            name=name,
+            transport=transport,
+            command=command,
+            args=args,
+            url=url,
+            env=env,
+            headers=headers,
+            enabled=enabled,
+        )
+        return ToolResult(
+            ok=True,
+            summary=f"Added MCP server {cfg.name}",
+            output=f"Configured MCP server '{cfg.name}' ({cfg.transport}, enabled={cfg.enabled}).",
+        )
+
+    def toggle_mcp_server(self, name: str, enabled: bool) -> ToolResult:
+        """Enable or disable a configured MCP server."""
+        mgr = self._require_mcp()
+        cfg = mgr.toggle_server(name, bool(enabled))
+        if cfg is None:
+            return ToolResult(ok=False, summary="Server not found", output=f"MCP server '{name}' not found.")
+        state = "enabled" if cfg.enabled else "disabled"
+        return ToolResult(ok=True, summary=f"{cfg.name} {state}", output=f"MCP server '{cfg.name}' is now {state}.")
+
+    # ------------------------------------------------------------------
+    # Ollama Schema & Execution Dispatch
+    # ------------------------------------------------------------------
+
+    def get_ollama_tools(
+        self,
+        include_files: bool = True,
+        include_web: bool = True,
+        include_self: bool = True,
+        include_mcp: bool = True,
+    ) -> list[dict[str, Any]]:
+        """Return Ollama function-calling tool schemas for enabled categories."""
+        tools: list[dict[str, Any]] = []
+
+        if include_files:
+            tools.extend(
+                [
+                    _schema(
+                        "list_project_files",
+                        "List files in the active project directory.",
+                        {
+                            "subdir": {"type": "string", "description": "Optional relative subdirectory."},
+                            "pattern": {"type": "string", "description": "Optional glob pattern (e.g. '*.py')."},
+                        },
+                    ),
+                    _schema(
+                        "search_in_files",
+                        "Search for a text query across files in the active project.",
+                        {
+                            "query": {"type": "string", "description": "Case-insensitive substring to search for."},
+                            "glob": {"type": "string", "description": "Optional file glob filter (e.g. '*.py')."},
+                        },
+                        required=["query"],
+                    ),
+                    _schema(
+                        "read_file",
+                        "Read a line range from a file in the active project.",
+                        {
+                            "path": {"type": "string", "description": "Relative file path inside the project."},
+                            "start_line": {"type": "integer", "description": "1-indexed start line (default 1)."},
+                            "end_line": {"type": "integer", "description": "1-indexed end line (default 200)."},
+                        },
+                        required=["path"],
+                    ),
+                    _schema(
+                        "create_file",
+                        "Create a new file in the active project (or overwrite if overwrite=true).",
+                        {
+                            "path": {"type": "string", "description": "Relative file path inside the project."},
+                            "content": {"type": "string", "description": "Full text content to write."},
+                            "overwrite": {"type": "boolean", "description": "Allow overwriting an existing file."},
+                        },
+                        required=["path", "content"],
+                    ),
+                    _schema(
+                        "edit_file",
+                        "Replace exact target text in an existing project file.",
+                        {
+                            "path": {"type": "string", "description": "Relative file path inside the project."},
+                            "target": {"type": "string", "description": "Exact existing text to replace."},
+                            "replacement": {"type": "string", "description": "Replacement text."},
+                        },
+                        required=["path", "target", "replacement"],
+                    ),
+                    _schema(
+                        "remember_decision",
+                        "Save a key decision, constraint, or fact to persistent project memory (BRAINSTORM_MEMORY.md).",
+                        {
+                            "note": {"type": "string", "description": "Concise note or decision to remember."},
+                        },
+                        required=["note"],
+                    ),
+                    _schema(
+                        "read_project_memory",
+                        "Read the persistent project memory (BRAINSTORM_MEMORY.md).",
+                        {},
+                    ),
+                ]
+            )
+
+        if include_web:
+            tools.extend(
+                [
+                    _schema(
+                        "web_search",
+                        "Search the web using DuckDuckGo and return top results.",
+                        {
+                            "query": {"type": "string", "description": "Search query."},
+                            "max_results": {"type": "integer", "description": "Maximum results (default 5)."},
+                        },
+                        required=["query"],
+                    ),
+                    _schema(
+                        "fetch_webpage",
+                        "Fetch an http(s) webpage and return clean readable text.",
+                        {
+                            "url": {"type": "string", "description": "Full http:// or https:// URL."},
+                            "max_chars": {"type": "integer", "description": "Maximum characters to return (default 8000)."},
+                        },
+                        required=["url"],
+                    ),
+                ]
+            )
+
+        if include_self and self._app is not None:
+            tools.extend(
+                [
+                    _schema("list_ollama_models", "List all local Ollama models and their running status.", {}),
+                    _schema("get_gpu_status", "Get local NVIDIA GPU VRAM usage and active model placement.", {}),
+                    _schema(
+                        "load_ollama_model",
+                        "Preload an Ollama model into VRAM with optional num_ctx and keep_alive.",
+                        {
+                            "name": {"type": "string", "description": "Model name."},
+                            "num_ctx": {"type": "integer", "description": "Optional context window size."},
+                            "keep_alive": {"type": "string", "description": "Keep-alive duration (default '1h')."},
+                        },
+                        required=["name"],
+                    ),
+                    _schema(
+                        "unload_ollama_model",
+                        "Unload an Ollama model from memory.",
+                        {"name": {"type": "string", "description": "Model name."}},
+                        required=["name"],
+                    ),
+                    _schema(
+                        "get_model_settings",
+                        "Get saved per-model settings and nickname.",
+                        {"name": {"type": "string", "description": "Model name."}},
+                        required=["name"],
+                    ),
+                    _schema(
+                        "update_model_settings",
+                        "Update saved per-model sampling/runtime settings.",
+                        {
+                            "name": {"type": "string", "description": "Model name."},
+                            "num_ctx": {"type": "integer"},
+                            "temperature": {"type": "number"},
+                            "top_p": {"type": "number"},
+                            "top_k": {"type": "integer"},
+                            "repeat_penalty": {"type": "number"},
+                            "keep_alive": {"type": "string"},
+                            "system_prompt": {"type": "string"},
+                        },
+                        required=["name"],
+                    ),
+                    _schema("list_profiles", "List saved Ollama GUI workspace profiles.", {}),
+                    _schema(
+                        "apply_profile",
+                        "Activate a saved workspace profile.",
+                        {"name": {"type": "string", "description": "Profile name."}},
+                        required=["name"],
+                    ),
+                    _schema(
+                        "delegate_to_model",
+                        "Delegate a focused sub-task or second opinion to another local Ollama model.",
+                        {
+                            "model": {"type": "string", "description": "Target Ollama model name."},
+                            "prompt": {"type": "string", "description": "Task or question for the target model."},
+                            "system": {"type": "string", "description": "Optional system instruction."},
+                        },
+                        required=["model", "prompt"],
+                    ),
+                ]
+            )
+
+        if include_mcp and self._mcp_manager is not None:
+            tools.extend(
+                [
+                    _schema("list_mcp_servers", "List configured MCP servers and their connection status.", {}),
+                    _schema(
+                        "add_mcp_server",
+                        "Add or update an MCP server configuration.",
+                        {
+                            "name": {"type": "string", "description": "Unique server name."},
+                            "transport": {"type": "string", "description": "'stdio' or 'http'."},
+                            "command": {"type": "string", "description": "Executable for stdio transport."},
+                            "args": {"type": "array", "items": {"type": "string"}},
+                            "url": {"type": "string", "description": "Endpoint URL for http transport."},
+                            "env": {"type": "object"},
+                            "headers": {"type": "object"},
+                            "enabled": {"type": "boolean"},
+                        },
+                        required=["name", "transport"],
+                    ),
+                    _schema(
+                        "toggle_mcp_server",
+                        "Enable or disable a configured MCP server.",
+                        {
+                            "name": {"type": "string", "description": "Server name."},
+                            "enabled": {"type": "boolean", "description": "Target enabled state."},
+                        },
+                        required=["name", "enabled"],
+                    ),
+                ]
+            )
+            try:
+                mcp_tools = self._mcp_manager.get_ollama_tools()
+                if isinstance(mcp_tools, list):
+                    tools.extend(mcp_tools)
+            except Exception:
+                pass
+
+        return tools
+
+    def execute(self, name: str, arguments: dict[str, Any] | None = None) -> ToolResult:
+        """Execute a tool by *name* with *arguments*, returning a safe ToolResult."""
+        args = dict(arguments) if isinstance(arguments, dict) else {}
+        try:
+            if name.startswith("mcp__"):
+                mgr = self._require_mcp()
+                ok, output = mgr.call_tool(name, args)
+                summary = f"{name} {'ok' if ok else 'failed'}"
+                return ToolResult(ok=bool(ok), summary=summary, output=str(output))
+
+            handlers: dict[str, Callable[..., ToolResult]] = {
+                "list_project_files": self.list_project_files,
+                "search_in_files": self.search_in_files,
+                "read_file": self.read_file,
+                "create_file": self.create_file,
+                "edit_file": self.edit_file,
+                "web_search": self.web_search,
+                "fetch_webpage": self.fetch_webpage,
+                "list_ollama_models": self.list_ollama_models,
+                "get_gpu_status": self.get_gpu_status,
+                "load_ollama_model": self.load_ollama_model,
+                "unload_ollama_model": self.unload_ollama_model,
+                "get_model_settings": self.get_model_settings,
+                "update_model_settings": self.update_model_settings,
+                "list_profiles": self.list_profiles,
+                "apply_profile": self.apply_profile,
+                "delegate_to_model": self.delegate_to_model,
+                "remember_decision": self.remember_decision,
+                "read_project_memory": self.read_project_memory,
+                "list_mcp_servers": self.list_mcp_servers,
+                "add_mcp_server": self.add_mcp_server,
+                "toggle_mcp_server": self.toggle_mcp_server,
+            }
+            handler = handlers.get(name)
+            if handler is None:
+                return ToolResult(ok=False, summary="Unknown tool", output=f"Unknown tool: {name}")
+            return handler(**args)
+        except Exception as exc:
+            return ToolResult(ok=False, summary=f"{name} error", output=f"{type(exc).__name__}: {exc}")

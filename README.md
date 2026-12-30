@@ -36,6 +36,7 @@
   - [🏷️ Persistent Model Nicknames](#️-persistent-model-nicknames)
   - [⚡ VSCode, Continue.dev & CLI Integration Helper](#-vscode-continuedev--cli-integration-helper)
   - [💬 Multi-Turn Test Chat with Thinking Traces](#-multi-turn-test-chat-with-thinking-traces)
+  - [🧠 Brainstorm Agentic Studio (v1.5.0)](#-brainstorm-agentic-studio-v150)
   - [⚖️ Side-by-Side A/B Model & Effort Benchmark](#️-side-by-side-ab-model--effort-benchmark)
   - [🌐 API Gateway & Remote / VM Access](#-api-gateway--remote--vm-access)
   - [📊 Real-Time Memory, VRAM & Running Monitor](#-real-time-memory-vram--running-monitor)
@@ -138,6 +139,15 @@ Ollama is fantastic for running LLMs locally, but working with long model tags (
 <p align="center">
   <img src="docs/screenshots/04_chat_playground.png" alt="Interactive Test Chat with Token Speed Metrics" width="850" />
 </p>
+
+### 🧠 Brainstorm Agentic Studio (v1.5.0)
+- **Hands-Free Voice & Barge-In**: Local CPU **Silero VAD v6** + Faster-Whisper STT + **Kokoro TTS** streaming with automatic **Voice Barge-In** (`turn_id` guarded), global hotkey, and tunable VAD/Pause controls.
+- **Workspace File Tools + Undo**: Let models list, search, read, create, and edit files inside the active project with strict path-traversal protection and one-click **`↩ Undo`**.
+- **Web Search & Fetch**: Zero-dependency DuckDuckGo HTML search and clean webpage text extraction.
+- **🔌 MCP Server Manager**: Built-in STDIO & HTTP Model Context Protocol client host with presets, JSON import, and live server/tool toggles.
+- **Ollama GUI Self-Management & Dual-Model Handoff**: Models can inspect GPU VRAM, load/unload models, tune settings, apply workspace profiles, or delegate sub-tasks to another local model (`delegate_to_model`).
+- **Screen Vision (`📷 Screen`) & Engineering Specs (`📋 Spec`)**: Attach a scaled screen snapshot to your next turn for vision-capable models, or distill threads into `docs/<slug>_spec.md`.
+- **Audio Chimes (`🔔`), Project Memory (`🧠 Mem`) & Auto-Compaction**: Subtle earcons for speech lock-on, barge-in, and tool calls; persistent per-project `BRAINSTORM_MEMORY.md`; and automatic older-turn compaction when approaching `num_ctx`.
 
 ### ⚖️ Side-by-Side A/B Model & Effort Benchmark
 - Compare two models, custom variants, or reasoning effort levels on the same prompt in **Benchmark**.

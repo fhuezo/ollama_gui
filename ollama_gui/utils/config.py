@@ -51,6 +51,9 @@ _DEFAULTS: dict[str, Any] = {
     "brainstorm_active_thread_id": "",
     "brainstorm_roots_initialized": False,
     "brainstorm_hands_free": True,
+    "brainstorm_barge_in": True,
+    "brainstorm_tools_enabled": True,
+    "brainstorm_chimes": True,
     "minimize_to_tray": True,
 }
 

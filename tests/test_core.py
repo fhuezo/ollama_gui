@@ -960,6 +960,7 @@ class TestBrainstormVoice(unittest.TestCase):
         dummy._splitter.flush.return_value = []
         dummy._first_token_at = None
         dummy._last_meta = None
+        dummy._turn_id = 0
         dummy._speak_var.get.return_value = False
         dummy._deps_ok = True
         dummy._voice.is_kokoro_ready.return_value = False
@@ -1077,6 +1078,42 @@ class TestBrainstormVoice(unittest.TestCase):
         silence_chunk = np.zeros(512, dtype=np.float32)
         probs = [vad.score_chunk(silence_chunk)[0] for _ in range(10)]
         self.assertTrue(all(p < 0.25 for p in probs), f"Expected silence probs < 0.25, got {probs}")
+
+    def test_silero_barge_in_and_turn_handling(self) -> None:
+        from ollama_gui.services.voice_engine import SileroStreamVAD
+
+        self.assertTrue(config._DEFAULTS.get("brainstorm_barge_in"))
+
+        vad = SileroStreamVAD(max_utterance_sec=5.0)
+        dt = 0.032
+
+        # Low-probability echo/speaker audio rejected
+        for _ in range(12):
+            self.assertFalse(vad.check_barge_in(0.50, 0.01, dt, prob_threshold=0.45))
+        self.assertFalse(vad.in_speech)
+
+        # Single brief click/pop rejected
+        self.assertFalse(vad.check_barge_in(0.95, 0.02, dt, prob_threshold=0.45))
+        self.assertFalse(vad.check_barge_in(0.10, 0.003, dt, prob_threshold=0.45))
+        self.assertEqual(vad.barge_sec, 0.0)
+        self.assertFalse(vad.in_speech)
+
+        # Below min_rms rejected even at high prob
+        for _ in range(10):
+            self.assertFalse(vad.check_barge_in(0.95, 0.001, dt, prob_threshold=0.45))
+        self.assertFalse(vad.in_speech)
+
+        # Sustained speech (prob=0.80 >= max(0.65, 0.45+0.15)=0.65, rms=0.004) triggers at >= 0.22s (7 frames = 0.224s)
+        results = [vad.check_barge_in(0.80, 0.004, dt, prob_threshold=0.45) for _ in range(7)]
+        self.assertFalse(any(results[:-1]))
+        self.assertTrue(results[-1])
+        self.assertTrue(vad.in_speech)
+
+        # Subsequent process_frame calls seamlessly track speaking -> speech_end
+        self.assertEqual(vad.process_frame(0.75, 0.005, dt, 0.45, 0.9), "speaking")
+        end_events = [vad.process_frame(0.05, 0.001, dt, 0.45, 0.9) for _ in range(30)]
+        self.assertIn("speech_end", end_events)
+        self.assertFalse(vad.in_speech)
 
 
 if __name__ == "__main__":

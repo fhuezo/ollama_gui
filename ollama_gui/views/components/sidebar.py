@@ -123,6 +123,7 @@ class Sidebar(ctk.CTkFrame):
         ("⚡", "Running"),
         ("💬", "Chat"),
         ("🧠", "Brainstorm"),
+        ("🔌", "MCP"),
         ("⚖️", "Benchmark"),
         ("🌐", "Remote"),
         ("⚙️", "Settings"),

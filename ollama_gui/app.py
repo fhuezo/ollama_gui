@@ -10,6 +10,7 @@ from PIL import Image, ImageTk
 
 from ollama_gui.models.data_models import ServerStatus
 from ollama_gui.services.api_proxy import APIProxyServer, ProxyLogEntry
+from ollama_gui.services.mcp_manager import MCPManager
 from ollama_gui.services.model_manager import ModelManager
 from ollama_gui.services.ollama_client import OllamaClient
 from ollama_gui.services.status_monitor import StatusMonitor
@@ -24,6 +25,7 @@ from ollama_gui.views.components.create_model_dialog import CreateModelDialog
 from ollama_gui.views.components.sidebar import Sidebar
 from ollama_gui.views.components.status_badge import StatusBadge
 from ollama_gui.views.dashboard_view import DashboardView
+from ollama_gui.views.mcp_view import MCPView
 from ollama_gui.views.model_detail_view import ModelDetailView
 from ollama_gui.views.models_view import ModelsView
 from ollama_gui.views.remote_view import RemoteView
@@ -79,6 +81,7 @@ class OllamaGUI(ctk.CTk):
             on_log=self._on_proxy_log,
             on_state_change=self._on_proxy_state,
         )
+        self.mcp_manager = MCPManager()
         self.monitor = StatusMonitor(
             client=self.client,
             on_status=self._on_status_update,
@@ -131,6 +134,7 @@ class OllamaGUI(ctk.CTk):
         self._views["Running"] = RunningView(self._content, app=self)
         self._views["Chat"] = ChatView(self._content, app=self)
         self._views["Brainstorm"] = BrainstormView(self._content, app=self)
+        self._views["MCP"] = MCPView(self._content, app=self)
         self._views["Benchmark"] = BenchmarkView(self._content, app=self)
         self._views["Remote"] = RemoteView(self._content, app=self)
         self._views["Settings"] = SettingsView(self._content, app=self)
@@ -179,6 +183,8 @@ class OllamaGUI(ctk.CTk):
             elif target == "Brainstorm":
                 self._views["Brainstorm"].refresh_models()
                 self._views["Brainstorm"].on_activated()
+            elif target == "MCP":
+                self._views["MCP"].refresh()
             elif target == "Benchmark":
                 self._views["Benchmark"].refresh_models()
             elif target == "Remote":
@@ -188,7 +194,7 @@ class OllamaGUI(ctk.CTk):
             elif target == "Dashboard":
                 self._views["Dashboard"].refresh_profiles()
 
-        if view_name in ("Dashboard", "Models", "Running", "Chat", "Brainstorm", "Benchmark", "Remote", "Settings"):
+        if view_name in ("Dashboard", "Models", "Running", "Chat", "Brainstorm", "MCP", "Benchmark", "Remote", "Settings"):
             self._sidebar._set_active(view_name)
 
     def show_model_detail(self, name: str) -> None:
@@ -387,6 +393,7 @@ class OllamaGUI(ctk.CTk):
         self._tray.stop()
         if "Brainstorm" in self._views:
             self._views["Brainstorm"].shutdown()
+        self.mcp_manager.shutdown_all()
         self.api_proxy.stop()
         self.monitor.stop()
         self.destroy()

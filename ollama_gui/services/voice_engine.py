@@ -405,6 +405,7 @@ class SileroStreamVAD:
         self.above_sec: float = 0.0
         self.silence_sec: float = 0.0
         self.speech_sec: float = 0.0
+        self.barge_sec: float = 0.0
 
     def ensure_session(self) -> Any:
         """Lazily load faster-whisper's bundled Silero VAD v6 ONNX session."""
@@ -420,6 +421,36 @@ class SileroStreamVAD:
         self.above_sec = 0.0
         self.silence_sec = 0.0
         self.speech_sec = 0.0
+        self.barge_sec = 0.0
+
+    def check_barge_in(
+        self,
+        prob: float,
+        rms: float,
+        frame_dur: float,
+        prob_threshold: float,
+        min_rms: float = 0.0020,
+        min_sec: float = 0.22,
+    ) -> bool:
+        """Detect sustained user speech while AI is speaking/thinking to trigger barge-in.
+
+        Requires a slightly stricter probability and minimum duration so brief speaker
+        pops or echoes do not falsely interrupt the assistant. When triggered, transitions
+        directly into ``in_speech = True`` so subsequent frames record seamlessly.
+        """
+        barge_prob = max(0.65, min(0.90, float(prob_threshold) + 0.15))
+        if prob >= barge_prob and rms >= min_rms:
+            self.barge_sec += frame_dur
+            if self.barge_sec >= min_sec:
+                self.in_speech = True
+                self.speech_sec = self.barge_sec
+                self.silence_sec = 0.0
+                self.above_sec = 0.0
+                self.barge_sec = 0.0
+                return True
+            return False
+        self.barge_sec = 0.0
+        return False
 
     def reset_states(self) -> None:
         """Reset utterance tracking and zero Silero LSTM + context buffers."""
@@ -573,6 +604,9 @@ class VoiceEngine:
         self._hf_stop = threading.Event()
         self._hf_active = False
         self._hf_busy = False
+        self._is_generating = False
+        self._barge_in_enabled = True
+        self._barge_arm_until: float = 0.0
         self._hf_backend: str = ""
         self._hf_force_send = threading.Event()
 
@@ -612,9 +646,24 @@ class VoiceEngine:
     def is_speech_session_active(self) -> bool:
         return self._speech_session_active
 
+    @property
+    def barge_in_enabled(self) -> bool:
+        return self._barge_in_enabled
+
     def set_busy(self, busy: bool) -> None:
-        """Pause hands-free VAD capture while transcribing/generating/speaking."""
-        self._hf_busy = busy
+        """Pause hands-free VAD capture while recording PTT or transcribing."""
+        self._hf_busy = bool(busy)
+
+    def set_generating(self, generating: bool) -> None:
+        """Track active LLM generation so hands-free can arm voice barge-in."""
+        gen = bool(generating)
+        if gen and not self._is_generating:
+            self._barge_arm_until = max(self._barge_arm_until, time.monotonic() + 0.30)
+        self._is_generating = gen
+
+    def set_barge_in_enabled(self, enabled: bool) -> None:
+        """Enable or disable automatic voice barge-in during AI thinking/speaking."""
+        self._barge_in_enabled = bool(enabled)
 
     @staticmethod
     def check_dependencies() -> tuple[bool, list[str]]:
@@ -867,6 +916,7 @@ class VoiceEngine:
         on_level: Callable[[float], None] | None,
         on_speech_start: Callable[[], None] | None,
         on_utterance_audio: Callable[[Any], None],
+        on_barge_in: Callable[[], None] | None = None,
     ) -> None:
         """Start continuous hands-free mic monitoring with Silero VAD v6 (RMS fallback)."""
         self.stop_hands_free()
@@ -940,6 +990,7 @@ class VoiceEngine:
 
             speech_frames: list[Any] = []
             preroll: list[Any] = []
+            barge_fallback_sec = 0.0
             last_err_log = 0.0
 
             while self._hf_active and not self._hf_stop.is_set():
@@ -950,20 +1001,73 @@ class VoiceEngine:
 
                 try:
                     now = time.monotonic()
-                    if (
-                        self._hf_busy
-                        or self._is_speaking
-                        or self._speech_session_active
-                        or self._rec_active
-                        or (now < self._cooldown_until)
-                    ):
+                    in_speech_now = bool(
+                        silero.in_speech if silero is not None else (adaptive.in_speech if adaptive is not None else False)
+                    )
+                    if self._hf_busy or self._rec_active or (not in_speech_now and now < self._cooldown_until):
                         if silero is not None:
                             silero.reset_states()
                         elif adaptive is not None:
                             adaptive.reset()
+                        barge_fallback_sec = 0.0
                         speech_frames = []
                         preroll = []
                         self._hf_force_send.clear()
+                        continue
+
+                    ai_active = self._is_generating or self._is_speaking or self._speech_session_active
+                    if ai_active and not in_speech_now:
+                        if not self._barge_in_enabled or now < self._barge_arm_until:
+                            if silero is not None:
+                                silero.reset_states()
+                            elif adaptive is not None:
+                                adaptive.reset()
+                            barge_fallback_sec = 0.0
+                            speech_frames = []
+                            preroll = []
+                            continue
+
+                        preroll.append(frame)
+                        if len(preroll) > 14:  # ~448 ms pre-roll to preserve opening words on barge-in
+                            preroll.pop(0)
+                        thresh = float(threshold_getter())
+                        triggered = False
+                        metric_str = ""
+                        if silero is not None:
+                            prob, rms = silero.score_chunk(frame)
+                            if silero.check_barge_in(prob, rms, frame_dur, thresh):
+                                triggered = True
+                                metric_str = f"prob={prob:.3f} rms={rms:.5f} thresh={thresh:.2f}"
+                        else:
+                            assert adaptive is not None
+                            rms = float(np.sqrt(np.mean(frame * frame))) if len(frame) else 0.0
+                            rms_thresh = thresh
+                            if thresh > 0.1:
+                                frac = max(0.0, min(1.0, (thresh - 0.20) / 0.65))
+                                rms_thresh = 0.002 + frac * 0.023
+                            if rms >= max(rms_thresh * 2.0, 0.012):
+                                barge_fallback_sec += frame_dur
+                                if barge_fallback_sec >= 0.24:
+                                    adaptive.in_speech = True
+                                    adaptive.speech_sec = barge_fallback_sec
+                                    adaptive.silence_sec = 0.0
+                                    barge_fallback_sec = 0.0
+                                    triggered = True
+                                    metric_str = f"rms={rms:.5f} thresh={rms_thresh:.4f}"
+                            else:
+                                barge_fallback_sec = 0.0
+
+                        if triggered:
+                            logger.info("barge_in triggered (%s)", metric_str)
+                            speech_frames = list(preroll)
+                            preroll = []
+                            self.stop_speaking()
+                            self._is_generating = False
+                            if on_barge_in:
+                                try:
+                                    on_barge_in()
+                                except Exception:
+                                    logger.exception("on_barge_in callback failed")
                         continue
 
                     if self._hf_force_send.is_set():
@@ -1076,6 +1180,8 @@ class VoiceEngine:
     def _set_speaking(self, speaking: bool) -> None:
         if self._is_speaking != speaking:
             self._is_speaking = speaking
+            if speaking:
+                self._barge_arm_until = max(self._barge_arm_until, time.monotonic() + 0.35)
             if self._speaking_cb:
                 try:
                     self._speaking_cb(speaking)
@@ -1203,7 +1309,7 @@ class VoiceEngine:
                     continue
         finally:
             if session_id == self._speech_session_id:
-                if had_audio:
+                if had_audio and not self._speech_stop.is_set():
                     self._cooldown_until = time.monotonic() + 0.30
                 self._speech_session_active = False
                 self._set_speaking(False)
