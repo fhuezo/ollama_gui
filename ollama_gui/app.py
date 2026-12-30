@@ -165,6 +165,7 @@ class OllamaGUI(ctk.CTk):
                 self._views["Chat"].refresh_models()
             elif target == "Brainstorm":
                 self._views["Brainstorm"].refresh_models()
+                self._views["Brainstorm"].on_activated()
             elif target == "Benchmark":
                 self._views["Benchmark"].refresh_models()
             elif target == "Remote":

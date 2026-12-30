@@ -578,11 +578,15 @@ class TestHeadlessGUISmoke(unittest.TestCase):
             capabilities=["completion", "thinking"],
         )
 
+        orig_cfg_dir = config._CONFIG_DIR
+        orig_cfg_file = config._CONFIG_FILE
+        orig_cfg_cache = config._config
         with (
             tempfile.TemporaryDirectory() as tmp_bs_dir,
             patch("ollama_gui.app.StatusMonitor.start", return_value=None),
             patch("ollama_gui.app.StatusMonitor.force_refresh", return_value=None),
             patch("ollama_gui.utils.hotkeys.GlobalHotkeyManager.start", return_value=(False, "Disabled")),
+            patch("ollama_gui.services.voice_engine.VoiceEngine.start_hands_free", return_value=None),
             patch("ollama_gui.views.brainstorm_view.discover_default_workspace_roots", return_value=[]),
             patch("ollama_gui.services.brainstorm_store.BRAINSTORM_THREADS_FILE", Path(tmp_bs_dir) / "threads.json"),
             patch("ollama_gui.services.model_manager.ModelManager.refresh_models", return_value=[sample_model]),
@@ -598,9 +602,15 @@ class TestHeadlessGUISmoke(unittest.TestCase):
                 ),
             ),
         ):
+            config._CONFIG_DIR = Path(tmp_bs_dir)
+            config._CONFIG_FILE = Path(tmp_bs_dir) / "config.json"
+            config._config = None
             try:
                 app = OllamaGUI()
             except tk.TclError as exc:
+                config._CONFIG_DIR = orig_cfg_dir
+                config._CONFIG_FILE = orig_cfg_file
+                config._config = orig_cfg_cache
                 self.skipTest(f"Tk display unavailable: {exc}")
             try:
                 left, top, right, bottom = theme.get_monitor_work_area(app, 0, 0)
@@ -658,6 +668,9 @@ class TestHeadlessGUISmoke(unittest.TestCase):
                     dlg.destroy()
             finally:
                 app._on_close()
+                config._CONFIG_DIR = orig_cfg_dir
+                config._CONFIG_FILE = orig_cfg_file
+                config._config = orig_cfg_cache
 
 
 class TestAPIProxy(unittest.TestCase):
@@ -905,6 +918,56 @@ class TestBrainstormVoice(unittest.TestCase):
             self.assertEqual(len(store2.list_threads(project_path=str(p_godot))), 2)
             store2.delete_thread(t2.id)
             self.assertEqual(len(store2.list_threads(project_path=str(p_godot))), 1)
+
+    def test_brainstorm_chat_streaming_callback_arity(self) -> None:
+        from ollama_gui.views.brainstorm_view import BrainstormView
+
+        client = OllamaClient("http://localhost:11434")
+        seen_arities: list[int] = []
+        lines = [
+            json.dumps({"message": {"content": "Hello "}, "done": False}).encode("utf-8"),
+            json.dumps({"message": {"content": "there!"}, "done": True, "eval_count": 2, "eval_duration": 1000}).encode("utf-8"),
+        ]
+        mock_resp = MagicMock(status_code=200)
+        mock_resp.iter_lines.return_value = lines
+
+        def _cb(*args):
+            seen_arities.append(len(args))
+
+        with patch.object(client._session, "post", return_value=mock_resp):
+            client.chat("gemma4", [{"role": "user", "content": "hi"}], callback=_cb)
+        self.assertEqual(seen_arities, [4, 4])
+
+        # Exercise BrainstormView._start_turn against a real OllamaClient.chat callback signature
+        dummy = MagicMock()
+        dummy._display_to_model = {"Gemma 4": "gemma4"}
+        dummy._model_var.get.return_value = "Gemma 4"
+        dummy._active_thread = MagicMock(id="t1", messages=[])
+        dummy._stop_event = threading.Event()
+        dummy._splitter = MagicMock()
+        dummy._splitter.feed.return_value = []
+        dummy._splitter.flush.return_value = []
+        dummy._first_token_at = None
+        dummy._last_meta = None
+        dummy._speak_var.get.return_value = False
+        dummy._deps_ok = True
+        dummy._voice.is_kokoro_ready.return_value = False
+        dummy._effort_var.get.return_value = "Off"
+        dummy._resolve_think_param.return_value = False
+        dummy._build_api_messages.return_value = [{"role": "user", "content": "hi"}]
+        dummy._client = client
+        dummy.winfo_exists.return_value = False
+
+        mock_resp2 = MagicMock(status_code=200)
+        mock_resp2.iter_lines.return_value = lines
+        with (
+            patch.object(client._session, "post", return_value=mock_resp2),
+            patch("ollama_gui.utils.config.get_model_config", return_value={}),
+            patch("ollama_gui.utils.config.record_model_used"),
+            patch("ollama_gui.views.brainstorm_view.run_in_thread", side_effect=lambda fn, on_success=None, on_error=None: on_success(fn()) if on_success else fn()),
+        ):
+            BrainstormView._start_turn(dummy, "Can you hear me?")
+        self.assertEqual(dummy._last_meta["eval_count"], 2)
 
 
 if __name__ == "__main__":

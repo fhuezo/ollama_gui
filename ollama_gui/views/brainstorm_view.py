@@ -598,7 +598,7 @@ class BrainstormView(ctk.CTkFrame):
             "• Thinking / Speaking: Immediately cut off reply and stop.",
         )
 
-        self._hands_free_var = ctk.BooleanVar(value=False)
+        self._hands_free_var = ctk.BooleanVar(value=bool(config.get("brainstorm_hands_free")))
         self._hf_switch = ctk.CTkSwitch(
             main_row,
             text="Hands-Free",
@@ -1922,11 +1922,23 @@ class BrainstormView(ctk.CTkFrame):
 
         run_in_thread(_work, on_success=_done, on_error=_err)
 
+    def on_activated(self) -> None:
+        """Auto-start Hands-Free listening when the user opens Brainstorm."""
+        if (
+            self._hands_free_var.get()
+            and self._deps_ok
+            and not self._voice.is_hands_free
+            and not self._voice.is_recording
+        ):
+            self._start_hands_free()
+
     def _on_hands_free_toggled(self) -> None:
+        enabled = bool(self._hands_free_var.get())
+        config.save({"brainstorm_hands_free": enabled})
         if not self._deps_ok:
             self._hands_free_var.set(False)
             return
-        if self._hands_free_var.get():
+        if enabled:
             self._start_hands_free()
         else:
             self._stop_hands_free()
@@ -2083,7 +2095,7 @@ class BrainstormView(ctk.CTkFrame):
         think_val = self._resolve_think_param()
         keep_alive = saved_cfg.get("keep_alive")
 
-        def _on_chunk(content: str, thinking: str, meta: dict[str, Any] | None) -> None:
+        def _on_chunk(content: str, thinking: str, done: bool, meta: dict[str, Any] | None) -> None:
             if meta:
                 self._last_meta = meta
             if self._first_token_at is None and (content or thinking):

@@ -49,6 +49,7 @@ _DEFAULTS: dict[str, Any] = {
     "brainstorm_active_project": "",
     "brainstorm_active_thread_id": "",
     "brainstorm_roots_initialized": False,
+    "brainstorm_hands_free": True,
 }
 
 _lock = threading.Lock()
