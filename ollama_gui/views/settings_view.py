@@ -196,9 +196,34 @@ class SettingsView(ctk.CTkFrame):
         self._startup_profile_menu.pack(anchor="w", padx=20, pady=(0, 16))
         self.refresh_profiles()
 
+        # --- System Tray ---
+        card6 = self._card(row=5)
+        ctk.CTkLabel(
+            card6,
+            text="System Tray",
+            font=ctk.CTkFont(size=14, weight="bold"),
+            text_color=self.TEXT,
+        ).pack(anchor="w", padx=20, pady=(16, 4))
+        ctk.CTkLabel(
+            card6,
+            text="Keep Brainstorm hotkeys, Hands-Free voice, and the API gateway running in the background when you close the window.",
+            font=ctk.CTkFont(size=11),
+            text_color=self.TEXT_DIM,
+        ).pack(anchor="w", padx=20, pady=(0, 8))
+
+        self._tray_var = ctk.BooleanVar(value=bool(config.get("minimize_to_tray")))
+        ctk.CTkSwitch(
+            card6,
+            text="Minimize to system tray when closing window",
+            variable=self._tray_var,
+            font=ctk.CTkFont(size=12),
+            text_color=self.TEXT,
+            progress_color=self.BLUE,
+        ).pack(anchor="w", padx=20, pady=(0, 16))
+
         # --- Save button ---
         save_row = ctk.CTkFrame(self._scroll, fg_color="transparent")
-        save_row.grid(row=5, column=0, sticky="w", padx=12, pady=(12, 16))
+        save_row.grid(row=6, column=0, sticky="w", padx=12, pady=(12, 16))
 
         ctk.CTkButton(
             save_row,
@@ -264,6 +289,7 @@ class SettingsView(ctk.CTkFrame):
             "refresh_interval": int(self._interval_slider.get()),
             "connect_timeout": timeout,
             "startup_profile": startup_prof,
+            "minimize_to_tray": bool(self._tray_var.get()),
         }
         config.save(updates)
 

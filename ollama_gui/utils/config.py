@@ -50,6 +50,7 @@ _DEFAULTS: dict[str, Any] = {
     "brainstorm_active_thread_id": "",
     "brainstorm_roots_initialized": False,
     "brainstorm_hands_free": True,
+    "minimize_to_tray": True,
 }
 
 _lock = threading.Lock()

@@ -23,6 +23,7 @@ for _pkg in (
     "espeakng_loader",
     "phonemizer",
     "tokenizers",
+    "pystray",
 ):
     try:
         _d, _b, _h = collect_all(_pkg)

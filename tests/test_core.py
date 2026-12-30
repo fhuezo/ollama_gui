@@ -120,6 +120,17 @@ class TestConfig(unittest.TestCase):
         self.assertEqual(config.get("brainstorm_whisper_model"), "base.en")
         self.assertEqual(config.get("brainstorm_speed"), 1.2)
 
+    def test_minimize_to_tray_default_and_manager(self) -> None:
+        from ollama_gui.utils.tray import SystemTrayManager
+
+        self.assertTrue(config.get("minimize_to_tray"))
+        config.save({"minimize_to_tray": False})
+        self.assertFalse(config.get("minimize_to_tray"))
+
+        mgr = SystemTrayManager(on_open=lambda: None)
+        self.assertFalse(mgr.is_running)
+        mgr.stop()  # safe no-op when never started
+
 
 class TestFormattingAndHardware(unittest.TestCase):
     """Test formatting helpers, VRAM estimator, Modelfile parameter parser, and GPU probe."""

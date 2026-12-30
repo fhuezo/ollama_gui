@@ -16,6 +16,7 @@ from ollama_gui.services.status_monitor import StatusMonitor
 from ollama_gui.utils import config, theme
 from ollama_gui.utils.formatting import format_ctx_short
 from ollama_gui.utils.threading_utils import run_in_thread
+from ollama_gui.utils.tray import SystemTrayManager
 from ollama_gui.views.benchmark_view import BenchmarkView
 from ollama_gui.views.brainstorm_view import BrainstormView
 from ollama_gui.views.chat_view import ChatView
@@ -83,6 +84,18 @@ class OllamaGUI(ctk.CTk):
             on_status=self._on_status_update,
             interval=cfg["refresh_interval"],
         )
+        self._tray = SystemTrayManager(
+            on_open=lambda: self.restore_from_tray(),
+            on_brainstorm=lambda: self.restore_from_tray("Brainstorm"),
+            on_toggle_talk=lambda: self.winfo_exists()
+            and self.after(
+                0,
+                lambda: self.winfo_exists()
+                and "Brainstorm" in self._views
+                and self._views["Brainstorm"]._handle_hotkey_on_ui(),
+            ),
+            on_quit=lambda: self.winfo_exists() and self.after(0, self._on_close),
+        )
         self._startup_profile_applied = False
 
         self.grid_columnconfigure(1, weight=1)
@@ -140,7 +153,7 @@ class OllamaGUI(ctk.CTk):
                 ),
                 on_error=lambda exc: self.winfo_exists() and self._on_proxy_state(False, str(exc)),
             )
-        self.protocol("WM_DELETE_WINDOW", self._on_close)
+        self.protocol("WM_DELETE_WINDOW", self._on_window_close_request)
 
     # ------------------------------------------------------------------
     # Navigation
@@ -336,8 +349,31 @@ class OllamaGUI(ctk.CTk):
             self._views["Benchmark"].refresh_models()
 
     # ------------------------------------------------------------------
-    # Cleanup
+    # System Tray & Cleanup
     # ------------------------------------------------------------------
+
+    def _on_window_close_request(self) -> None:
+        """Minimize to system tray when enabled, otherwise exit cleanly."""
+        if bool(config.get("minimize_to_tray")) and self._tray.is_available():
+            if self._tray.start():
+                self.withdraw()
+                return
+        self._on_close()
+
+    def restore_from_tray(self, navigate_to: str | None = None) -> None:
+        """Restore the hidden window from the system tray on the Tk main thread."""
+        def _apply() -> None:
+            if not self.winfo_exists():
+                return
+            self._tray.stop()
+            self.deiconify()
+            self.lift()
+            self.focus_force()
+            if navigate_to:
+                self.navigate(navigate_to)
+
+        if self.winfo_exists():
+            self.after(0, _apply)
 
     def _on_close(self) -> None:
         """Persist window size and shut down cleanly."""
@@ -348,6 +384,7 @@ class OllamaGUI(ctk.CTk):
                 config.save({"window_width": w, "window_height": h})
         except Exception:
             pass
+        self._tray.stop()
         if "Brainstorm" in self._views:
             self._views["Brainstorm"].shutdown()
         self.api_proxy.stop()
