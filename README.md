@@ -36,6 +36,7 @@
   - [🏷️ Persistent Model Nicknames](#️-persistent-model-nicknames)
   - [⚡ VSCode, Continue.dev & CLI Integration Helper](#-vscode-continuedev--cli-integration-helper)
   - [💬 Multi-Turn Test Chat with Thinking Traces](#-multi-turn-test-chat-with-thinking-traces)
+  - [🎙️ v1.8.0 Voice-First Studio & Call Mode](#️-v180-voice-first-studio--call-mode)
   - [⚡ v1.7.0 Power-Pack](#-v170-power-pack)
   - [🧠 Brainstorm Agentic Studio & Local Antigravity (v1.6.0)](#-brainstorm-agentic-studio--local-antigravity-v160)
   - [⚖️ Side-by-Side A/B Model & Effort Benchmark](#️-side-by-side-ab-model--effort-benchmark)
@@ -140,6 +141,13 @@ Ollama is fantastic for running LLMs locally, but working with long model tags (
 <p align="center">
   <img src="docs/screenshots/04_chat_playground.png" alt="Interactive Test Chat with Token Speed Metrics" width="850" />
 </p>
+
+### 🎙️ v1.8.0 Voice-First Studio & Call Mode
+- **Explicit Call Mode (`📞 Start Call` / `📵 End Call`)**: Opens in clean Text Mode without grabbing the mic prematurely; prewarms Whisper STT & Kokoro TTS in the background when Brainstorm opens for zero-lag call start.
+- **Instant Mic Mute (`🎤 Mic On` / `🔇 Muted`)**: Mute/unmute live microphone capture via button, local `Ctrl+M`, or global hotkey (`Ctrl+Shift+M`).
+- **Decluttered Main UI + `⚙ Studio Settings`**: Moved dense audio/device/agent controls into a tabbed `Studio Settings` modal so Brainstorm fits cleanly at `1100×700`.
+- **Spoken-Synced Text Reveal & True Interruption Memory**: Reveals transcript sentences in lockstep with Kokoro TTS playback, truncates interrupted turns at the exact spoken word boundary with `[Interrupted aloud here...]`, and offers one-click **`▶ Continue`** to resume without another LLM call.
+- **Voice-Mode vs. Text-Mode Context + `Ctrl+V` Image Paste**: Automatically switches first-position system instructions between live voice call and written chat, and supports pasting clipboard images (`Ctrl+V`) or attaching multiple image files (`📎`) alongside screen snapshots (`📷`).
 
 ### ⚡ v1.7.0 Power-Pack
 - **⏰ Scheduled Local Automations**: Create recurring daily or interval local LLM jobs (`Nightly Project Audit`, `Git Changes Digest`, `TODO & Tech Debt Scanner`, or custom prompts) with read-only tools, `▶ Run Now`, and expandable run history.

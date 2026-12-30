@@ -56,18 +56,21 @@ from ollama_gui.services.terminal_runner import (
     normalize_permission_mode,
 )
 from ollama_gui.services.voice_engine import (
-    BRAINSTORM_SYSTEM_PROMPT,
     KOKORO_VOICES,
+    TEXT_MODE_SYSTEM_PREFIX,
+    VOICE_MODE_SYSTEM_PREFIX,
     WHISPER_MODELS,
     SentenceSplitter,
     VoiceEngine,
     get_voice_logger,
+    truncate_text_by_fraction,
 )
 from ollama_gui.utils import config, theme
 from ollama_gui.utils.formatting import format_ctx_short, format_relative_time, truncate
 from ollama_gui.utils.hotkeys import GlobalHotkeyManager
 from ollama_gui.utils.threading_utils import run_in_thread
 from ollama_gui.views.components.artifact_drawer import ArtifactDrawer
+from ollama_gui.views.components.brainstorm_settings_dialog import BrainstormSettingsDialog
 from ollama_gui.views.components.confirmation_dialog import ConfirmationDialog
 from ollama_gui.views.components.markdown_transcript import MarkdownTranscriptHelper
 from ollama_gui.views.components.mcp_dialog import MCPManagerDialog
@@ -76,10 +79,13 @@ from ollama_gui.views.components.permissions_popover import (
     format_permission_pill,
 )
 from ollama_gui.views.components.skills_dialog import SkillsManagerDialog
-from ollama_gui.views.components.tooltip import ToolTip, create_help_icon
+from ollama_gui.views.components.tooltip import ToolTip
 
 if TYPE_CHECKING:
     from ollama_gui.app import OllamaGUI
+
+
+_INTERRUPTED_MARKER = "[Interrupted aloud here — remaining response was not heard by the user.]"
 
 
 class _FilePreviewDialog(ctk.CTkToplevel):
@@ -240,8 +246,20 @@ class BrainstormView(ctk.CTkFrame):
         self._closing = False
         self._voice = VoiceEngine()
         self._hotkey = GlobalHotkeyManager()
+        self._mute_hotkey = GlobalHotkeyManager()
         self._store = BrainstormStore()
         self._splitter = SentenceSplitter()
+
+        self._in_call: bool = False
+        self._muted: bool = False
+        self._voice_sync_var = ctk.BooleanVar(value=bool(config.get("brainstorm_voice_sync")))
+        self._voice_sync_enabled: bool = bool(self._voice_sync_var.get())
+        self._mute_hotkey_var = ctk.StringVar(
+            value=str(config.get("brainstorm_mute_hotkey") or "Ctrl+Shift+M")
+        )
+        self._hk_status: str = ""
+        self._mute_hk_status: str = ""
+        self._planner_values: list[str] = ["Same as Active"]
 
         self._generating = False
         self._transcribing = False
@@ -253,6 +271,31 @@ class BrainstormView(ctk.CTkFrame):
         self._last_meta: dict[str, Any] | None = None
         self._in_thinking_block = False
         self._assistant_mark: str = ""
+
+        # Spoken-synced reveal & interruption tracking
+        self._sync_active: bool = False
+        self._sync_spoken_parts: list[str] = []
+        self._sync_current_sentence: str = ""
+        self._sync_current_frac: float = 0.0
+        self._sync_full_content: str = ""
+        self._sync_interrupted: bool = False
+        self._sync_thread_msg_index: int | None = None
+        self._sync_turn_id: int = 0
+        self._sync_raw_buf: str = ""
+        self._sync_in_code: bool = False
+        self._sync_queued_sentences: list[str] = []
+        self._sync_pending_mark: str = ""
+        self._sync_pending_content: str = ""
+        self._sync_pending_meta_line: str = ""
+        self._sync_pending_plan_user: str = ""
+        self._sync_heard_text: str = ""
+        self._sync_heard_prefix: str = ""
+        self._sync_saved_turn_id: int = 0
+        self._sync_turn_user_text: str = ""
+        self._sync_turn_model_label: str = ""
+        self._sync_turn_thread_model: str = ""
+        self._interrupted_remaining: str = ""
+
         # Plain floats/strings read by audio/VAD/tool worker threads (never touch Tk widgets off main thread)
         self._vad_prob: float = max(0.20, min(0.85, float(config.get("brainstorm_vad_prob") or 0.45)))
         self._silence_sec: float = float(config.get("brainstorm_silence_sec") or 0.9)
@@ -279,6 +322,7 @@ class BrainstormView(ctk.CTkFrame):
         self._active_thread: BrainstormThread | None = None
         self._project_context_md: str = ""
         self._project_labels: list[str] = []
+        self._pending_images: list[str] = []
         self._pending_image_b64: str | None = None
         self._search_matches: list[tuple[str, str]] = []
         self._search_idx: int = 0
@@ -329,6 +373,7 @@ class BrainstormView(ctk.CTkFrame):
         self._refresh_audio_devices()
         self._update_setup_banner()
         self._register_hotkey()
+        self._register_mute_hotkey()
 
     def _post_ui(self, fn) -> None:
         if getattr(self, "_closing", False) is True:
@@ -489,10 +534,58 @@ class BrainstormView(ctk.CTkFrame):
         self._main.grid_columnconfigure(0, weight=1)
         self._main.grid_rowconfigure(4, weight=1)
 
-        # Row 0: Header Bar
+        # Hidden/moved state vars bound by BrainstormSettingsDialog & runtime helpers
+        self._tools_var = ctk.BooleanVar(value=bool(config.get("brainstorm_tools_enabled")))
+        self._hands_free_var = ctk.BooleanVar(value=bool(config.get("brainstorm_hands_free")))
+        self._speak_var = ctk.BooleanVar(value=True)
+        self._barge_in_var = ctk.BooleanVar(value=bool(config.get("brainstorm_barge_in")))
+        self._chimes_var = ctk.BooleanVar(value=self._chimes_enabled)
+
+        saved_eff = str(config.get("brainstorm_effort") or "Off")
+        if saved_eff not in self.EFFORT_VALUES:
+            saved_eff = "Off"
+        self._effort_var = ctk.StringVar(value=saved_eff)
+        self._planner_var = ctk.StringVar(value="Same as Active")
+
+        saved_stt = str(config.get("brainstorm_whisper_model") or "small.en")
+        if saved_stt not in WHISPER_MODELS:
+            saved_stt = "small.en"
+        self._whisper_model_name = saved_stt
+        self._whisper_var = ctk.StringVar(value=saved_stt)
+
+        saved_voice = str(config.get("brainstorm_kokoro_voice") or "af_heart")
+        if saved_voice not in KOKORO_VOICES:
+            saved_voice = "af_heart"
+        self._voice_var = ctk.StringVar(value=saved_voice)
+
+        saved_speed = float(config.get("brainstorm_speed") or 1.1)
+        speed_label = f"{saved_speed:.1f}x"
+        if speed_label not in self.SPEED_VALUES:
+            speed_label = "1.1x"
+        self._speed_var = ctk.StringVar(value=speed_label)
+
+        saved_hk = str(config.get("brainstorm_hotkey") or "Ctrl+Alt+Space")
+        if saved_hk not in self.HOTKEY_VALUES:
+            saved_hk = "Ctrl+Alt+Space"
+        self._hotkey_var = ctk.StringVar(value=saved_hk)
+
+        pause_values = ["0.6s", "0.9s", "1.2s", "1.6s"]
+        pause_label = f"{self._silence_sec:.1f}s"
+        if pause_label not in pause_values:
+            pause_label = "0.9s"
+        self._pause_var = ctk.StringVar(value=pause_label)
+
+        self._mic_var = ctk.StringVar(value="System Default")
+        self._spk_var = ctk.StringVar(value="System Default")
+        self._skills_btn = None
+        self._mcp_btn = None
+        self._mem_btn = None
+        self._spec_btn = None
+
+        # Row 0: Clean Top Header Bar
         top = ctk.CTkFrame(self._main, fg_color="transparent")
-        top.grid(row=0, column=0, sticky="ew", padx=14, pady=(14, 6))
-        top.grid_columnconfigure(4, weight=1)
+        top.grid(row=0, column=0, sticky="ew", padx=14, pady=(12, 6))
+        top.grid_columnconfigure(3, weight=1)
 
         self._nav_toggle_btn = ctk.CTkButton(
             top,
@@ -517,7 +610,7 @@ class BrainstormView(ctk.CTkFrame):
         ctk.CTkLabel(
             top,
             text="🧠 Brainstorm",
-            font=ctk.CTkFont(size=20, weight="bold"),
+            font=ctk.CTkFont(size=18, weight="bold"),
             text_color=self.TEXT,
         ).grid(row=0, column=1, sticky="w")
 
@@ -526,7 +619,7 @@ class BrainstormView(ctk.CTkFrame):
             top,
             variable=self._model_var,
             values=["Loading..."],
-            width=155,
+            width=165,
             height=30,
             corner_radius=8,
             fg_color=self.CARD_BG,
@@ -536,39 +629,12 @@ class BrainstormView(ctk.CTkFrame):
             font=ctk.CTkFont(size=11),
             command=self._on_model_changed,
         )
-        self._model_dropdown.grid(row=0, column=2, padx=(8, 4), sticky="w")
+        self._model_dropdown.grid(row=0, column=2, padx=(8, 6), sticky="w")
         ToolTip(
             self._model_dropdown,
             "Brainstorm Model\n\n"
             "Select which local Ollama model powers this session.\n"
             "Auto-prefers your saved brainstorm model, running model, or gemma-4.",
-        )
-
-        saved_eff = str(config.get("brainstorm_effort") or "Off")
-        if saved_eff not in self.EFFORT_VALUES:
-            saved_eff = "Off"
-        self._effort_var = ctk.StringVar(value=saved_eff)
-        eff_menu = ctk.CTkOptionMenu(
-            top,
-            variable=self._effort_var,
-            values=self.EFFORT_VALUES,
-            width=64,
-            height=30,
-            corner_radius=8,
-            fg_color=self.CARD_BG,
-            button_color=theme.SURFACE,
-            button_hover_color=theme.SURFACE_HOVER,
-            text_color=self.TEXT,
-            font=ctk.CTkFont(size=11),
-            command=lambda v: config.save({"brainstorm_effort": v}),
-        )
-        eff_menu.grid(row=0, column=3, padx=(0, 4), sticky="w")
-        ToolTip(
-            eff_menu,
-            "Reasoning / Thinking Effort\n\n"
-            "• Off: Fastest responses — best for natural spoken conversation.\n"
-            "• Auto: Uses the model's built-in default.\n"
-            "• Low / Medium / High: Deeper chain-of-thought (slower to start speaking).",
         )
 
         self._active_ctx_badge = ctk.CTkLabel(
@@ -578,7 +644,7 @@ class BrainstormView(ctk.CTkFrame):
             text_color=self.BLUE,
             anchor="w",
         )
-        self._active_ctx_badge.grid(row=0, column=4, padx=2, sticky="w")
+        self._active_ctx_badge.grid(row=0, column=3, padx=2, sticky="w")
         ToolTip(
             self._active_ctx_badge,
             "Model Warm Status & Context Window\n\n"
@@ -587,42 +653,46 @@ class BrainstormView(ctk.CTkFrame):
         )
 
         actions = ctk.CTkFrame(top, fg_color="transparent")
-        actions.grid(row=0, column=5, sticky="e")
+        actions.grid(row=0, column=4, sticky="e")
 
-        self._copy_btn = ctk.CTkButton(
+        self._settings_btn = ctk.CTkButton(
             actions,
-            text="Copy",
-            width=48,
+            text="⚙ Settings",
+            width=86,
             height=28,
             corner_radius=7,
             fg_color=theme.SURFACE,
             hover_color=theme.SURFACE_HOVER,
             text_color=self.TEXT,
-            font=ctk.CTkFont(size=11),
-            command=self._copy_notes,
+            font=ctk.CTkFont(size=11, weight="bold"),
+            command=self._open_studio_settings,
         )
-        self._copy_btn.pack(side="left", padx=(0, 3))
+        self._settings_btn.pack(side="left", padx=(0, 4))
         ToolTip(
-            self._copy_btn,
-            "Copy Brainstorm Notes\n\n"
-            "Copies this thread as clean Markdown so you can paste\n"
-            "decisions directly into VSCode or Antigravity.",
+            self._settings_btn,
+            "Studio Settings\n\n"
+            "Configure voice pipeline, audio devices, hotkeys,\n"
+            "reasoning effort, Skills, MCP servers, Memory & Export.",
         )
 
-        export_btn = ctk.CTkButton(
+        self._panel_btn = ctk.CTkButton(
             actions,
-            text=".md",
-            width=38,
+            text="◨ Inspector",
+            width=86,
             height=28,
             corner_radius=7,
             fg_color=theme.SURFACE,
             hover_color=theme.SURFACE_HOVER,
             text_color=self.TEXT,
-            font=ctk.CTkFont(size=11),
-            command=self._export_notes,
+            font=ctk.CTkFont(size=11, weight="bold"),
+            command=self._toggle_artifact_drawer,
         )
-        export_btn.pack(side="left", padx=(0, 3))
-        ToolTip(export_btn, "Export Thread as Markdown\n\nSave the current brainstorm conversation to a .md file.")
+        self._panel_btn.pack(side="left", padx=(0, 4))
+        ToolTip(
+            self._panel_btn,
+            "Toggle Inspector Panel\n\n"
+            "Show or hide the right-hand Plan, Diffs, and Artifacts drawer.",
+        )
 
         self._search_btn = ctk.CTkButton(
             actions,
@@ -636,392 +706,10 @@ class BrainstormView(ctk.CTkFrame):
             font=ctk.CTkFont(size=11),
             command=self._toggle_search_bar,
         )
-        self._search_btn.pack(side="left", padx=(0, 3))
+        self._search_btn.pack(side="left")
         ToolTip(self._search_btn, "Search Transcript (Ctrl+F)\n\nFind text across the active brainstorm conversation.")
 
-        clear_btn = ctk.CTkButton(
-            actions,
-            text="🗑",
-            width=28,
-            height=28,
-            corner_radius=7,
-            fg_color=theme.SURFACE,
-            hover_color=theme.SURFACE_HOVER,
-            text_color=self.TEXT,
-            font=ctk.CTkFont(size=11),
-            command=self._clear_session,
-        )
-        clear_btn.pack(side="left")
-        ToolTip(clear_btn, "Clear Thread Messages\n\nWipes the messages in the current conversation (keeps the thread).")
-
-        # Row 1: Active Context & Thread Strip
-        strip = ctk.CTkFrame(
-            self._main,
-            fg_color=self.CARD_BG,
-            corner_radius=9,
-            border_width=1,
-            border_color=theme.BORDER,
-        )
-        strip.grid(row=1, column=0, sticky="ew", padx=14, pady=(0, 6))
-        strip.grid_columnconfigure(1, weight=1)
-
-        self._active_proj_badge = ctk.CTkLabel(
-            strip,
-            text="💡 General",
-            font=ctk.CTkFont(size=11, weight="bold"),
-            text_color=self.BLUE,
-            fg_color=theme.SURFACE,
-            corner_radius=6,
-        )
-        self._active_proj_badge.grid(row=0, column=0, padx=(10, 8), pady=6)
-        ToolTip(
-            self._active_proj_badge,
-            "Active Project Scope\n\n"
-            "Displays the selected project folder (and Git branch if available).\n"
-            "Switch projects in the left navigator.",
-        )
-
-        self._active_thread_lbl = ctk.CTkLabel(
-            strip,
-            text="New Brainstorm",
-            font=ctk.CTkFont(size=11),
-            text_color=self.TEXT,
-            anchor="w",
-        )
-        self._active_thread_lbl.grid(row=0, column=1, sticky="ew", pady=6)
-        ToolTip(self._active_thread_lbl, "Active Conversation Thread\n\nAuto-titled from your first message; rename anytime with ✎ in the sidebar.")
-
-        self._ctx_summary_lbl = ctk.CTkLabel(
-            strip,
-            text="No files pinned",
-            font=ctk.CTkFont(size=10),
-            text_color=self.TEXT_DIM,
-        )
-        self._ctx_summary_lbl.grid(row=0, column=2, padx=(6, 8), pady=6)
-        ToolTip(
-            self._ctx_summary_lbl,
-            "Pinned Context Summary\n\n"
-            "Number of project files and total characters injected into\n"
-            "the system prompt for this thread.",
-        )
-
-        new_t_btn = ctk.CTkButton(
-            strip,
-            text="+ Thread",
-            width=64,
-            height=24,
-            corner_radius=6,
-            fg_color=theme.SURFACE,
-            hover_color=theme.SURFACE_HOVER,
-            text_color=self.TEXT,
-            font=ctk.CTkFont(size=10, weight="bold"),
-            command=lambda: self._create_new_thread(self._active_project_path),
-        )
-        new_t_btn.grid(row=0, column=3, padx=(0, 4), pady=6)
-        ToolTip(new_t_btn, "Start New Thread\n\nCreates a fresh conversation inside the current project.")
-
-        files_btn = ctk.CTkButton(
-            strip,
-            text="Files ▸",
-            width=52,
-            height=24,
-            corner_radius=6,
-            fg_color=theme.SURFACE,
-            hover_color=theme.SURFACE_HOVER,
-            text_color=self.TEXT,
-            font=ctk.CTkFont(size=10),
-            command=self._open_files_tab,
-        )
-        files_btn.grid(row=0, column=4, padx=(0, 8), pady=6)
-        ToolTip(files_btn, "Open Files Tab\n\nQuickly jump to the Files tab to inspect or pin project files into context.")
-
-        # Row 1 inside strip: Compact Agentic Studio Toolbar (row 1 + row 2)
-        agent_bar = ctk.CTkFrame(strip, fg_color="transparent")
-        agent_bar.grid(row=1, column=0, columnspan=5, sticky="ew", padx=10, pady=(0, 4))
-
-        self._tools_var = ctk.BooleanVar(value=bool(config.get("brainstorm_tools_enabled")))
-        self._tools_sw = ctk.CTkSwitch(
-            agent_bar,
-            text="🔧 Tools",
-            variable=self._tools_var,
-            font=ctk.CTkFont(size=10, weight="bold"),
-            text_color=self.TEXT,
-            progress_color=self.GREEN,
-            width=66,
-            switch_width=28,
-            switch_height=16,
-            command=self._on_tools_toggled,
-        )
-        self._tools_sw.pack(side="left", padx=(0, 6))
-        ToolTip(
-            self._tools_sw,
-            "Enable Agentic Tools\n\n"
-            "Lets the model read/search/create/edit files in the active project,\n"
-            "run commands, search the web, call MCP servers, and manage Ollama GUI.",
-        )
-
-        self._plan_mode_var = ctk.BooleanVar(value=self._plan_mode_enabled)
-        self._plan_sw = ctk.CTkSwitch(
-            agent_bar,
-            text="📋 Plan",
-            variable=self._plan_mode_var,
-            font=ctk.CTkFont(size=10, weight="bold"),
-            text_color=self.TEXT,
-            progress_color=self.BLUE,
-            width=60,
-            switch_width=28,
-            switch_height=16,
-            command=self._on_plan_mode_toggled,
-        )
-        self._plan_sw.pack(side="left", padx=(0, 6))
-        ToolTip(
-            self._plan_sw,
-            "Plan Mode (Read-Only)\n\n"
-            "Restricts tools to read-only research and asks the model for\n"
-            "a step-by-step plan in the Inspector before making changes.",
-        )
-
-        ctk.CTkLabel(
-            agent_bar,
-            text="Planner:",
-            font=ctk.CTkFont(size=10),
-            text_color=self.TEXT_DIM,
-        ).pack(side="left", padx=(0, 4))
-        self._planner_var = ctk.StringVar(value="Same as Active")
-        self._planner_menu = ctk.CTkOptionMenu(
-            agent_bar,
-            variable=self._planner_var,
-            values=["Same as Active"],
-            width=112,
-            height=24,
-            corner_radius=6,
-            fg_color=theme.SURFACE,
-            button_color=theme.SURFACE_HOVER,
-            button_hover_color=self.BLUE,
-            text_color=self.TEXT,
-            font=ctk.CTkFont(size=10),
-            command=self._on_planner_changed,
-        )
-        self._planner_menu.pack(side="left", padx=(0, 6))
-        ToolTip(
-            self._planner_menu,
-            "Dual-Model Planner + Executor Pairing\n\n"
-            "When Plan Mode is ON, use a dedicated reasoning/planner model to draft\n"
-            "the plan, then switch back to the active Executor model on Proceed.",
-        )
-
-        self._skills_btn = ctk.CTkButton(
-            agent_bar,
-            text="🎭 Skills",
-            width=58,
-            height=24,
-            corner_radius=6,
-            fg_color=theme.SURFACE,
-            hover_color=theme.SURFACE_HOVER,
-            text_color=self.TEXT,
-            font=ctk.CTkFont(size=10),
-            command=self._open_skills_dialog,
-        )
-        self._skills_btn.pack(side="left", padx=(0, 4))
-        ToolTip(
-            self._skills_btn,
-            "Skills, Persona & Project Rules\n\n"
-            "Choose a constructive persona, toggle reusable Markdown skills,\n"
-            "and view auto-loaded AGENTS.md / CLAUDE.md project rules.",
-        )
-
-        self._panel_btn = ctk.CTkButton(
-            agent_bar,
-            text="◨ Panel",
-            width=58,
-            height=24,
-            corner_radius=6,
-            fg_color=theme.SURFACE,
-            hover_color=theme.SURFACE_HOVER,
-            text_color=self.TEXT,
-            font=ctk.CTkFont(size=10),
-            command=self._toggle_artifact_drawer,
-        )
-        self._panel_btn.pack(side="right", padx=(4, 0))
-        ToolTip(
-            self._panel_btn,
-            "Toggle Inspector Panel\n\n"
-            "Show or hide the right-hand Plan, Diffs, and Artifacts drawer.",
-        )
-
-        self._undo_btn = ctk.CTkButton(
-            agent_bar,
-            text="↩ Undo",
-            width=56,
-            height=24,
-            corner_radius=6,
-            fg_color=theme.SURFACE,
-            hover_color=theme.SURFACE_HOVER,
-            text_color=self.TEXT,
-            font=ctk.CTkFont(size=10),
-            state="disabled",
-            command=self._on_undo_clicked,
-        )
-        self._undo_btn.pack(side="right")
-        ToolTip(
-            self._undo_btn,
-            "Undo Last File Change\n\n"
-            "Reverts the most recent file creation or edit made by Brainstorm tools.",
-        )
-
-        agent_bar2 = ctk.CTkFrame(strip, fg_color="transparent")
-        agent_bar2.grid(row=2, column=0, columnspan=5, sticky="ew", padx=10, pady=(0, 6))
-
-        self._mcp_btn = ctk.CTkButton(
-            agent_bar2,
-            text="🔌 MCP",
-            width=56,
-            height=24,
-            corner_radius=6,
-            fg_color=theme.SURFACE,
-            hover_color=theme.SURFACE_HOVER,
-            text_color=self.TEXT,
-            font=ctk.CTkFont(size=10),
-            command=self._open_mcp_dialog,
-        )
-        self._mcp_btn.pack(side="left", padx=(0, 4))
-        ToolTip(
-            self._mcp_btn,
-            "Manage MCP Servers\n\n"
-            "Configure, test, and import external STDIO or HTTP\n"
-            "Model Context Protocol servers.",
-        )
-
-        self._screen_btn = ctk.CTkButton(
-            agent_bar2,
-            text="📷 Screen",
-            width=64,
-            height=24,
-            corner_radius=6,
-            fg_color=theme.SURFACE,
-            hover_color=theme.SURFACE_HOVER,
-            text_color=self.TEXT,
-            font=ctk.CTkFont(size=10),
-            command=self._capture_screenshot,
-        )
-        self._screen_btn.pack(side="left", padx=(0, 4))
-        ToolTip(
-            self._screen_btn,
-            "Attach Screen Snapshot (Vision)\n\n"
-            "Captures your screen (max 1280px PNG) and attaches it to\n"
-            "your next turn for vision-capable models like Gemma 4.",
-        )
-
-        self._shot_badge = ctk.CTkButton(
-            agent_bar2,
-            text="📷 1 ✕",
-            width=56,
-            height=22,
-            corner_radius=6,
-            fg_color=self.BLUE,
-            hover_color=theme.BLUE_HOVER,
-            text_color="#ffffff",
-            font=ctk.CTkFont(size=10, weight="bold"),
-            command=self._clear_pending_screenshot,
-        )
-        ToolTip(self._shot_badge, "Pending Screenshot\n\nWill be sent on your next turn. Click to dismiss.")
-
-        self._spec_btn = ctk.CTkButton(
-            agent_bar2,
-            text="📋 Spec",
-            width=56,
-            height=24,
-            corner_radius=6,
-            fg_color=theme.SURFACE,
-            hover_color=theme.SURFACE_HOVER,
-            text_color=self.TEXT,
-            font=ctk.CTkFont(size=10),
-            command=self._generate_spec_doc,
-        )
-        self._spec_btn.pack(side="left", padx=(0, 4))
-        ToolTip(
-            self._spec_btn,
-            "Generate Engineering Spec\n\n"
-            "Distills this brainstorm thread into a structured Markdown spec\n"
-            "saved to docs/<slug>_spec.md in the active project.",
-        )
-
-        self._mem_btn = ctk.CTkButton(
-            agent_bar2,
-            text="🧠 Mem",
-            width=56,
-            height=24,
-            corner_radius=6,
-            fg_color=theme.SURFACE,
-            hover_color=theme.SURFACE_HOVER,
-            text_color=self.TEXT,
-            font=ctk.CTkFont(size=10),
-            command=self._open_memory_dialog,
-        )
-        self._mem_btn.pack(side="left", padx=(0, 4))
-        ToolTip(
-            self._mem_btn,
-            "Persistent Project Memory\n\n"
-            "View or edit BRAINSTORM_MEMORY.md for the active project.\n"
-            "Injected automatically into the system prompt on every turn.",
-        )
-
-        self._chimes_var = ctk.BooleanVar(value=self._chimes_enabled)
-        self._chimes_sw = ctk.CTkSwitch(
-            agent_bar2,
-            text="🔔",
-            variable=self._chimes_var,
-            font=ctk.CTkFont(size=10, weight="bold"),
-            text_color=self.TEXT,
-            progress_color=self.GREEN,
-            width=48,
-            switch_width=28,
-            switch_height=16,
-            command=self._on_chimes_toggled,
-        )
-        self._chimes_sw.pack(side="left", padx=(0, 4))
-        ToolTip(
-            self._chimes_sw,
-            "Audio Chimes\n\n"
-            "Play subtle low-volume earcons on speech lock-on,\n"
-            "barge-in interruption, and tool start/completion.",
-        )
-
-        self._compact_btn = ctk.CTkButton(
-            agent_bar2,
-            text="🗜 Compact",
-            width=74,
-            height=24,
-            corner_radius=6,
-            fg_color=theme.SURFACE,
-            hover_color=theme.SURFACE_HOVER,
-            text_color=self.TEXT,
-            font=ctk.CTkFont(size=10),
-            command=self._compact_now,
-        )
-        self._compact_btn.pack(side="right", padx=(4, 0))
-        ToolTip(
-            self._compact_btn,
-            "Compact Thread Now\n\n"
-            "Summarizes older turns into a concise handoff while keeping\n"
-            "the most recent 6 messages intact.",
-        )
-
-        self._ctx_meter_lbl = ctk.CTkLabel(
-            agent_bar2,
-            text="~0 / 8k · 0%",
-            font=ctk.CTkFont(size=10, weight="bold"),
-            text_color=self.GREEN,
-        )
-        self._ctx_meter_lbl.pack(side="right", padx=(4, 2))
-        ToolTip(
-            self._ctx_meter_lbl,
-            "Estimated Context Window Usage\n\n"
-            "Approximate tokens in the active thread vs. the active model's\n"
-            "configured num_ctx (Green < 55%, Amber 55–80%, Red > 80%).",
-        )
-
-        # Row 2: Voice Controls & Settings Card
+        # Row 1: Single Slim Voice & Call Strip
         voice_card = ctk.CTkFrame(
             self._main,
             fg_color=self.CARD_BG,
@@ -1029,10 +717,10 @@ class BrainstormView(ctk.CTkFrame):
             border_width=1,
             border_color=theme.BORDER,
         )
-        voice_card.grid(row=2, column=0, sticky="ew", padx=14, pady=(0, 6))
+        voice_card.grid(row=1, column=0, sticky="ew", padx=14, pady=(0, 6))
         voice_card.grid_columnconfigure(0, weight=1)
 
-        # Optional Setup Banner
+        # Optional Setup Banner (hidden once Kokoro weights are ready)
         self._setup_banner = ctk.CTkFrame(voice_card, fg_color=theme.SURFACE, corner_radius=8)
         self._setup_lbl = ctk.CTkLabel(
             self._setup_banner,
@@ -1065,90 +753,91 @@ class BrainstormView(ctk.CTkFrame):
         self._setup_progress = ctk.CTkProgressBar(self._setup_banner, width=120, height=8, progress_color=self.GREEN)
         self._setup_progress.set(0)
 
-        # Main action row
-        main_row = ctk.CTkFrame(voice_card, fg_color="transparent")
-        main_row.grid(row=1, column=0, sticky="ew", padx=10, pady=(8, 4))
-        main_row.grid_columnconfigure(4, weight=1)
+        voice_strip = ctk.CTkFrame(voice_card, fg_color="transparent")
+        voice_strip.grid(row=1, column=0, sticky="ew", padx=10, pady=7)
+        voice_strip.grid_columnconfigure(4, weight=1)
+
+        self._call_btn = ctk.CTkButton(
+            voice_strip,
+            text="📞 Start Call",
+            width=104,
+            height=30,
+            corner_radius=8,
+            fg_color=self.GREEN,
+            hover_color=theme.GREEN_HOVER,
+            text_color="#ffffff",
+            font=ctk.CTkFont(size=11, weight="bold"),
+            command=self._toggle_voice_call,
+        )
+        self._call_btn.grid(row=0, column=0, padx=(0, 6))
+        ToolTip(
+            self._call_btn,
+            "Start / End Voice Call\n\n"
+            "Starts Hands-Free or Push-to-Talk voice mode and enables spoken replies.\n"
+            "Click End Call to return cleanly to Text Mode.",
+        )
+
+        self._mute_btn = ctk.CTkButton(
+            voice_strip,
+            text="🎤 Mic On",
+            width=88,
+            height=30,
+            corner_radius=8,
+            fg_color=theme.SURFACE,
+            hover_color=theme.SURFACE_HOVER,
+            text_color=self.TEXT_DIM,
+            font=ctk.CTkFont(size=11, weight="bold"),
+            state="disabled",
+            command=self._toggle_mic_mute,
+        )
+        self._mute_btn.grid(row=0, column=1, padx=(0, 6))
+        ToolTip(
+            self._mute_btn,
+            "Mute / Unmute Microphone (Ctrl+M)\n\n"
+            "Instantly mutes live audio capture without tearing down the call.\n"
+            "Also supports your configurable global mute hotkey.",
+        )
 
         self._talk_btn = ctk.CTkButton(
-            main_row,
-            text="🎙 Start Talking",
-            width=128,
-            height=34,
+            voice_strip,
+            text="🎙 Talk",
+            width=88,
+            height=30,
             corner_radius=8,
             fg_color=self.BLUE,
             hover_color=theme.BLUE_HOVER,
-            font=ctk.CTkFont(size=12, weight="bold"),
+            text_color="#ffffff",
+            font=ctk.CTkFont(size=11, weight="bold"),
             command=self._on_talk_clicked,
         )
-        self._talk_btn.grid(row=0, column=0, padx=(0, 6))
+        self._talk_btn.grid(row=0, column=2, padx=(0, 6))
         ToolTip(
             self._talk_btn,
-            "Talk / Stop / Interrupt\n\n"
-            "• Idle: Start recording from your microphone.\n"
-            "• Listening: Stop recording, transcribe on CPU, and send.\n"
-            "• Thinking / Speaking: Immediately cut off reply and stop.",
-        )
-
-        self._hands_free_var = ctk.BooleanVar(value=bool(config.get("brainstorm_hands_free")))
-        self._hf_switch = ctk.CTkSwitch(
-            main_row,
-            text="Hands-Free",
-            variable=self._hands_free_var,
-            font=ctk.CTkFont(size=11),
-            text_color=self.TEXT,
-            progress_color=self.GREEN,
-            width=88,
-            switch_width=28,
-            command=self._on_hands_free_toggled,
-        )
-        self._hf_switch.grid(row=0, column=1, padx=(0, 6))
-        ToolTip(
-            self._hf_switch,
-            "Hands-Free Auto-VAD Mode\n\n"
-            "Continuously monitors your mic and automatically sends\n"
-            "each phrase after a brief pause. Pauses while the AI speaks.",
-        )
-
-        self._speak_var = ctk.BooleanVar(value=True)
-        speak_sw = ctk.CTkSwitch(
-            main_row,
-            text="Speak",
-            variable=self._speak_var,
-            font=ctk.CTkFont(size=11),
-            text_color=self.TEXT,
-            progress_color=self.BLUE,
-            width=64,
-            switch_width=28,
-            command=lambda: not self._speak_var.get() and self._voice.stop_speaking(),
-        )
-        speak_sw.grid(row=0, column=2, padx=(0, 6))
-        ToolTip(
-            speak_sw,
-            "Speak Replies Aloud (Kokoro CPU TTS)\n\n"
-            "Streams assistant replies sentence-by-sentence to your speakers.\n"
-            "Skips fenced code blocks automatically. Turn off for silent text mode.",
+            "Talk / Stop / Send\n\n"
+            "• Idle: Start Push-to-Talk recording.\n"
+            "• Hearing Speech: Force-send current phrase immediately.\n"
+            "• Thinking / Speaking: Immediately stop and interrupt.",
         )
 
         self._state_pill = ctk.CTkLabel(
-            main_row,
-            text="● Idle",
+            voice_strip,
+            text="● Text Mode",
             font=ctk.CTkFont(size=10, weight="bold"),
             text_color=self.TEXT_DIM,
             fg_color=theme.SURFACE,
             corner_radius=6,
-            width=96,
-            height=24,
+            width=122,
+            height=26,
         )
-        self._state_pill.grid(row=0, column=3, padx=(0, 6))
+        self._state_pill.grid(row=0, column=3, padx=(0, 8))
         ToolTip(
             self._state_pill,
-            "Voice Pipeline Status\n\n"
-            "Shows the current stage: Idle, Listening, Transcribing\n"
-            "(CPU Whisper), Thinking (Ollama), or Speaking (CPU Kokoro).",
+            "Voice & Call Pipeline Status\n\n"
+            "Shows Text Mode, Ready (In Call), Muted, Hearing you...,\n"
+            "Transcribing..., Thinking..., or Speaking...",
         )
 
-        level_wrap = ctk.CTkFrame(main_row, fg_color="transparent")
+        level_wrap = ctk.CTkFrame(voice_strip, fg_color="transparent")
         level_wrap.grid(row=0, column=4, sticky="ew")
         level_wrap.grid_columnconfigure(1, weight=1)
         ctk.CTkLabel(level_wrap, text="Mic", font=ctk.CTkFont(size=10), text_color=self.TEXT_DIM).grid(
@@ -1166,245 +855,159 @@ class BrainstormView(ctk.CTkFrame):
         ToolTip(
             self._level_bar,
             "Live Microphone Input Level\n\n"
-            "Moves when your mic picks up audio during Push-to-Talk\n"
-            "or Hands-Free mode. Helps tune VAD sensitivity.",
+            "Moves when your mic picks up audio during a voice call\n"
+            "or Push-to-Talk. Turns amber when speech is detected.",
         )
 
-        # Compact settings row 1 (Devices + Voice + Speed)
-        cfg_row1 = ctk.CTkFrame(voice_card, fg_color="transparent")
-        cfg_row1.grid(row=2, column=0, sticky="ew", padx=10, pady=(2, 2))
+        # Row 2: Compact Context Strip (single clean line)
+        strip = ctk.CTkFrame(
+            self._main,
+            fg_color=self.CARD_BG,
+            corner_radius=9,
+            border_width=1,
+            border_color=theme.BORDER,
+        )
+        strip.grid(row=2, column=0, sticky="ew", padx=14, pady=(0, 6))
+        strip.grid_columnconfigure(1, weight=1)
 
-        self._mic_var = ctk.StringVar(value="System Default")
-        self._mic_menu = ctk.CTkOptionMenu(
-            cfg_row1,
-            variable=self._mic_var,
-            values=["System Default"],
-            width=126,
-            height=24,
-            corner_radius=6,
+        self._active_proj_badge = ctk.CTkLabel(
+            strip,
+            text="💡 General",
+            font=ctk.CTkFont(size=11, weight="bold"),
+            text_color=self.BLUE,
             fg_color=theme.SURFACE,
-            button_color=theme.SURFACE_HOVER,
-            text_color=self.TEXT,
-            font=ctk.CTkFont(size=10),
-            command=self._on_mic_changed,
-        )
-        self._mic_menu.pack(side="left", padx=(0, 4))
-        ToolTip(self._mic_menu, "Microphone Input Device\n\nChoose which microphone captures your voice (16 kHz mono).")
-
-        self._spk_var = ctk.StringVar(value="System Default")
-        self._spk_menu = ctk.CTkOptionMenu(
-            cfg_row1,
-            variable=self._spk_var,
-            values=["System Default"],
-            width=126,
-            height=24,
             corner_radius=6,
-            fg_color=theme.SURFACE,
-            button_color=theme.SURFACE_HOVER,
-            text_color=self.TEXT,
-            font=ctk.CTkFont(size=10),
-            command=self._on_spk_changed,
         )
-        self._spk_menu.pack(side="left", padx=(0, 4))
-        ToolTip(self._spk_menu, "Speaker Output Device\n\nChoose which headphones/speakers play Kokoro TTS replies.")
-
-        saved_voice = str(config.get("brainstorm_kokoro_voice") or "af_heart")
-        if saved_voice not in KOKORO_VOICES:
-            saved_voice = "af_heart"
-        self._voice_var = ctk.StringVar(value=saved_voice)
-        voice_menu = ctk.CTkOptionMenu(
-            cfg_row1,
-            variable=self._voice_var,
-            values=KOKORO_VOICES,
-            width=86,
-            height=24,
-            corner_radius=6,
-            fg_color=theme.SURFACE,
-            button_color=theme.SURFACE_HOVER,
-            text_color=self.TEXT,
-            font=ctk.CTkFont(size=10),
-            command=lambda v: config.save({"brainstorm_kokoro_voice": v}),
-        )
-        voice_menu.pack(side="left", padx=(0, 4))
+        self._active_proj_badge.grid(row=0, column=0, padx=(8, 6), pady=5)
         ToolTip(
-            voice_menu,
-            "Kokoro TTS Voice (100% CPU)\n\n"
-            "• af_ / am_: US English female / male\n"
-            "• bf_ / bm_: UK English female / male",
+            self._active_proj_badge,
+            "Active Project Scope\n\n"
+            "Displays the selected project folder (and Git branch if available).\n"
+            "Switch projects in the left navigator.",
         )
 
-        saved_speed = float(config.get("brainstorm_speed") or 1.1)
-        speed_label = f"{saved_speed:.1f}x"
-        if speed_label not in self.SPEED_VALUES:
-            speed_label = "1.1x"
-        self._speed_var = ctk.StringVar(value=speed_label)
-        speed_menu = ctk.CTkOptionMenu(
-            cfg_row1,
-            variable=self._speed_var,
-            values=self.SPEED_VALUES,
-            width=54,
-            height=24,
-            corner_radius=6,
-            fg_color=theme.SURFACE,
-            button_color=theme.SURFACE_HOVER,
+        self._active_thread_lbl = ctk.CTkLabel(
+            strip,
+            text="New Brainstorm",
+            font=ctk.CTkFont(size=11),
             text_color=self.TEXT,
-            font=ctk.CTkFont(size=10),
-            command=self._on_speed_changed,
+            anchor="w",
         )
-        speed_menu.pack(side="left", padx=(0, 4))
-        ToolTip(speed_menu, "Speech Speed\n\nAdjust how fast Kokoro speaks (1.0x is normal, 1.1x–1.2x feels brisk).")
-
-        # Help info icon summarizing CPU voice architecture
-        help_icon = create_help_icon(
-            cfg_row1,
-            "100% CPU Voice Pipeline\n\n"
-            "• STT (faster-whisper int8) and TTS (kokoro-onnx CPUExecutionProvider)\n"
-            "  run purely on your CPU so 100% of GPU VRAM stays free for Ollama.\n"
-            "• Press your Global Hotkey from VSCode/Godot to talk, send, or interrupt.\n"
-            "• Code blocks appear in the transcript but are skipped during speech.",
-            font_size=12,
-        )
-        help_icon.pack(side="right", padx=(4, 2))
-
-        # Compact settings row 2 (Whisper + Hotkey + VAD)
-        cfg_row2 = ctk.CTkFrame(voice_card, fg_color="transparent")
-        cfg_row2.grid(row=3, column=0, sticky="ew", padx=10, pady=(2, 8))
-
-        saved_stt = str(config.get("brainstorm_whisper_model") or "small.en")
-        if saved_stt not in WHISPER_MODELS:
-            saved_stt = "small.en"
-        self._whisper_model_name = saved_stt
-        self._whisper_var = ctk.StringVar(value=saved_stt)
-        stt_menu = ctk.CTkOptionMenu(
-            cfg_row2,
-            variable=self._whisper_var,
-            values=WHISPER_MODELS,
-            width=92,
-            height=24,
-            corner_radius=6,
-            fg_color=theme.SURFACE,
-            button_color=theme.SURFACE_HOVER,
-            text_color=self.TEXT,
-            font=ctk.CTkFont(size=10),
-            command=self._on_whisper_changed,
-        )
-        stt_menu.pack(side="left", padx=(0, 4))
+        self._active_thread_lbl.grid(row=0, column=1, sticky="ew", pady=5)
         ToolTip(
-            stt_menu,
-            "Whisper CPU INT8 STT Model\n\n"
-            "• base.en: Fastest (~145 MB)\n"
-            "• small.en: Best balance for tech/coding terms (~480 MB, recommended)\n"
-            "• medium.en / distil-large-v3: Higher accuracy, slower (~1.5 GB)",
+            self._active_thread_lbl,
+            "Active Conversation Thread\n\nAuto-titled from your first message; rename anytime with ✎ in the sidebar.",
         )
 
-        saved_hk = str(config.get("brainstorm_hotkey") or "Ctrl+Alt+Space")
-        if saved_hk not in self.HOTKEY_VALUES:
-            saved_hk = "Ctrl+Alt+Space"
-        self._hotkey_var = ctk.StringVar(value=saved_hk)
-        hk_menu = ctk.CTkOptionMenu(
-            cfg_row2,
-            variable=self._hotkey_var,
-            values=self.HOTKEY_VALUES,
-            width=108,
-            height=24,
-            corner_radius=6,
-            fg_color=theme.SURFACE,
-            button_color=theme.SURFACE_HOVER,
-            text_color=self.TEXT,
-            font=ctk.CTkFont(size=10),
-            command=self._on_hotkey_changed,
-        )
-        hk_menu.pack(side="left", padx=(0, 4))
-        ToolTip(
-            hk_menu,
-            "Global Push-to-Talk Hotkey (Windows)\n\n"
-            "Works even when Ollama GUI is in the background while coding.\n"
-            "Press once to talk, again to send, or during a reply to interrupt.",
-        )
-
-        self._hk_status_lbl = ctk.CTkLabel(
-            cfg_row2,
-            text="",
+        self._ctx_summary_lbl = ctk.CTkLabel(
+            strip,
+            text="No files pinned",
             font=ctk.CTkFont(size=10),
             text_color=self.TEXT_DIM,
         )
-        self._hk_status_lbl.pack(side="left", padx=(0, 4))
-        ToolTip(self._hk_status_lbl, "Global Hotkey Status\n\nGreen means the hotkey is registered system-wide with Windows.")
+        self._ctx_summary_lbl.grid(row=0, column=2, padx=(4, 6), pady=5)
+        ToolTip(
+            self._ctx_summary_lbl,
+            "Pinned Context Summary\n\n"
+            "Number of project files and total characters injected into\n"
+            "the system prompt for this thread.",
+        )
 
-        self._barge_in_var = ctk.BooleanVar(value=bool(config.get("brainstorm_barge_in")))
-        self._barge_in_sw = ctk.CTkSwitch(
-            cfg_row2,
-            text="Barge-In",
-            variable=self._barge_in_var,
-            font=ctk.CTkFont(size=10),
+        ctx_actions = ctk.CTkFrame(strip, fg_color="transparent")
+        ctx_actions.grid(row=0, column=3, padx=(0, 8), pady=4, sticky="e")
+
+        self._plan_mode_var = ctk.BooleanVar(value=self._plan_mode_enabled)
+        self._plan_sw = ctk.CTkSwitch(
+            ctx_actions,
+            text="📋 Plan",
+            variable=self._plan_mode_var,
+            font=ctk.CTkFont(size=10, weight="bold"),
             text_color=self.TEXT,
-            progress_color=self.AMBER,
-            width=72,
+            progress_color=self.BLUE,
+            width=62,
             switch_width=28,
             switch_height=16,
-            command=self._on_barge_in_toggled,
+            command=self._on_plan_mode_toggled,
         )
-        self._barge_in_sw.pack(side="left", padx=(2, 4))
+        self._plan_sw.pack(side="left", padx=(0, 6))
         ToolTip(
-            self._barge_in_sw,
-            "Automatic Voice Barge-In\n\n"
-            "Keep talking while the AI is thinking or speaking to automatically\n"
-            "interrupt it and capture your new sentence.\n"
-            "Best with headphones; turn off if loud speakers echo into your mic.",
+            self._plan_sw,
+            "Plan Mode (Read-Only)\n\n"
+            "Restricts tools to read-only research and asks the model for\n"
+            "a step-by-step plan in the Inspector before making changes.",
         )
 
-        self._vad_lbl = ctk.CTkLabel(
-            cfg_row2,
-            text=f"VAD {self._vad_prob:.2f}",
-            font=ctk.CTkFont(size=10),
-            text_color=self.TEXT_DIM,
+        self._ctx_meter_lbl = ctk.CTkLabel(
+            ctx_actions,
+            text="~0 / 8k · 0%",
+            font=ctk.CTkFont(size=10, weight="bold"),
+            text_color=self.GREEN,
         )
-        self._vad_lbl.pack(side="right", padx=(0, 2))
-        self._vad_slider = ctk.CTkSlider(
-            cfg_row2,
-            from_=0.20,
-            to=0.85,
-            number_of_steps=13,
-            width=74,
-            height=14,
-            command=self._on_vad_slider_changed,
+        self._ctx_meter_lbl.pack(side="left", padx=(0, 4))
+        ToolTip(
+            self._ctx_meter_lbl,
+            "Estimated Context Window Usage\n\n"
+            "Approximate tokens in the active thread vs. the active model's\n"
+            "configured num_ctx (Green < 55%, Amber 55–80%, Red > 80%).",
         )
-        self._vad_slider.set(self._vad_prob)
-        self._vad_slider.pack(side="right", padx=(0, 4))
-        vad_tip = (
-            "Silero AI Voice Detection Sensitivity\n\n"
-            "• 0.20: Ultra-sensitive (great for quiet USB mics).\n"
-            "• 0.45: Balanced default (works across most mics).\n"
-            "• 0.85: Strict (ignores background noise or TV).\n"
-            "Mic bar turns amber when voice is locked on."
-        )
-        ToolTip(self._vad_lbl, vad_tip)
-        ToolTip(self._vad_slider, vad_tip)
 
-        pause_values = ["0.6s", "0.9s", "1.2s", "1.6s"]
-        pause_label = f"{self._silence_sec:.1f}s"
-        if pause_label not in pause_values:
-            pause_label = "0.9s"
-        self._pause_var = ctk.StringVar(value=pause_label)
-        pause_menu = ctk.CTkOptionMenu(
-            cfg_row2,
-            variable=self._pause_var,
-            values=pause_values,
-            width=54,
-            height=22,
+        self._compact_btn = ctk.CTkButton(
+            ctx_actions,
+            text="🗜",
+            width=26,
+            height=24,
             corner_radius=6,
             fg_color=theme.SURFACE,
-            button_color=theme.SURFACE_HOVER,
+            hover_color=theme.SURFACE_HOVER,
+            text_color=self.TEXT,
+            font=ctk.CTkFont(size=11),
+            command=self._compact_now,
+        )
+        self._compact_btn.pack(side="left", padx=(0, 4))
+        ToolTip(
+            self._compact_btn,
+            "Compact Thread Now\n\n"
+            "Summarizes older turns into a concise handoff while keeping\n"
+            "the most recent 6 messages intact.",
+        )
+
+        self._undo_btn = ctk.CTkButton(
+            ctx_actions,
+            text="↩ Undo",
+            width=54,
+            height=24,
+            corner_radius=6,
+            fg_color=theme.SURFACE,
+            hover_color=theme.SURFACE_HOVER,
             text_color=self.TEXT,
             font=ctk.CTkFont(size=10),
-            command=self._on_pause_changed,
+            state="disabled",
+            command=self._on_undo_clicked,
         )
-        pause_menu.pack(side="right", padx=(0, 4))
+        self._undo_btn.pack(side="left")
         ToolTip(
-            pause_menu,
-            "End-of-Speech Pause Delay\n\n"
-            "How long of a pause sends your spoken phrase to Whisper.\n"
-            "Shorter feels snappier; longer gives more thinking time mid-sentence.",
+            self._undo_btn,
+            "Undo Last File Change\n\n"
+            "Reverts the most recent file creation or edit made by Brainstorm tools.",
+        )
+
+        self._continue_btn = ctk.CTkButton(
+            ctx_actions,
+            text="▶ Continue",
+            width=82,
+            height=24,
+            corner_radius=6,
+            fg_color=self.GREEN,
+            hover_color=theme.GREEN_HOVER,
+            text_color="#ffffff",
+            font=ctk.CTkFont(size=10, weight="bold"),
+            command=self._continue_interrupted,
+        )
+        ToolTip(
+            self._continue_btn,
+            "Continue Interrupted Reply\n\n"
+            "Resumes delivering the remaining unspoken part of the last\n"
+            "interrupted response without making another LLM call.",
         )
 
         # Row 3: Inline Search Bar (hidden until Ctrl+F / 🔍)
@@ -1497,10 +1100,27 @@ class BrainstormView(ctk.CTkFrame):
         )
         self._transcript.grid(row=4, column=0, sticky="nsew", padx=14, pady=(0, 6))
 
-        # Row 5: Hybrid Text Input
+        # Row 5: Hybrid Text & Image Composer
         input_row = ctk.CTkFrame(self._main, fg_color="transparent")
         input_row.grid(row=5, column=0, sticky="ew", padx=14, pady=(0, 12))
         input_row.grid_columnconfigure(0, weight=1)
+
+        # Attachment chip strip (shown above input when _pending_images is non-empty)
+        self._attach_chip_frame = ctk.CTkFrame(input_row, fg_color="transparent")
+        self._shot_badge = ctk.CTkButton(
+            self._attach_chip_frame,
+            text="🖼 1 image ✕",
+            width=98,
+            height=22,
+            corner_radius=6,
+            fg_color=self.BLUE,
+            hover_color=theme.BLUE_HOVER,
+            text_color="#ffffff",
+            font=ctk.CTkFont(size=10, weight="bold"),
+            command=self._clear_pending_screenshot,
+        )
+        self._shot_badge.pack(side="left")
+        ToolTip(self._shot_badge, "Pending Image Attachments\n\nClick to remove all attached images before sending.")
 
         self._input_box = ctk.CTkTextbox(
             input_row,
@@ -1513,20 +1133,68 @@ class BrainstormView(ctk.CTkFrame):
             font=ctk.CTkFont(size=12),
             wrap="word",
         )
-        self._input_box.grid(row=0, column=0, sticky="ew", padx=(0, 6))
+        self._input_box.grid(row=1, column=0, sticky="ew", padx=(0, 6))
         self._input_box.bind("<Return>", self._on_enter_pressed)
+        self._input_box.bind("<Control-v>", self._on_paste_clipboard)
+        self._input_box.bind("<Control-V>", self._on_paste_clipboard)
+        self._input_box._textbox.bind("<Control-v>", self._on_paste_clipboard)
+        self._input_box._textbox.bind("<Control-V>", self._on_paste_clipboard)
         ToolTip(
             self._input_box,
-            "Hybrid Text Input\n\n"
-            "Type or paste code/errors mid-conversation.\n"
+            "Hybrid Text & Image Composer\n\n"
+            "Type prompts or paste screenshots/images directly with Ctrl+V.\n"
             "Press Enter to send, Shift+Enter for a newline.",
+        )
+
+        self._screen_btn = ctk.CTkButton(
+            input_row,
+            text="📷",
+            width=36,
+            height=50,
+            corner_radius=8,
+            fg_color=theme.SURFACE,
+            hover_color=theme.SURFACE_HOVER,
+            border_width=1,
+            border_color=theme.BORDER,
+            text_color=self.TEXT,
+            font=ctk.CTkFont(size=14),
+            command=self._capture_screenshot,
+        )
+        self._screen_btn.grid(row=1, column=1, padx=(0, 4))
+        ToolTip(
+            self._screen_btn,
+            "Attach Screen Snapshot (Vision)\n\n"
+            "Captures your screen (max 1280px PNG) and attaches it to\n"
+            "your next turn for vision-capable models like Gemma 4.",
+        )
+
+        self._attach_btn = ctk.CTkButton(
+            input_row,
+            text="📎",
+            width=36,
+            height=50,
+            corner_radius=8,
+            fg_color=theme.SURFACE,
+            hover_color=theme.SURFACE_HOVER,
+            border_width=1,
+            border_color=theme.BORDER,
+            text_color=self.TEXT,
+            font=ctk.CTkFont(size=14),
+            command=self._attach_image_file,
+        )
+        self._attach_btn.grid(row=1, column=2, padx=(0, 4))
+        ToolTip(
+            self._attach_btn,
+            "Attach Image File(s)\n\n"
+            "Browse for one or more images (PNG, JPEG, WebP) to attach\n"
+            "to your next turn.",
         )
 
         perm_label, perm_color = format_permission_pill(self._permission_mode)
         self._perm_btn = ctk.CTkButton(
             input_row,
             text=perm_label,
-            width=126,
+            width=104,
             height=50,
             corner_radius=8,
             fg_color=theme.SURFACE,
@@ -1537,7 +1205,7 @@ class BrainstormView(ctk.CTkFrame):
             font=ctk.CTkFont(size=11, weight="bold"),
             command=self._open_permissions_popover,
         )
-        self._perm_btn.grid(row=0, column=1, padx=(0, 6))
+        self._perm_btn.grid(row=1, column=3, padx=(0, 6))
         ToolTip(
             self._perm_btn,
             "Local Permissions (session override)\n\n"
@@ -1557,7 +1225,7 @@ class BrainstormView(ctk.CTkFrame):
             font=ctk.CTkFont(size=12, weight="bold"),
             command=self._send_text_input,
         )
-        self._send_btn.grid(row=0, column=2)
+        self._send_btn.grid(row=1, column=4)
         ToolTip(self._send_btn, "Send Text Message\n\nSends your typed prompt using the active project context and thread.")
 
         for w in (
@@ -1571,11 +1239,23 @@ class BrainstormView(ctk.CTkFrame):
             self._input_box._textbox,
         ):
             w.bind("<Control-f>", lambda _e: self._open_search_bar())
+            w.bind("<Control-m>", self._on_mute_key)
+            w.bind("<Control-M>", self._on_mute_key)
         top_win = self.winfo_toplevel()
         if top_win is not None:
             top_win.bind(
                 "<Control-f>",
                 lambda _e: self._open_search_bar() if self.winfo_exists() and self.winfo_ismapped() else None,
+                add="+",
+            )
+            top_win.bind(
+                "<Control-m>",
+                lambda e: self._on_mute_key(e) if self.winfo_exists() and self.winfo_ismapped() else None,
+                add="+",
+            )
+            top_win.bind(
+                "<Control-M>",
+                lambda e: self._on_mute_key(e) if self.winfo_exists() and self.winfo_ismapped() else None,
                 add="+",
             )
 
@@ -2343,7 +2023,7 @@ class BrainstormView(ctk.CTkFrame):
             return
 
         self._compacting = True
-        self._compact_btn.configure(text="Compacting...", state="disabled")
+        self._compact_btn.configure(text="⏳", state="disabled")
         thread_id = self._active_thread.id
         msgs = list(self._active_thread.messages)
 
@@ -2357,7 +2037,7 @@ class BrainstormView(ctk.CTkFrame):
         def _done(res: dict[str, Any]) -> None:
             def _apply() -> None:
                 self._compacting = False
-                self._compact_btn.configure(text="🗜 Compact", state="normal")
+                self._compact_btn.configure(text="🗜", state="normal")
                 summary_text = str((res or {}).get("content") or "").strip()
                 if not summary_text:
                     self._append_text("⚠ Compaction returned an empty summary.\n\n", "error")
@@ -2378,7 +2058,7 @@ class BrainstormView(ctk.CTkFrame):
 
             def _apply() -> None:
                 self._compacting = False
-                self._compact_btn.configure(text="🗜 Compact", state="normal")
+                self._compact_btn.configure(text="🗜", state="normal")
                 self._append_text(f"⚠ Compaction failed: {err_msg}\n\n", "error")
 
             self._post_ui(_apply)
@@ -2453,8 +2133,8 @@ class BrainstormView(ctk.CTkFrame):
 
         if not self._active_thread or not self._active_thread.messages:
             self._append_text(
-                "Ready to brainstorm! Pick a project & pin files on the left, then press "
-                "Start Talking or your global hotkey (Ctrl+Alt+Space) from VSCode/Godot.\n\n",
+                "Ready to brainstorm in Text Mode! Pick a project & pin files on the left, "
+                "or click 📞 Start Call to talk hands-free (⚙ Settings for voice & agent config).\n\n",
                 "dim",
             )
             self._update_context_labels()
@@ -2545,8 +2225,10 @@ class BrainstormView(ctk.CTkFrame):
         self._input_dev_map = {label: idx for idx, label in inputs}
         self._output_dev_map = {label: idx for idx, label in outputs}
 
-        self._mic_menu.configure(values=[label for _, label in inputs])
-        self._spk_menu.configure(values=[label for _, label in outputs])
+        if hasattr(self, "_mic_menu"):
+            self._mic_menu.configure(values=[label for _, label in inputs])
+        if hasattr(self, "_spk_menu"):
+            self._spk_menu.configure(values=[label for _, label in outputs])
 
         saved_in = str(config.get("brainstorm_input_device") or "System Default")
         saved_out = str(config.get("brainstorm_output_device") or "System Default")
@@ -2560,13 +2242,15 @@ class BrainstormView(ctk.CTkFrame):
 
     def _on_mic_changed(self, value: str) -> None:
         config.save({"brainstorm_input_device": value})
-        if self._hands_free_var.get():
+        if self._in_call and self._hands_free_var.get():
             self._stop_hands_free()
             self._start_hands_free()
 
     def _on_whisper_changed(self, value: str) -> None:
         self._whisper_model_name = value
         config.save({"brainstorm_whisper_model": value})
+        if self._in_call and self._deps_ok:
+            self._voice.prewarm_models(value)
 
     def _on_speed_changed(self, value: str) -> None:
         try:
@@ -2595,6 +2279,17 @@ class BrainstormView(ctk.CTkFrame):
         self._voice.set_barge_in_enabled(enabled)
         config.save({"brainstorm_barge_in": enabled})
 
+    def _on_speak_toggled(self, enabled: bool) -> None:
+        self._speak_var.set(bool(enabled))
+        if not enabled:
+            self._voice.stop_speaking()
+
+    def _on_voice_sync_toggled(self, enabled: bool) -> None:
+        val = bool(enabled)
+        self._voice_sync_var.set(val)
+        self._voice_sync_enabled = val
+        config.save({"brainstorm_voice_sync": val})
+
     def _on_hotkey_changed(self, value: str) -> None:
         config.save({"brainstorm_hotkey": value})
         self._register_hotkey()
@@ -2602,10 +2297,28 @@ class BrainstormView(ctk.CTkFrame):
     def _register_hotkey(self) -> None:
         spec = self._hotkey_var.get()
         ok, msg = self._hotkey.start(spec, self._on_global_hotkey)
-        if ok:
-            self._hk_status_lbl.configure(text="● Active", text_color=self.GREEN)
-        else:
-            self._hk_status_lbl.configure(text=msg if spec != "Disabled" else "", text_color=self.TEXT_DIM)
+        self._hk_status = "● Active" if ok else (msg if spec != "Disabled" else "")
+        if hasattr(self, "_hk_status_lbl"):
+            if ok:
+                self._hk_status_lbl.configure(text="● Active", text_color=self.GREEN)
+            else:
+                self._hk_status_lbl.configure(text=self._hk_status, text_color=self.TEXT_DIM)
+
+    def _on_mute_hotkey_changed(self, value: str) -> None:
+        config.save({"brainstorm_mute_hotkey": value})
+        self._register_mute_hotkey()
+
+    def _register_mute_hotkey(self) -> None:
+        spec = self._mute_hotkey_var.get()
+        ok, msg = self._mute_hotkey.start(spec, self._on_global_mute_hotkey)
+        self._mute_hk_status = "● Active" if ok else (msg if spec != "Disabled" else "")
+
+    def _on_global_mute_hotkey(self) -> None:
+        self._post_ui(self._toggle_mic_mute)
+
+    def _on_mute_key(self, _event=None) -> str:
+        self._toggle_mic_mute()
+        return "break"
 
     def _on_global_hotkey(self) -> None:
         self._post_ui(self._handle_hotkey_on_ui)
@@ -2623,6 +2336,73 @@ class BrainstormView(ctk.CTkFrame):
             self._stop_ptt_and_send()
         elif not self._transcribing:
             self._start_ptt_recording()
+
+    def _open_studio_settings(self) -> None:
+        self._refresh_audio_devices()
+        state: dict[str, Any] = {
+            "hands_free": bool(self._hands_free_var.get()),
+            "speak": bool(self._speak_var.get()),
+            "voice_sync": bool(self._voice_sync_enabled),
+            "barge_in": bool(self._barge_in_var.get()),
+            "chimes": bool(self._chimes_enabled),
+            "mic": self._mic_var.get(),
+            "mic_values": list(self._input_dev_map.keys()),
+            "spk": self._spk_var.get(),
+            "spk_values": list(self._output_dev_map.keys()),
+            "voice": self._voice_var.get(),
+            "voice_values": list(KOKORO_VOICES),
+            "speed": self._speed_var.get(),
+            "speed_values": list(self.SPEED_VALUES),
+            "whisper": self._whisper_var.get(),
+            "whisper_values": list(WHISPER_MODELS),
+            "pause": self._pause_var.get(),
+            "pause_values": ["0.6s", "0.9s", "1.2s", "1.6s"],
+            "vad_prob": float(self._vad_prob),
+            "hotkey": self._hotkey_var.get(),
+            "hotkey_values": list(self.HOTKEY_VALUES),
+            "hotkey_status": self._hk_status,
+            "mute_hotkey": self._mute_hotkey_var.get(),
+            "mute_hotkey_values": ["Ctrl+Alt+M", "Ctrl+Shift+M", "Alt+F10", "Disabled"],
+            "mute_hotkey_status": self._mute_hk_status,
+            "tools": bool(self._tools_var.get()),
+            "effort": self._effort_var.get(),
+            "effort_values": list(self.EFFORT_VALUES),
+            "planner": self._planner_var.get(),
+            "planner_values": list(self._planner_values),
+            "kokoro_ready": bool(self._voice.is_kokoro_ready()),
+        }
+        if not self._deps_ok:
+            state["kokoro_status"] = (
+                f"Optional voice packages missing: {', '.join(self._missing_deps)}"
+            )
+        callbacks: dict[str, Any] = {
+            "on_hands_free": lambda val: (self._hands_free_var.set(bool(val)), self._on_hands_free_toggled()),
+            "on_speak": self._on_speak_toggled,
+            "on_voice_sync": self._on_voice_sync_toggled,
+            "on_barge_in": lambda val: (self._barge_in_var.set(bool(val)), self._on_barge_in_toggled()),
+            "on_chimes": lambda val: (self._chimes_var.set(bool(val)), self._on_chimes_toggled()),
+            "on_mic": lambda val: (self._mic_var.set(val), self._on_mic_changed(val)),
+            "on_spk": lambda val: (self._spk_var.set(val), self._on_spk_changed(val)),
+            "on_voice": lambda val: (self._voice_var.set(val), config.save({"brainstorm_kokoro_voice": val})),
+            "on_speed": lambda val: (self._speed_var.set(val), self._on_speed_changed(val)),
+            "on_whisper": lambda val: (self._whisper_var.set(val), self._on_whisper_changed(val)),
+            "on_vad": self._on_vad_slider_changed,
+            "on_pause": lambda val: (self._pause_var.set(val), self._on_pause_changed(val)),
+            "on_hotkey": lambda val: (self._hotkey_var.set(val), self._on_hotkey_changed(val)),
+            "on_mute_hotkey": lambda val: (self._mute_hotkey_var.set(val), self._on_mute_hotkey_changed(val)),
+            "on_tools": lambda val: (self._tools_var.set(bool(val)), self._on_tools_toggled()),
+            "on_effort": lambda val: (self._effort_var.set(val), config.save({"brainstorm_effort": val})),
+            "on_planner": lambda val: (self._planner_var.set(val), self._on_planner_changed(val)),
+            "on_open_skills": self._open_skills_dialog,
+            "on_open_mcp": self._open_mcp_dialog,
+            "on_open_memory": self._open_memory_dialog,
+            "on_generate_spec": self._generate_spec_doc,
+            "on_copy_notes": self._copy_notes,
+            "on_export_notes": self._export_notes,
+            "on_clear_thread": self._clear_session,
+            "on_download_models": self._download_voice_models,
+        }
+        BrainstormSettingsDialog(self, state, callbacks)
 
     # ------------------------------------------------------------------
     # Model Selection & Status Updates
@@ -2670,13 +2450,14 @@ class BrainstormView(ctk.CTkFrame):
                 fav_pick = m.name
 
         self._model_dropdown.configure(values=display_list)
+        self._planner_values = ["Same as Active", *display_list]
         if hasattr(self, "_planner_menu"):
-            self._planner_menu.configure(values=["Same as Active", *display_list])
-            saved_planner = str(config.get("brainstorm_planner_model") or "")
-            if saved_planner and saved_planner in self._model_to_display:
-                self._planner_var.set(self._model_to_display[saved_planner])
-            else:
-                self._planner_var.set("Same as Active")
+            self._planner_menu.configure(values=self._planner_values)
+        saved_planner = str(config.get("brainstorm_planner_model") or "")
+        if saved_planner and saved_planner in self._model_to_display:
+            self._planner_var.set(self._model_to_display[saved_planner])
+        else:
+            self._planner_var.set("Same as Active")
 
         chosen = ""
         for candidate in (current_model, thread_model, saved_model, running_pick, gemma_pick, fav_pick, models[0].name):
@@ -2739,25 +2520,132 @@ class BrainstormView(ctk.CTkFrame):
             bar_color = self.AMBER if (self._hf_hearing_speech or self._voice.is_recording) else self.GREEN
             self._level_bar.configure(progress_color=bar_color)
         if self._generating or self._voice.is_speaking or self._voice.is_speech_session_active:
-            self._talk_btn.configure(text="⏹ Interrupt", fg_color=self.RED, hover_color=theme.RED_HOVER)
+            self._talk_btn.configure(text="⏹ Stop", fg_color=self.RED, hover_color=theme.RED_HOVER)
         elif self._transcribing:
-            self._talk_btn.configure(text="Transcribing...", fg_color=theme.SURFACE, hover_color=theme.SURFACE_HOVER)
+            self._talk_btn.configure(text="STT...", fg_color=theme.SURFACE, hover_color=theme.SURFACE_HOVER)
         elif self._voice.is_recording:
-            self._talk_btn.configure(text="⏹ Stop & Send", fg_color=self.AMBER, hover_color="#d97706")
-        elif self._hands_free_var.get():
-            if self._hf_hearing_speech:
-                self._talk_btn.configure(text="➤ Send Now", fg_color=self.AMBER, hover_color="#d97706")
-            else:
-                self._talk_btn.configure(text="👂 Hands-Free Active", fg_color="#065f46", hover_color="#047857")
+            self._talk_btn.configure(text="⏹ Stop", fg_color=self.AMBER, hover_color="#d97706")
+        elif self._in_call and self._hands_free_var.get() and self._hf_hearing_speech:
+            self._talk_btn.configure(text="➤ Send", fg_color=self.AMBER, hover_color="#d97706")
         else:
-            self._talk_btn.configure(text="🎙 Start Talking", fg_color=self.BLUE, hover_color=theme.BLUE_HOVER)
+            self._talk_btn.configure(text="🎙 Talk", fg_color=self.BLUE, hover_color=theme.BLUE_HOVER)
 
     def _restore_idle_state(self) -> None:
         self._hf_hearing_speech = False
-        if self._hands_free_var.get():
-            self._set_state_ui("Ready (Just talk)", self.GREEN)
+        if not self._in_call:
+            self._set_state_ui("Text Mode", self.TEXT_DIM)
+        elif self._muted:
+            self._set_state_ui("Muted", self.RED)
+        elif self._hands_free_var.get():
+            self._set_state_ui("Ready (In Call)", self.GREEN)
         else:
-            self._set_state_ui("Idle", self.TEXT_DIM)
+            self._set_state_ui("Ready (In Call)", self.BLUE)
+
+    def _toggle_voice_call(self) -> None:
+        if self._in_call:
+            self._end_voice_call()
+        else:
+            self._start_voice_call()
+
+    def _start_voice_call(self) -> None:
+        if not self._deps_ok:
+            missing = ", ".join(self._missing_deps)
+            self._append_text(
+                f"❌ Voice dependencies missing ({missing}). Install with: pip install sounddevice numpy faster-whisper kokoro-onnx\n",
+                "error",
+            )
+            return
+        self._in_call = True
+        self._muted = False
+        self._voice.set_muted(False)
+        self._speak_var.set(True)
+        if hasattr(self, "_call_btn") and self._call_btn.winfo_exists():
+            self._call_btn.configure(
+                text="📵 End Call",
+                fg_color=self.RED,
+                hover_color=theme.RED_HOVER,
+                text_color="#ffffff",
+            )
+        if hasattr(self, "_mute_btn") and self._mute_btn.winfo_exists():
+            self._mute_btn.configure(
+                state="normal",
+                text="🎤 Mic On",
+                fg_color=self.GREEN,
+                hover_color=theme.GREEN_HOVER,
+                text_color="#ffffff",
+            )
+        if self._hands_free_var.get() and not self._voice.is_hands_free and not self._voice.is_recording:
+            self._start_hands_free()
+        play_chime("listen", self._out_dev_idx, self._chimes_enabled)
+        self._restore_idle_state()
+
+    def _end_voice_call(self) -> None:
+        self._in_call = False
+        self._stop_hands_free()
+        if self._voice.is_recording:
+            try:
+                self._voice.stop_recording()
+            except Exception:
+                pass
+        self._voice.stop_speaking()
+        self._muted = False
+        self._voice.set_muted(False)
+        if hasattr(self, "_call_btn") and self._call_btn.winfo_exists():
+            self._call_btn.configure(
+                text="📞 Start Call",
+                fg_color=self.GREEN,
+                hover_color=theme.GREEN_HOVER,
+                text_color="#ffffff",
+            )
+        if hasattr(self, "_mute_btn") and self._mute_btn.winfo_exists():
+            self._mute_btn.configure(
+                state="disabled",
+                text="🎤 Mic On",
+                fg_color=theme.SURFACE,
+                hover_color=theme.SURFACE_HOVER,
+                text_color=self.TEXT_DIM,
+            )
+        self._restore_idle_state()
+
+    def _toggle_mic_mute(self) -> None:
+        if not self._in_call:
+            return
+        self._muted = not self._muted
+        self._voice.set_muted(self._muted)
+        if self._muted:
+            self._hf_hearing_speech = False
+            if hasattr(self, "_level_bar") and self._level_bar.winfo_exists():
+                self._level_bar.set(0.0)
+                self._level_bar.configure(progress_color=self.GREEN)
+            if hasattr(self, "_mute_btn") and self._mute_btn.winfo_exists():
+                self._mute_btn.configure(
+                    text="🔇 Muted",
+                    fg_color=self.RED,
+                    hover_color=theme.RED_HOVER,
+                    text_color="#ffffff",
+                )
+            if (
+                not self._generating
+                and not self._transcribing
+                and not self._voice.is_speaking
+                and not self._voice.is_speech_session_active
+            ):
+                self._set_state_ui("Muted", self.RED)
+        else:
+            if hasattr(self, "_mute_btn") and self._mute_btn.winfo_exists():
+                self._mute_btn.configure(
+                    text="🎤 Mic On",
+                    fg_color=self.GREEN,
+                    hover_color=theme.GREEN_HOVER,
+                    text_color="#ffffff",
+                )
+            if (
+                not self._generating
+                and not self._transcribing
+                and not self._voice.is_speaking
+                and not self._voice.is_speech_session_active
+            ):
+                self._restore_idle_state()
 
     def _on_level(self, level: float) -> None:
         self._post_ui(lambda lv=level: self._level_bar.set(lv))
@@ -2774,13 +2662,11 @@ class BrainstormView(ctk.CTkFrame):
         if self._voice.is_recording:
             self._stop_ptt_and_send()
             return
-        if self._hands_free_var.get():
+        if self._in_call and self._hands_free_var.get():
             if self._hf_hearing_speech:
                 self._voice.force_send_hands_free()
             else:
-                # Quick toggle off to mute Hands-Free mic
-                self._hands_free_var.set(False)
-                self._on_hands_free_toggled()
+                self._toggle_mic_mute()
             return
         self._start_ptt_recording()
 
@@ -2826,20 +2712,17 @@ class BrainstormView(ctk.CTkFrame):
         run_in_thread(_work, on_success=_done, on_error=_err)
 
     def on_activated(self) -> None:
-        """Auto-start Hands-Free listening when the user opens Brainstorm."""
-        if (
-            self._hands_free_var.get()
-            and self._deps_ok
-            and not self._voice.is_hands_free
-            and not self._voice.is_recording
-        ):
-            self._start_hands_free()
+        """Background-prewarm voice weights on tab open without grabbing the microphone."""
+        if self._deps_ok:
+            self._voice.prewarm_models(self._whisper_model_name)
 
     def _on_hands_free_toggled(self) -> None:
         enabled = bool(self._hands_free_var.get())
         config.save({"brainstorm_hands_free": enabled})
         if not self._deps_ok:
             self._hands_free_var.set(False)
+            return
+        if not self._in_call:
             return
         if enabled:
             self._start_hands_free()
@@ -2890,13 +2773,13 @@ class BrainstormView(ctk.CTkFrame):
                 self._silence_sec,
                 bool(self._barge_in_var.get()),
             )
-            self._set_state_ui("Ready (Just talk)", self.GREEN)
+            self._set_state_ui("Ready (In Call)", self.GREEN)
         except Exception as exc:
             logger.exception("UI Hands-Free failed to start")
             self._hands_free_var.set(False)
             self._hf_hearing_speech = False
             self._append_text(f"❌ Hands-free mic error: {exc}\n", "error")
-            self._set_state_ui("Idle", self.TEXT_DIM)
+            self._restore_idle_state()
 
     def _handle_barge_in_ui(self) -> None:
         if not self.winfo_exists():
@@ -2912,7 +2795,7 @@ class BrainstormView(ctk.CTkFrame):
         self._level_bar.set(0.0)
         self._level_bar.configure(progress_color=self.GREEN)
         if not self._generating and not self._transcribing and not self._voice.is_speaking:
-            self._set_state_ui("Idle", self.TEXT_DIM)
+            self._restore_idle_state()
 
     def _on_hands_free_utterance(self, audio_np: Any) -> None:
         logger = get_voice_logger()
@@ -3310,6 +3193,92 @@ class BrainstormView(ctk.CTkFrame):
     def _open_mcp_dialog(self) -> None:
         MCPManagerDialog(self, self._mcp)
 
+    @staticmethod
+    def _encode_image_pil(img: Any) -> str:
+        """Resize image (max 1280px), normalize mode safely, and return PNG base64."""
+        work = img.copy()
+        work.thumbnail((1280, 1280))
+        if work.mode not in ("RGB", "RGBA"):
+            has_alpha = "A" in work.mode or "transparency" in getattr(work, "info", {})
+            work = work.convert("RGBA" if has_alpha else "RGB")
+        buf = io.BytesIO()
+        work.save(buf, format="PNG")
+        return base64.b64encode(buf.getvalue()).decode("ascii")
+
+    def _add_pending_images(self, b64_list: list[str]) -> None:
+        clean = [b for b in b64_list if isinstance(b, str) and b]
+        if not clean:
+            return
+        self._pending_images.extend(clean)
+        self._pending_image_b64 = self._pending_images[0]
+        count = len(self._pending_images)
+        label = f"🖼 {count} image{'s' if count != 1 else ''} ✕"
+        if hasattr(self, "_shot_badge") and self._shot_badge.winfo_exists():
+            self._shot_badge.configure(text=label)
+        if hasattr(self, "_attach_chip_frame") and self._attach_chip_frame.winfo_exists():
+            self._attach_chip_frame.grid(row=0, column=0, columnspan=5, sticky="w", pady=(0, 4))
+
+    def _on_paste_clipboard(self, _event=None) -> str | None:
+        try:
+            from PIL import Image, ImageGrab
+        except Exception:
+            return None
+        try:
+            clip = ImageGrab.grabclipboard()
+        except Exception:
+            return None
+        if isinstance(clip, Image.Image):
+            try:
+                b64 = self._encode_image_pil(clip)
+            except Exception:
+                return None
+            self._add_pending_images([b64])
+            self._append_text("🖼 Pasted image from clipboard.\n\n", "dim")
+            return "break"
+        if isinstance(clip, (list, tuple)):
+            img_exts = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif"}
+            encoded: list[str] = []
+            for item in clip:
+                p = Path(str(item))
+                if p.is_file() and p.suffix.lower() in img_exts:
+                    try:
+                        with Image.open(p) as im:
+                            encoded.append(self._encode_image_pil(im))
+                    except Exception:
+                        pass
+            if encoded:
+                self._add_pending_images(encoded)
+                self._append_text(f"🖼 Pasted {len(encoded)} image(s) from clipboard.\n\n", "dim")
+                return "break"
+        return None
+
+    def _attach_image_file(self) -> None:
+        try:
+            from PIL import Image
+        except Exception as exc:
+            self._append_text(f"⚠ Image attachment unavailable (Pillow missing): {exc}\n\n", "error")
+            return
+        paths = filedialog.askopenfilenames(
+            parent=self,
+            title="Attach Image(s)",
+            filetypes=[
+                ("Image files", "*.png *.jpg *.jpeg *.webp *.bmp *.gif"),
+                ("All files", "*.*"),
+            ],
+        )
+        if not paths:
+            return
+        encoded: list[str] = []
+        for fp in paths:
+            try:
+                with Image.open(fp) as im:
+                    encoded.append(self._encode_image_pil(im))
+            except Exception as exc:
+                self._append_text(f"⚠ Could not load image '{Path(fp).name}': {exc}\n\n", "error")
+        if encoded:
+            self._add_pending_images(encoded)
+            self._append_text(f"📎 Attached {len(encoded)} image(s) for your next turn.\n\n", "dim")
+
     def _capture_screenshot(self) -> None:
         try:
             from PIL import ImageGrab
@@ -3318,22 +3287,19 @@ class BrainstormView(ctk.CTkFrame):
             return
         try:
             img = ImageGrab.grab()
-            img.thumbnail((1280, 1280))
-            buf = io.BytesIO()
-            img.save(buf, format="PNG")
-            self._pending_image_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+            b64 = self._encode_image_pil(img)
         except Exception as exc:
             self._append_text(f"⚠ Screenshot capture failed: {exc}\n\n", "error")
             return
 
-        if self._shot_badge.winfo_manager() == "":
-            self._shot_badge.pack(side="left", padx=(0, 6), after=self._screen_btn)
+        self._add_pending_images([b64])
         self._append_text("📷 Attached screen snapshot for your next turn.\n\n", "dim")
 
     def _clear_pending_screenshot(self) -> None:
+        self._pending_images = []
         self._pending_image_b64 = None
-        if hasattr(self, "_shot_badge") and self._shot_badge.winfo_exists():
-            self._shot_badge.pack_forget()
+        if hasattr(self, "_attach_chip_frame") and self._attach_chip_frame.winfo_exists():
+            self._attach_chip_frame.grid_forget()
 
     def _refresh_undo_button(self) -> None:
         undo_btn = getattr(self, "_undo_btn", None)
@@ -3482,8 +3448,10 @@ class BrainstormView(ctk.CTkFrame):
         user_text: str,
         tools_enabled: bool = False,
         image_b64: str | None = None,
+        images: list[str] | None = None,
     ) -> list[dict[str, Any]]:
-        sys_parts = [BRAINSTORM_SYSTEM_PROMPT]
+        in_call = bool(getattr(self, "_in_call", False))
+        sys_parts = [VOICE_MODE_SYSTEM_PREFIX if in_call else TEXT_MODE_SYSTEM_PREFIX]
         if tools_enabled:
             sys_parts.append(
                 "\nAgentic Tools Enabled:\n"
@@ -3518,10 +3486,329 @@ class BrainstormView(ctk.CTkFrame):
             for m in self._active_thread.messages:
                 msgs.append({"role": str(m.get("role", "user")), "content": str(m.get("content", ""))})
         user_msg: dict[str, Any] = {"role": "user", "content": user_text}
-        if image_b64:
-            user_msg["images"] = [image_b64]
+        all_imgs: list[str] = []
+        if isinstance(images, list):
+            all_imgs.extend(img for img in images if isinstance(img, str) and img)
+        elif isinstance(image_b64, str) and image_b64:
+            all_imgs.append(image_b64)
+        if all_imgs:
+            user_msg["images"] = list(all_imgs)
         msgs.append(user_msg)
         return msgs
+
+    def _show_continue_btn(self) -> None:
+        if hasattr(self, "_continue_btn") and self._continue_btn.winfo_exists():
+            if self._continue_btn.winfo_manager() == "":
+                self._continue_btn.pack(side="left", padx=(4, 0))
+
+    def _hide_continue_btn(self) -> None:
+        if hasattr(self, "_continue_btn") and self._continue_btn.winfo_exists():
+            if self._continue_btn.winfo_manager() != "":
+                self._continue_btn.pack_forget()
+
+    def _extract_code_blocks_from_chunk(self, chunk: str) -> str:
+        """Extract only fenced ```...``` blocks while holding back non-code prose for voice sync."""
+        if not chunk:
+            return ""
+        raw = self._sync_raw_buf + chunk
+        self._sync_raw_buf = ""
+        if raw.endswith("``") and not raw.endswith("```"):
+            self._sync_raw_buf = "``"
+            raw = raw[:-2]
+        elif raw.endswith("`") and not raw.endswith("```"):
+            self._sync_raw_buf = "`"
+            raw = raw[:-1]
+
+        out: list[str] = []
+        while raw:
+            idx = raw.find("```")
+            if idx == -1:
+                if self._sync_in_code:
+                    out.append(raw)
+                break
+            if not self._sync_in_code:
+                self._sync_in_code = True
+                out.append("\n```")
+                raw = raw[idx + 3 :]
+            else:
+                out.append(raw[:idx])
+                out.append("```\n")
+                self._sync_in_code = False
+                raw = raw[idx + 3 :]
+        return "".join(out)
+
+    @staticmethod
+    def _align_heard_tail(full_content: str, heard_text: str) -> str:
+        """Find the unspoken tail in *full_content* after *heard_text* on word boundaries."""
+        full = (full_content or "").strip()
+        if not full:
+            return ""
+        heard_words = re.findall(r"[A-Za-z0-9']+", (heard_text or "").lower())
+        if not heard_words:
+            return full
+
+        # Collect word token spans outside fenced code blocks
+        fence_spans = [m.span() for m in re.finditer(r"```.*?```|```.*$", full, flags=re.DOTALL)]
+        tokens: list[tuple[int, int, str]] = []
+        pos = 0
+        for f_start, f_end in fence_spans:
+            if pos < f_start:
+                for wm in re.finditer(r"[A-Za-z0-9']+", full[pos:f_start]):
+                    tokens.append((pos + wm.start(), pos + wm.end(), wm.group(0).lower()))
+            pos = f_end
+        if pos < len(full):
+            for wm in re.finditer(r"[A-Za-z0-9']+", full[pos:]):
+                tokens.append((pos + wm.start(), pos + wm.end(), wm.group(0).lower()))
+
+        if not tokens:
+            return ""
+
+        j = 0
+        matched = 0
+        last_end = 0
+        for hw in heard_words:
+            if j >= len(tokens):
+                break
+            if tokens[j][2] == hw:
+                last_end = tokens[j][1]
+                j += 1
+                matched += 1
+            else:
+                found = -1
+                for look in range(j + 1, min(len(tokens), j + 9)):
+                    if tokens[look][2] == hw:
+                        found = look
+                        break
+                if found != -1:
+                    last_end = tokens[found][1]
+                    j = found + 1
+                    matched += 1
+
+        if matched < max(1, len(heard_words) // 2):
+            return ""
+        rem = full[last_end:].lstrip()
+        last_ch = heard_text.rstrip()[-1:]
+        if rem and last_ch in ",.!?;:" and rem[0] == last_ch:
+            rem = rem[1:].lstrip()
+        return rem
+
+    def _on_sentence_event(self, turn_id: int, kind: str, sentence_text: str, frac: float) -> None:
+        if kind == "start":
+            self._post_ui(lambda t=turn_id, s=sentence_text: self._handle_sentence_start(t, s))
+        elif kind == "done":
+            self._post_ui(lambda t=turn_id, s=sentence_text: self._handle_sentence_done(t, s))
+        elif kind == "interrupted":
+            heard_piece, rem_piece = truncate_text_by_fraction(sentence_text, frac)
+            self._post_ui(
+                lambda t=turn_id, s=sentence_text, f=frac, hp=heard_piece, rp=rem_piece: self._finalize_interrupted_speech(
+                    t, s, f, hp, rp
+                )
+            )
+
+    def _handle_sentence_start(self, turn_id: int, sentence_text: str) -> None:
+        if not self.winfo_exists() or turn_id != self._sync_turn_id or self._sync_interrupted:
+            return
+        self._sync_current_sentence = sentence_text
+        self._sync_current_frac = 0.0
+        if self._sync_active and sentence_text:
+            if self._in_thinking_block:
+                self._in_thinking_block = False
+                self._append_text("\n")
+                self._mark_assistant_segment_start()
+            self._append_text(sentence_text + " ")
+
+    def _handle_sentence_done(self, turn_id: int, sentence_text: str) -> None:
+        if turn_id != self._sync_turn_id or self._sync_interrupted:
+            return
+        if sentence_text:
+            self._sync_spoken_parts.append(sentence_text)
+        self._sync_current_sentence = ""
+        self._sync_current_frac = 1.0
+
+    def _finalize_interrupted_speech(
+        self,
+        turn_id: int,
+        sentence_text: str,
+        played_fraction: float,
+        heard_piece: str,
+        rem_piece: str,
+    ) -> None:
+        if turn_id != self._sync_turn_id or self._sync_interrupted:
+            return
+        self._sync_interrupted = True
+        self._sync_current_sentence = sentence_text
+        self._sync_current_frac = float(played_fraction)
+        self._sync_pending_mark = ""
+        self._sync_pending_content = ""
+        self._sync_pending_meta_line = ""
+
+        heard_parts = list(self._sync_spoken_parts)
+        if heard_piece:
+            heard_parts.append(heard_piece)
+        heard_local = " ".join(p.strip() for p in heard_parts if p and p.strip()).strip()
+
+        full_heard = (
+            f"{self._sync_heard_prefix} {heard_local}".strip()
+            if self._sync_heard_prefix
+            else heard_local
+        )
+        self._sync_heard_text = full_heard
+
+        remaining = self._align_heard_tail(self._sync_full_content, heard_local)
+        if not remaining:
+            started_count = len(self._sync_spoken_parts) + (1 if sentence_text else 0)
+            unspoken_tail = self._sync_queued_sentences[started_count:]
+            tail_parts = [p.strip() for p in [rem_piece, *unspoken_tail] if p and p.strip()]
+            remaining = " ".join(tail_parts).strip()
+
+        marked_content = (
+            f"{full_heard}\n\n{_INTERRUPTED_MARKER}"
+            if full_heard
+            else _INTERRUPTED_MARKER
+        )
+        if self._active_thread is not None:
+            msgs = [dict(m) for m in self._active_thread.messages]
+            if (
+                self._sync_saved_turn_id == turn_id
+                and self._sync_thread_msg_index is not None
+                and 0 <= self._sync_thread_msg_index < len(msgs)
+            ):
+                msgs[self._sync_thread_msg_index]["content"] = marked_content
+                updated = self._store.update_thread(self._active_thread.id, messages=msgs)
+                if updated is not None:
+                    self._active_thread = updated
+                else:
+                    self._active_thread.messages = msgs
+                self._update_context_meter()
+            elif self._sync_saved_turn_id != turn_id and self._sync_turn_user_text:
+                msgs.append({"role": "user", "content": self._sync_turn_user_text})
+                msgs.append(
+                    {
+                        "role": "assistant",
+                        "content": marked_content,
+                        "thinking": "",
+                        "model": self._sync_turn_model_label or self._model_var.get(),
+                    }
+                )
+                self._sync_thread_msg_index = len(msgs) - 1
+                self._sync_saved_turn_id = turn_id
+                updated = self._store.update_thread(
+                    self._active_thread.id,
+                    messages=msgs,
+                    model=self._sync_turn_thread_model or None,
+                )
+                if updated is not None:
+                    self._active_thread = updated
+                else:
+                    self._active_thread.messages = msgs
+                self._update_context_meter()
+
+        self._interrupted_remaining = remaining
+        if remaining:
+            self._show_continue_btn()
+        else:
+            self._hide_continue_btn()
+
+    def _continue_interrupted(self) -> None:
+        rem = (self._interrupted_remaining or "").strip()
+        self._interrupted_remaining = ""
+        self._hide_continue_btn()
+        if not rem:
+            return
+
+        base_heard = ""
+        msg_idx: int | None = None
+        if self._active_thread and self._active_thread.messages:
+            msgs = [dict(m) for m in self._active_thread.messages]
+            for i in range(len(msgs) - 1, -1, -1):
+                if msgs[i].get("role") == "assistant":
+                    cur = str(msgs[i].get("content") or "")
+                    base_heard = (
+                        cur.replace(f"\n\n{_INTERRUPTED_MARKER}", "")
+                        .replace(_INTERRUPTED_MARKER, "")
+                        .rstrip()
+                    )
+                    msgs[i]["content"] = f"{base_heard} {rem}".strip() if base_heard else rem
+                    msg_idx = i
+                    break
+            updated = self._store.update_thread(self._active_thread.id, messages=msgs)
+            if updated is not None:
+                self._active_thread = updated
+            else:
+                self._active_thread.messages = msgs
+            self._update_context_meter()
+
+        speak_enabled = bool(
+            getattr(self, "_in_call", False)
+            and self._speak_var.get()
+            and self._deps_ok
+            and self._voice.is_kokoro_ready()
+        )
+        if speak_enabled:
+            self._turn_id += 1
+            tid = self._turn_id
+            self._sync_turn_id = tid
+            self._sync_active = bool(self._voice_sync_enabled)
+            self._sync_spoken_parts = []
+            self._sync_current_sentence = ""
+            self._sync_current_frac = 0.0
+            self._sync_full_content = rem
+            self._sync_heard_prefix = base_heard
+            self._sync_heard_text = ""
+            self._sync_interrupted = False
+            self._sync_thread_msg_index = msg_idx
+            self._sync_saved_turn_id = tid
+            self._sync_turn_user_text = ""
+            self._sync_turn_model_label = ""
+            self._sync_turn_thread_model = ""
+            self._sync_pending_mark = ""
+            self._sync_pending_content = ""
+            self._sync_pending_meta_line = ""
+            self._sync_raw_buf = ""
+            self._sync_in_code = False
+
+            splitter = SentenceSplitter()
+            sents = splitter.feed(rem + "\n") + splitter.flush()
+            self._sync_queued_sentences = list(sents)
+
+            self._append_text("▶ Continuing...\n", "dim")
+            if not sents:
+                self._transcript.configure(state="normal")
+                MarkdownTranscriptHelper.insert_markdown(self._transcript._textbox, rem)
+                self._transcript._textbox.insert("end", "\n\n")
+                self._transcript.see("end")
+                self._transcript.configure(state="disabled")
+                return
+
+            if not self._sync_active:
+                self._transcript.configure(state="normal")
+                MarkdownTranscriptHelper.insert_markdown(self._transcript._textbox, rem)
+                self._transcript._textbox.insert("end", "\n\n")
+                self._transcript.see("end")
+                self._transcript.configure(state="disabled")
+
+            try:
+                speed = float(self._speed_var.get().rstrip("x"))
+            except ValueError:
+                speed = 1.1
+            self._voice.begin_speech_session(
+                voice=self._voice_var.get(),
+                speed=speed,
+                output_device_index=self._output_dev_map.get(self._spk_var.get()),
+                on_speaking_change=self._on_speaking_changed,
+                on_session_done=self._on_speech_session_done,
+                on_sentence_event=lambda k, s, f, t=tid: self._on_sentence_event(t, k, s, f),
+            )
+            for s in sents:
+                self._voice.enqueue_sentence(s)
+            self._voice.finish_speech_session()
+        else:
+            self._append_text("▶ Continuing...\n", "dim")
+            self._transcript.configure(state="normal")
+            MarkdownTranscriptHelper.insert_markdown(self._transcript._textbox, rem)
+            self._transcript._textbox.insert("end", "\n\n")
+            self._transcript.see("end")
+            self._transcript.configure(state="disabled")
 
     def _start_turn(self, user_text: str) -> None:
         executor_model = self._display_to_model.get(self._model_var.get(), "")
@@ -3570,14 +3857,52 @@ class BrainstormView(ctk.CTkFrame):
             and tools_var.get()
             and tools_reg is not None
         )
+        raw_imgs = getattr(self, "_pending_images", None)
         pending_b64 = getattr(self, "_pending_image_b64", None)
-        image_b64 = pending_b64 if isinstance(pending_b64, str) and pending_b64 else None
-        if image_b64:
+        images: list[str] = []
+        if isinstance(raw_imgs, list) and raw_imgs:
+            images = [img for img in raw_imgs if isinstance(img, str) and img]
+        elif isinstance(pending_b64, str) and pending_b64:
+            images = [pending_b64]
+        if images:
             self._clear_pending_screenshot()
 
+        self._interrupted_remaining = ""
+        self._hide_continue_btn()
+
+        in_call = getattr(self, "_in_call", False) is True
+        speak_enabled = bool(in_call and self._speak_var.get() and self._deps_ok and self._voice.is_kokoro_ready())
+        voice_sync_cfg = getattr(self, "_voice_sync_enabled", True) is True
+        sync_active = bool(speak_enabled and voice_sync_cfg)
+
+        self._sync_active = sync_active
+        self._sync_spoken_parts = []
+        self._sync_current_sentence = ""
+        self._sync_current_frac = 0.0
+        self._sync_full_content = ""
+        self._sync_interrupted = False
+        self._sync_thread_msg_index = None
+        self._sync_turn_id = turn_id
+        self._sync_raw_buf = ""
+        self._sync_in_code = False
+        self._sync_queued_sentences = []
+        self._sync_pending_mark = ""
+        self._sync_pending_content = ""
+        self._sync_pending_meta_line = ""
+        self._sync_heard_text = ""
+        self._sync_heard_prefix = ""
+        self._sync_saved_turn_id = 0
+        m_map = getattr(self, "_model_to_display", None)
+        self._sync_turn_user_text = user_text
+        self._sync_turn_model_label = (
+            m_map.get(model, self._model_var.get()) if isinstance(m_map, dict) else self._model_var.get()
+        )
+        self._sync_turn_thread_model = executor_model
+
         self._append_text("You\n", "user")
-        if image_b64:
-            self._append_text("📷 [Screen snapshot attached]\n", "dim")
+        if images:
+            n_img = len(images)
+            self._append_text(f"🖼 [{n_img} image{'s' if n_img != 1 else ''} attached]\n", "dim")
         self._append_text(f"{user_text}\n\n")
         nick = planner_display if use_planner else self._model_var.get()
         self._append_text(f"{nick}\n", "assistant")
@@ -3586,7 +3911,6 @@ class BrainstormView(ctk.CTkFrame):
         self._mark_assistant_segment_start(mark_name)
         self._set_state_ui("Thinking...", self.BLUE)
 
-        speak_enabled = bool(self._speak_var.get() and self._deps_ok and self._voice.is_kokoro_ready())
         if speak_enabled:
             try:
                 speed = float(self._speed_var.get().rstrip("x"))
@@ -3598,12 +3922,14 @@ class BrainstormView(ctk.CTkFrame):
                 output_device_index=self._output_dev_map.get(self._spk_var.get()),
                 on_speaking_change=self._on_speaking_changed,
                 on_session_done=self._on_speech_session_done,
+                on_sentence_event=lambda k, s, f, t=turn_id: self._on_sentence_event(t, k, s, f),
             )
 
         api_messages = self._build_api_messages(
             user_text,
             tools_enabled=tools_enabled,
-            image_b64=image_b64,
+            image_b64=images[0] if images else None,
+            images=images or None,
         )
         saved_cfg = config.get_model_config(model)
         options: dict[str, Any] = {}
@@ -3623,13 +3949,19 @@ class BrainstormView(ctk.CTkFrame):
                 self._last_meta = meta
             if self._first_token_at is None and (content or thinking):
                 self._first_token_at = time.perf_counter()
+            if content:
+                self._sync_full_content += content
             if content and speak_enabled and not turn_stop.is_set():
                 for sent in splitter.feed(content):
+                    self._sync_queued_sentences.append(sent)
                     self._voice.enqueue_sentence(sent)
             if content or thinking:
-                self._post_ui(
-                    lambda c=content, t=thinking, tid=turn_id: tid == self._turn_id and self._append_stream_chunk(c, t)
-                )
+                ui_content = self._extract_code_blocks_from_chunk(content) if sync_active else content
+                if ui_content or thinking:
+                    self._post_ui(
+                        lambda c=ui_content, t=thinking, tid=turn_id: tid == self._turn_id
+                        and self._append_stream_chunk(c, t)
+                    )
 
         def _work():
             config.record_model_used(model, min_interval_seconds=30)
@@ -3665,7 +3997,8 @@ class BrainstormView(ctk.CTkFrame):
                     work_messages = self._build_api_messages(
                         user_text,
                         tools_enabled=tools_enabled,
-                        image_b64=image_b64,
+                        image_b64=images[0] if images else None,
+                        images=images or None,
                     )
                     self._post_ui(
                         lambda tid=turn_id, mn=mark_name: tid == self._turn_id
@@ -3811,6 +4144,7 @@ class BrainstormView(ctk.CTkFrame):
                 return
             if speak_enabled and not result.get("aborted") and not turn_stop.is_set():
                 for sent in splitter.flush():
+                    self._sync_queued_sentences.append(sent)
                     self._voice.enqueue_sentence(sent)
                 self._voice.finish_speech_session()
             elif speak_enabled:
@@ -3862,37 +4196,60 @@ class BrainstormView(ctk.CTkFrame):
         content = result.get("content", "")
         thinking = result.get("thinking", "")
         aborted = bool(result.get("aborted", False))
+        if content and not getattr(self, "_sync_full_content", ""):
+            self._sync_full_content = content
 
-        if not aborted and content and hasattr(self, "_transcript"):
-            tb = getattr(self._transcript, "_textbox", None)
-            mark_name = f"asst_{turn_id}" if turn_id is not None else getattr(self, "_assistant_mark", "")
-            replaced = False
-            if tb is not None and mark_name:
-                try:
-                    if mark_name in tb.mark_names():
-                        self._transcript.configure(state="normal")
-                        try:
-                            tb.delete(mark_name, "end-1c")
-                            MarkdownTranscriptHelper.insert_markdown(tb, content)
-                            tb.insert("end", "\n")
-                            tb.see("end")
-                            tb.mark_unset(mark_name)
-                        finally:
-                            self._transcript.configure(state="disabled")
-                        replaced = True
-                except Exception:
-                    replaced = False
-            if not replaced:
+        defer_sync_render = bool(
+            getattr(self, "_sync_active", False) is True
+            and speak_enabled
+            and not aborted
+            and not getattr(self, "_sync_interrupted", False)
+            and content
+            and (self._voice.is_speech_session_active or self._voice.is_speaking)
+        )
+
+        mark_name = f"asst_{turn_id}" if turn_id is not None else getattr(self, "_assistant_mark", "")
+        if not defer_sync_render:
+            if not aborted and content and hasattr(self, "_transcript"):
+                tb = getattr(self._transcript, "_textbox", None)
+                replaced = False
+                if tb is not None and mark_name:
+                    try:
+                        if mark_name in tb.mark_names():
+                            self._transcript.configure(state="normal")
+                            try:
+                                tb.delete(mark_name, "end-1c")
+                                MarkdownTranscriptHelper.insert_markdown(tb, content)
+                                tb.insert("end", "\n")
+                                tb.see("end")
+                                tb.mark_unset(mark_name)
+                            finally:
+                                self._transcript.configure(state="disabled")
+                            replaced = True
+                    except Exception:
+                        replaced = False
+                if not replaced:
+                    self._append_text("\n")
+            else:
                 self._append_text("\n")
-        else:
-            self._append_text("\n")
 
-        if (content or thinking) and self._active_thread:
+        if (
+            (content or thinking or getattr(self, "_sync_interrupted", False))
+            and self._active_thread
+            and not (turn_id is not None and getattr(self, "_sync_saved_turn_id", 0) == turn_id)
+        ):
             msgs = list(self._active_thread.messages)
             msgs.append({"role": "user", "content": user_text})
             m_map = getattr(self, "_model_to_display", None)
             msg_model_label = m_map.get(model, self._model_var.get()) if isinstance(m_map, dict) else self._model_var.get()
-            msgs.append({"role": "assistant", "content": content, "thinking": thinking, "model": msg_model_label})
+            saved_content = content
+            if getattr(self, "_sync_interrupted", False) is True and turn_id == getattr(self, "_sync_turn_id", None):
+                heard = getattr(self, "_sync_heard_text", "")
+                saved_content = f"{heard}\n\n{_INTERRUPTED_MARKER}" if heard else _INTERRUPTED_MARKER
+            msgs.append({"role": "assistant", "content": saved_content, "thinking": thinking, "model": msg_model_label})
+            self._sync_thread_msg_index = len(msgs) - 1
+            if turn_id is not None:
+                self._sync_saved_turn_id = turn_id
             updated = self._store.update_thread(
                 self._active_thread.id, messages=msgs, model=thread_model or model
             )
@@ -3921,7 +4278,13 @@ class BrainstormView(ctk.CTkFrame):
                 parts.append(f"{tps:.1f} tok/s")
             if eval_tokens:
                 parts.append(f"{eval_tokens} out")
-            self._append_text(f"📊 {' · '.join(parts)}\n\n", "dim")
+            meta_line = f"📊 {' · '.join(parts)}\n\n"
+            if defer_sync_render:
+                self._sync_pending_mark = mark_name
+                self._sync_pending_content = content
+                self._sync_pending_meta_line = meta_line
+            else:
+                self._append_text(meta_line, "dim")
 
             if (
                 content
@@ -3970,6 +4333,34 @@ class BrainstormView(ctk.CTkFrame):
 
     def _on_speech_session_done(self) -> None:
         def _apply() -> None:
+            pending_mark = getattr(self, "_sync_pending_mark", "")
+            pending_content = getattr(self, "_sync_pending_content", "")
+            pending_meta = getattr(self, "_sync_pending_meta_line", "")
+            if pending_mark and not getattr(self, "_sync_interrupted", False):
+                self._sync_pending_mark = ""
+                self._sync_pending_content = ""
+                self._sync_pending_meta_line = ""
+                tb = getattr(self._transcript, "_textbox", None) if hasattr(self, "_transcript") else None
+                replaced = False
+                if tb is not None and pending_content:
+                    try:
+                        if pending_mark in tb.mark_names():
+                            self._transcript.configure(state="normal")
+                            try:
+                                tb.delete(pending_mark, "end-1c")
+                                MarkdownTranscriptHelper.insert_markdown(tb, pending_content)
+                                tb.insert("end", "\n")
+                                tb.see("end")
+                                tb.mark_unset(pending_mark)
+                            finally:
+                                self._transcript.configure(state="disabled")
+                            replaced = True
+                    except Exception:
+                        replaced = False
+                if not replaced:
+                    self._append_text("\n")
+                if pending_meta:
+                    self._append_text(pending_meta, "dim")
             if (
                 not self._generating
                 and not self._transcribing
@@ -4025,8 +4416,11 @@ class BrainstormView(ctk.CTkFrame):
         md = self._build_notes_markdown()
         self.clipboard_clear()
         self.clipboard_append(md)
-        self._copy_btn.configure(text="✓ Copied!")
-        self.after(1500, lambda: self.winfo_exists() and self._copy_btn.configure(text="Copy"))
+        if hasattr(self, "_copy_btn") and self._copy_btn.winfo_exists():
+            self._copy_btn.configure(text="✓ Copied!")
+            self.after(1500, lambda: self.winfo_exists() and self._copy_btn.configure(text="Copy"))
+        else:
+            self._append_text("📋 Copied brainstorm notes to clipboard.\n\n", "dim")
 
     def _export_notes(self) -> None:
         path = filedialog.asksaveasfilename(
@@ -4042,6 +4436,8 @@ class BrainstormView(ctk.CTkFrame):
 
     def _clear_session(self) -> None:
         self._interrupt_all()
+        self._interrupted_remaining = ""
+        self._hide_continue_btn()
         self._plan_state = None
         if hasattr(self, "_artifact_drawer"):
             self._artifact_drawer.clear()
@@ -4059,6 +4455,7 @@ class BrainstormView(ctk.CTkFrame):
         self._cancel_active_approvals()
         self._stop_event.set()
         self._hotkey.stop()
+        self._mute_hotkey.stop()
         self._voice.shutdown()
         if getattr(self, "_owns_mcp", False) and getattr(self, "_mcp", None) is not None:
             self._mcp.shutdown_all()

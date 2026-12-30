@@ -103,6 +103,118 @@ BRAINSTORM_SYSTEM_PROMPT = (
     "automatically displays code blocks in the transcript while skipping them during speech."
 )
 
+VOICE_MODE_SYSTEM_PREFIX = (
+    "[LIVE VOICE MODE]\n"
+    "You are on a live two-way voice call with the developer. The user's turns are transcribed from "
+    "speech via Whisper STT, so expect occasional minor homophones or transcription typos, and your "
+    "replies are read aloud via TTS.\n"
+    "Speak naturally, warmly, and concisely in crisp conversational sentences (typically 2-4 "
+    "sentences unless asked for depth). Avoid markdown walls, tables, raw JSON, or reading symbols "
+    "aloud. Put code snippets in fenced code blocks only when helpful — the UI displays code "
+    "while skipping it in speech.\n"
+    "If an earlier assistant message ends with "
+    "`[Interrupted aloud here — remaining response was not heard by the user.]`, "
+    "you were interrupted mid-sentence. Respond naturally: if the user asks to continue, pick up "
+    "seamlessly right after where you stopped; if they pivot, follow their new topic without "
+    "forcing the old text."
+)
+
+TEXT_MODE_SYSTEM_PREFIX = (
+    "[TEXT MODE]\n"
+    "You are a concise, collaborative software architect and coding partner in written chat. "
+    "Normal Markdown formatting, structured lists, and fenced code blocks are welcome whenever helpful."
+)
+
+_WHISPER_UNAMBIGUOUS_EXACT = frozenset({
+    "[blank_audio]",
+    "(blank audio)",
+    "[silence]",
+    "(silence)",
+    "[music]",
+    "(music)",
+})
+_WHISPER_UNAMBIGUOUS_SUBSTRINGS = (
+    "subtitles by",
+    "transcribed by",
+    "amara.org",
+)
+_WHISPER_CONDITIONAL_EXACT = frozenset({
+    "thank you",
+    "thanks for watching",
+    "thank you for watching",
+    "you",
+    "bye",
+    "goodbye",
+    "blank audio",
+    "music",
+    ".",
+    "...",
+})
+_EDGE_PUNCT_RE = re.compile(r"^[\s\.,!?;:'\"\-–—…\(\)\[\]\{\}]+|[\s\.,!?;:'\"\-–—…\(\)\[\]\{\}]+$")
+
+
+def filter_whisper_hallucination(text: str, raw_rms: float, dur_sec: float) -> str:
+    """Filter classic faster-whisper silence/noise hallucination phrases."""
+    raw = (text or "").strip()
+    if not raw:
+        return ""
+    low_raw = raw.lower()
+    low_unpunct = low_raw.strip(" \t\r\n.,!?;:'\"-–—…")
+    if low_raw in _WHISPER_UNAMBIGUOUS_EXACT or low_unpunct in _WHISPER_UNAMBIGUOUS_EXACT:
+        return ""
+    if any(sub in low_raw for sub in _WHISPER_UNAMBIGUOUS_SUBSTRINGS):
+        return ""
+
+    stripped = _EDGE_PUNCT_RE.sub("", low_raw)
+    if float(dur_sec) < 2.2 or float(raw_rms) < 0.006:
+        if (
+            low_raw in _WHISPER_CONDITIONAL_EXACT
+            or low_unpunct in _WHISPER_CONDITIONAL_EXACT
+            or stripped in _WHISPER_CONDITIONAL_EXACT
+        ):
+            return ""
+    return raw
+
+
+def truncate_text_by_fraction(text: str, fraction: float) -> tuple[str, str]:
+    """Split *text* into ``(spoken_part, remaining_part)`` on word boundaries."""
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return ("", "")
+    frac = max(0.0, min(1.0, float(fraction)))
+    if frac <= 0.0:
+        return ("", cleaned)
+    if frac >= 1.0:
+        return (cleaned, "")
+
+    matches = list(re.finditer(r"\S+", cleaned))
+    if not matches:
+        return ("", "")
+    if len(matches) == 1:
+        return (cleaned, "") if frac >= 0.5 else ("", cleaned)
+
+    target = len(cleaned) * frac
+    best_idx = 0
+    best_dist = float("inf")
+    for k in range(len(matches) + 1):
+        if k == 0:
+            pos = 0.0
+        elif k == len(matches):
+            pos = float(len(cleaned))
+        else:
+            pos = (matches[k - 1].end() + matches[k].start()) / 2.0
+        dist = abs(pos - target)
+        if dist < best_dist:
+            best_dist = dist
+            best_idx = k
+
+    if best_idx <= 0:
+        return ("", cleaned)
+    if best_idx >= len(matches):
+        return (cleaned, "")
+    cut = matches[best_idx].start()
+    return (cleaned[:cut].rstrip(), cleaned[cut:].lstrip())
+
 _IGNORED_DIRS = {
     ".git",
     "node_modules",
@@ -592,6 +704,9 @@ class VoiceEngine:
         self._stt_model_name: str = ""
         self._tts_model: Any = None
         self._model_lock = threading.Lock()
+        self._prewarm_lock = threading.Lock()
+        self._prewarm_started: set[str] = set()
+        self._muted: bool = False
 
         # Push-to-talk recording state
         self._rec_stream: Any = None
@@ -615,7 +730,7 @@ class VoiceEngine:
         self._tts_infer_lock = threading.Lock()
         self._speech_stop = threading.Event()
         self._tts_queue: queue.Queue[str | None] = queue.Queue()
-        self._audio_queue: queue.Queue[tuple[Any, int] | None] = queue.Queue()
+        self._audio_queue: queue.Queue[tuple[str, Any, int] | tuple[Any, int] | None] = queue.Queue()
         self._tts_thread: threading.Thread | None = None
         self._play_thread: threading.Thread | None = None
         self._is_speaking = False
@@ -624,9 +739,18 @@ class VoiceEngine:
         self._cooldown_until: float = 0.0
         self._speaking_cb: Callable[[bool], None] | None = None
         self._session_done_cb: Callable[[], None] | None = None
+        self._sentence_event_cb: Callable[[str, str, float], None] | None = None
         self._speech_voice = "af_heart"
         self._speech_speed = 1.1
         self._speech_out_dev: int | None = None
+
+    @property
+    def is_muted(self) -> bool:
+        return self._muted
+
+    def set_muted(self, muted: bool) -> None:
+        """Instantly mute or unmute microphone capture without tearing down streams."""
+        self._muted = bool(muted)
 
     @property
     def is_recording(self) -> bool:
@@ -784,6 +908,41 @@ class VoiceEngine:
             self._tts_model = Kokoro(str(model_path), str(voices_path))
             return self._tts_model
 
+    def prewarm_models(self, whisper_model: str = "small.en") -> None:
+        """Background-prewarm Whisper STT and Kokoro TTS once per Whisper model size."""
+        model_key = (whisper_model or "small.en").strip() or "small.en"
+        with self._prewarm_lock:
+            if model_key in self._prewarm_started:
+                return
+            self._prewarm_started.add(model_key)
+
+        def _worker() -> None:
+            logger = get_voice_logger()
+            t0 = time.perf_counter()
+            try:
+                self.load_stt(model_key)
+                logger.info(
+                    "Prewarmed Whisper STT model=%s in %.2fs",
+                    model_key,
+                    time.perf_counter() - t0,
+                )
+            except Exception as exc:
+                logger.warning("Failed to prewarm Whisper STT (%s): %s", model_key, exc)
+
+            if self.is_kokoro_ready():
+                t1 = time.perf_counter()
+                try:
+                    self.load_tts()
+                    logger.info("Prewarmed Kokoro TTS in %.2fs", time.perf_counter() - t1)
+                except Exception as exc:
+                    logger.warning("Failed to prewarm Kokoro TTS: %s", exc)
+
+        threading.Thread(
+            target=_worker,
+            daemon=True,
+            name=f"voice-prewarm-{model_key}",
+        ).start()
+
     def synthesize_sentence(
         self,
         text: str,
@@ -819,8 +978,17 @@ class VoiceEngine:
                 vad_filter=True,
                 language=language,
             )
-            text = " ".join(seg.text.strip() for seg in segments if seg.text and seg.text.strip()).strip()
+            raw_text = " ".join(seg.text.strip() for seg in segments if seg.text and seg.text.strip()).strip()
+            text = filter_whisper_hallucination(raw_text, raw_rms, dur_sec)
             elapsed = time.perf_counter() - t0
+            if raw_text and not text:
+                logger.info(
+                    "STT hallucination filtered: model=%s dur=%.2fs raw_rms=%.5f text=%r",
+                    model_size,
+                    dur_sec,
+                    raw_rms,
+                    raw_text,
+                )
             logger.info(
                 "STT done: model=%s dur=%.2fs raw_rms=%.5f raw_peak=%.5f elapsed=%.2fs chars=%d%s",
                 model_size,
@@ -862,6 +1030,10 @@ class VoiceEngine:
 
         def _callback(indata, frames, time_info, status) -> None:
             if not self._rec_active:
+                return
+            if self._muted:
+                if on_level:
+                    on_level(0.0)
                 return
             frame = indata[:, 0].copy()
             self._rec_frames.append(frame)
@@ -968,6 +1140,13 @@ class VoiceEngine:
         def _callback(indata, frames, time_info, status) -> None:
             if stop_evt.is_set():
                 return
+            if self._muted:
+                if on_level:
+                    now = time.monotonic()
+                    if (now - last_level_ts[0]) >= 0.065:
+                        last_level_ts[0] = now
+                        on_level(0.0)
+                return
             frame = indata[:, 0].copy()
             if on_level:
                 now = time.monotonic()
@@ -1016,10 +1195,29 @@ class VoiceEngine:
             barge_fallback_sec = 0.0
             last_err_log = 0.0
 
+            def _reset_utterance_buffers(*, notify_if_active: bool) -> None:
+                nonlocal barge_fallback_sec, speech_frames, preroll
+                in_speech_now = bool(
+                    silero.in_speech if silero is not None else (adaptive.in_speech if adaptive is not None else False)
+                )
+                had_active_utterance = in_speech_now or bool(speech_frames)
+                if silero is not None:
+                    silero.reset_states()
+                elif adaptive is not None:
+                    adaptive.reset()
+                barge_fallback_sec = 0.0
+                speech_frames = []
+                preroll = []
+                self._hf_force_send.clear()
+                if notify_if_active and had_active_utterance:
+                    _notify_cancelled()
+
             while not stop_evt.is_set():
                 try:
                     frame = frame_q.get(timeout=0.1)
                 except queue.Empty:
+                    if self._muted or self._hf_busy or self._rec_active:
+                        _reset_utterance_buffers(notify_if_active=True)
                     continue
 
                 try:
@@ -1027,18 +1225,15 @@ class VoiceEngine:
                     in_speech_now = bool(
                         silero.in_speech if silero is not None else (adaptive.in_speech if adaptive is not None else False)
                     )
-                    if self._hf_busy or self._rec_active or (not in_speech_now and now < self._cooldown_until):
-                        had_active_utterance = in_speech_now or bool(speech_frames)
-                        if silero is not None:
-                            silero.reset_states()
-                        elif adaptive is not None:
-                            adaptive.reset()
-                        barge_fallback_sec = 0.0
-                        speech_frames = []
-                        preroll = []
-                        self._hf_force_send.clear()
-                        if had_active_utterance and (self._hf_busy or self._rec_active):
-                            _notify_cancelled()
+                    if (
+                        self._muted
+                        or self._hf_busy
+                        or self._rec_active
+                        or (not in_speech_now and now < self._cooldown_until)
+                    ):
+                        _reset_utterance_buffers(
+                            notify_if_active=(self._muted or self._hf_busy or self._rec_active)
+                        )
                         continue
 
                     ai_active = self._is_generating or self._is_speaking or self._speech_session_active
@@ -1235,6 +1430,7 @@ class VoiceEngine:
         output_device_index: int | None = None,
         on_speaking_change: Callable[[bool], None] | None = None,
         on_session_done: Callable[[], None] | None = None,
+        on_sentence_event: Callable[[str, str, float], None] | None = None,
     ) -> None:
         """Start background TTS synthesis + interruptible audio playback workers."""
         self.stop_speaking()
@@ -1250,9 +1446,15 @@ class VoiceEngine:
             self._speech_out_dev = output_device_index
             self._speaking_cb = on_speaking_change
             self._session_done_cb = on_session_done
+            self._sentence_event_cb = on_sentence_event
 
             self._tts_thread = threading.Thread(target=self._tts_worker, args=(sid,), daemon=True, name="kokoro-tts")
-            self._play_thread = threading.Thread(target=self._play_worker, args=(sid,), daemon=True, name="kokoro-play")
+            self._play_thread = threading.Thread(
+                target=self._play_worker,
+                args=(sid, on_sentence_event),
+                daemon=True,
+                name="kokoro-play",
+            )
             self._tts_thread.start()
             self._play_thread.start()
 
@@ -1272,6 +1474,7 @@ class VoiceEngine:
         speaking_cb: Callable[[bool], None] | None = None
         with self._speech_lock:
             self._session_done_cb = None
+            self._sentence_event_cb = None
             self._speech_stop.set()
             self._drain_queue(self._tts_queue)
             self._drain_queue(self._audio_queue)
@@ -1312,15 +1515,27 @@ class VoiceEngine:
                         and samples is not None
                         and len(samples) > 0
                     ):
-                        self._audio_queue.put((samples, sr))
+                        self._audio_queue.put((sentence, samples, sr))
                 except Exception:
                     continue
         finally:
             if session_id == self._speech_session_id:
                 self._audio_queue.put(None)
 
-    def _play_worker(self, session_id: int) -> None:
+    def _play_worker(
+        self,
+        session_id: int,
+        sentence_event_cb: Callable[[str, str, float], None] | None = None,
+    ) -> None:
         had_audio = False
+
+        def _emit_sentence_event(kind: str, text: str, frac: float) -> None:
+            if sentence_event_cb:
+                try:
+                    sentence_event_cb(kind, text, frac)
+                except Exception:
+                    pass
+
         try:
             while not self._speech_stop.is_set() and session_id == self._speech_session_id:
                 try:
@@ -1332,11 +1547,19 @@ class VoiceEngine:
                 import numpy as np
                 import sounddevice as sd
 
-                samples, sr = item
+                if len(item) == 3:
+                    sentence_text, samples, sr = item
+                else:
+                    sentence_text = ""
+                    samples, sr = item
+
                 audio = np.asarray(samples, dtype=np.float32).reshape(-1, 1)
                 had_audio = True
                 self._set_speaking(True)
                 chunk_size = max(512, int(sr * 0.08))  # ~80 ms frames for crisp interrupt
+                total_samples = len(audio)
+                interrupted = False
+                interrupt_offset = 0
                 try:
                     with sd.OutputStream(
                         samplerate=sr,
@@ -1344,12 +1567,26 @@ class VoiceEngine:
                         dtype="float32",
                         device=self._speech_out_dev,
                     ) as out:
-                        for offset in range(0, len(audio), chunk_size):
+                        _emit_sentence_event("start", sentence_text, 0.0)
+                        for offset in range(0, total_samples, chunk_size):
                             if self._speech_stop.is_set() or session_id != self._speech_session_id:
+                                interrupted = True
+                                interrupt_offset = offset
                                 break
                             out.write(audio[offset : offset + chunk_size])
+                        if not interrupted and (
+                            self._speech_stop.is_set() or session_id != self._speech_session_id
+                        ):
+                            interrupted = True
+                            interrupt_offset = total_samples
                 except Exception:
                     continue
+
+                if interrupted:
+                    played_fraction = min(1.0, max(0.0, interrupt_offset / max(1, total_samples)))
+                    _emit_sentence_event("interrupted", sentence_text, played_fraction)
+                    break
+                _emit_sentence_event("done", sentence_text, 1.0)
         finally:
             cb: Callable[[], None] | None = None
             speaking_cb: Callable[[bool], None] | None = None
@@ -1364,6 +1601,7 @@ class VoiceEngine:
                     if not self._speech_stop.is_set():
                         cb = self._session_done_cb
                     self._session_done_cb = None
+                    self._sentence_event_cb = None
             if speaking_cb:
                 try:
                     speaking_cb(False)

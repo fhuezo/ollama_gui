@@ -55,6 +55,8 @@ _DEFAULTS: dict[str, Any] = {
     "brainstorm_barge_in": True,
     "brainstorm_tools_enabled": True,
     "brainstorm_chimes": True,
+    "brainstorm_voice_sync": True,
+    "brainstorm_mute_hotkey": "Ctrl+Shift+M",
     "brainstorm_persona": "Collaborative Partner",
     "brainstorm_active_skills": [],
     "brainstorm_cmd_policy": "auto_readonly",
