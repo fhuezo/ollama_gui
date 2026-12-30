@@ -51,6 +51,7 @@ class ModelDetails:
     default_thinking: str | bool | None = None
     kv_bytes_per_token: int | None = None
     cpu_resident_bytes: int = 0
+    kv_cache_profile: dict[str, int] | None = None
 
 
 @dataclass

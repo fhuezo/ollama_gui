@@ -67,6 +67,7 @@ class LaunchDialog(ctk.CTkToplevel):
         self._gpu_vram_mb: int | None = None
         self._kv_bytes_per_token: int | None = None
         self._cpu_resident_bytes: int = 0
+        self._kv_cache_profile: dict[str, int] | None = None
 
         self._saved_cfg = config.get_model_config(model_name)
         self._build()
@@ -87,6 +88,7 @@ class LaunchDialog(ctk.CTkToplevel):
                     return
                 self._kv_bytes_per_token = details.kv_bytes_per_token
                 self._cpu_resident_bytes = details.cpu_resident_bytes
+                self._kv_cache_profile = details.kv_cache_profile
                 if not self._max_context and details.context_length:
                     self._max_context = details.context_length
                 self._update_vram_estimate()
@@ -395,6 +397,7 @@ class LaunchDialog(ctk.CTkToplevel):
                 self._parameter_size,
                 kv_bytes_per_token=self._kv_bytes_per_token,
                 cpu_resident_bytes=self._cpu_resident_bytes,
+                kv_cache_profile=self._kv_cache_profile,
             )
             est_str = f"~{format_bytes(est_bytes)} est. VRAM"
             if self._cpu_resident_bytes > 0:

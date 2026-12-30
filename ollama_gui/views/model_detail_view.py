@@ -718,12 +718,14 @@ class ModelDetailView(ctk.CTkFrame):
         if self._local_model and self._local_model.size > 0 and ctx > 0:
             kv_bpt = self._details.kv_bytes_per_token if self._details else None
             cpu_ram = self._details.cpu_resident_bytes if self._details else 0
+            kv_prof = self._details.kv_cache_profile if self._details else None
             est = estimate_vram_bytes(
                 self._local_model.size,
                 ctx,
                 self._local_model.parameter_size,
                 kv_bytes_per_token=kv_bpt,
                 cpu_resident_bytes=cpu_ram,
+                kv_cache_profile=kv_prof,
             )
             lbl_text = f"💾 Est. VRAM: ~{format_bytes(est)}"
             if cpu_ram > 0:

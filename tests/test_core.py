@@ -177,8 +177,52 @@ class TestFormattingAndHardware(unittest.TestCase):
     def test_cpu_resident_embeddings_and_vram_estimate(self) -> None:
         self.assertTrue(formatting.has_cpu_resident_embeddings({"qwen4exp.ple.head_vocab_sizes": [1000]}))
         self.assertTrue(formatting.has_cpu_resident_embeddings({"qwen4exp.embedding_length_per_layer_input": 128}))
+        self.assertFalse(formatting.has_cpu_resident_embeddings({"gemma4.embedding_length_per_layer_input": 0}))
+        self.assertFalse(formatting.has_cpu_resident_embeddings({"qwen4exp.ple.head_vocab_sizes": []}))
         self.assertFalse(formatting.has_cpu_resident_embeddings({"qwen3.block_count": 64}))
         self.assertFalse(formatting.has_cpu_resident_embeddings(None))
+
+    def test_kv_cache_type_and_sliding_window_profile(self) -> None:
+        self.assertEqual(formatting.get_kv_cache_bytes_per_elem("f16"), 2.0)
+        self.assertEqual(formatting.get_kv_cache_bytes_per_elem("q8_0"), 34.0 / 32.0)
+        self.assertEqual(formatting.get_kv_cache_bytes_per_elem("q4_0"), 18.0 / 32.0)
+
+        # Gemma 4 26B-A4B: 30 blocks, 25 SWA (window=1024, 8 kv heads, 256 dim), 5 full (2 kv heads, 512 dim)
+        gemma_info = {
+            "gemma4.block_count": 30,
+            "gemma4.attention.head_count_kv": [8, 8, 8, 8, 8, 2] * 5,
+            "gemma4.attention.key_length": 512,
+            "gemma4.attention.value_length": 512,
+            "gemma4.attention.key_length_swa": 256,
+            "gemma4.attention.value_length_swa": 256,
+            "gemma4.attention.sliding_window": 1024,
+            "gemma4.attention.sliding_window_pattern": [True, True, True, True, True, False] * 5,
+        }
+        prof_gemma = formatting.compute_kv_cache_profile(gemma_info, bytes_per_elem=34.0 / 32.0)
+        self.assertIsNotNone(prof_gemma)
+        gemma_bytes = int(14.4 * 1024**3)
+        est_gemma = formatting.estimate_vram_bytes(gemma_bytes, 32768, "25.2B", kv_cache_profile=prof_gemma)
+        # Should stay around ~15-16 GB (NOT ~28 GB from charging full 32k to SWA layers!)
+        self.assertGreaterEqual(est_gemma, int(14.8 * 1024**3))
+        self.assertLessEqual(est_gemma, int(16.5 * 1024**3))
+
+        # Muse-Glimmer-1.5: 52 blocks, 39 SWA (window=2048), 13 full, 2 kv heads, 128 dim, q8_0
+        glimmer_info = {
+            "muse-glimmer.block_count": 52,
+            "muse-glimmer.attention.head_count_kv": 2,
+            "muse-glimmer.attention.key_length": 128,
+            "muse-glimmer.attention.value_length": 128,
+            "muse-glimmer.attention.sliding_window": 2048,
+            "muse-glimmer.attention.sliding_window_pattern": [True, True, True, False] * 13,
+        }
+        prof_glimmer = formatting.compute_kv_cache_profile(glimmer_info, bytes_per_elem=34.0 / 32.0)
+        self.assertIsNotNone(prof_glimmer)
+        glimmer_bytes = int(13.7 * 1024**3)
+        est_glimmer = formatting.estimate_vram_bytes(glimmer_bytes, 49152, "27.9B", kv_cache_profile=prof_glimmer)
+        self.assertGreaterEqual(est_glimmer, int(14.0 * 1024**3))
+        self.assertLessEqual(est_glimmer, int(15.2 * 1024**3))
+
+    def test_ple_tensor_bytes_and_qwen4_estimate(self) -> None:
 
         bf16_tensors = [
             {"name": "per_layer_token_embd.weight", "type": "BF16", "shape": [128, 160003584]},

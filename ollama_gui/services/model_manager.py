@@ -11,7 +11,9 @@ from ollama_gui.utils import config
 from ollama_gui.utils.formatting import (
     compute_cpu_resident_bytes,
     compute_kv_bytes_per_token,
+    compute_kv_cache_profile,
     format_bytes,
+    get_kv_cache_bytes_per_elem,
     has_cpu_resident_embeddings,
     parse_modelfile_parameters,
 )
@@ -222,6 +224,10 @@ class ModelManager:
             except Exception:
                 tensors = None
 
+        base_url_low = (getattr(self.client, "base_url", "") or "").lower()
+        is_local = any(h in base_url_low for h in ("localhost", "127.0.0.1", "::1"))
+        kv_bpe = get_kv_cache_bytes_per_elem() if is_local else 2.0
+
         return ModelDetails(
             name=name,
             family=family,
@@ -238,8 +244,9 @@ class ModelManager:
             capabilities=capabilities,
             thinking_levels=thinking_levels,
             default_thinking=default_thinking,
-            kv_bytes_per_token=compute_kv_bytes_per_token(model_info),
+            kv_bytes_per_token=compute_kv_bytes_per_token(model_info, bytes_per_elem=kv_bpe),
             cpu_resident_bytes=compute_cpu_resident_bytes(tensors),
+            kv_cache_profile=compute_kv_cache_profile(model_info, bytes_per_elem=kv_bpe),
         )
 
     # ------------------------------------------------------------------

@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import math
+import os
 import re
 import shlex
+import sys
 from datetime import datetime, timezone
 from typing import Any
 
@@ -228,15 +230,167 @@ GGML_BYTES_PER_ELEMENT: dict[str, float] = {
 }
 
 
+def get_kv_cache_bytes_per_elem(kv_cache_type: str | None = None) -> float:
+    """Return KV cache bytes per element for ``OLLAMA_KV_CACHE_TYPE`` (defaults to FP16)."""
+    raw = kv_cache_type
+    if raw is None:
+        raw = os.environ.get("OLLAMA_KV_CACHE_TYPE", "")
+        if not raw and sys.platform == "win32":
+            try:
+                import winreg
+
+                for hive, subkey in (
+                    (winreg.HKEY_CURRENT_USER, r"Environment"),
+                    (winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment"),
+                ):
+                    try:
+                        with winreg.OpenKey(hive, subkey) as key:
+                            val, _ = winreg.QueryValueEx(key, "OLLAMA_KV_CACHE_TYPE")
+                            if val:
+                                raw = str(val)
+                                break
+                    except OSError:
+                        continue
+            except Exception:
+                pass
+    norm = (raw or "").strip().lower()
+    if norm == "q8_0":
+        return 34.0 / 32.0
+    if norm == "q4_0":
+        return 18.0 / 32.0
+    if norm == "f32":
+        return 4.0
+    return 2.0
+
+
+def compute_kv_cache_profile(
+    model_info: dict[str, Any],
+    bytes_per_elem: float | None = None,
+) -> dict[str, int] | None:
+    """Compute full-attention and sliding-window KV bytes per token from GGUF metadata."""
+    if not model_info or not isinstance(model_info, dict):
+        return None
+
+    bpe = get_kv_cache_bytes_per_elem() if bytes_per_elem is None else float(bytes_per_elem)
+
+    def _find_suffix(suffix: str) -> Any:
+        for k, v in model_info.items():
+            if k.endswith(suffix):
+                return v
+        return None
+
+    block_count = _find_suffix(".block_count")
+    head_count_kv = _find_suffix(".attention.head_count_kv")
+    if not block_count or head_count_kv is None:
+        return None
+
+    key_len = _find_suffix(".attention.key_length")
+    val_len = _find_suffix(".attention.value_length")
+    if key_len is None or val_len is None:
+        emb_len = _find_suffix(".embedding_length")
+        head_count = _find_suffix(".attention.head_count")
+        if emb_len and head_count:
+            hc = head_count[0] if isinstance(head_count, list) and head_count else head_count
+            head_dim = int(emb_len) // int(hc)
+            key_len = key_len or head_dim
+            val_len = val_len or head_dim
+        else:
+            return None
+
+    try:
+        blocks = int(block_count)
+        k_dim = int(key_len)
+        v_dim = int(val_len)
+    except (TypeError, ValueError):
+        return None
+
+    if blocks <= 0 or (k_dim + v_dim) <= 0:
+        return None
+
+    key_len_swa = _find_suffix(".attention.key_length_swa")
+    val_len_swa = _find_suffix(".attention.value_length_swa")
+    try:
+        k_swa = int(key_len_swa) if key_len_swa is not None else k_dim
+        v_swa = int(val_len_swa) if val_len_swa is not None else v_dim
+    except (TypeError, ValueError):
+        k_swa, v_swa = k_dim, v_dim
+
+    sliding_window_raw = _find_suffix(".attention.sliding_window")
+    try:
+        sliding_window = max(0, int(sliding_window_raw or 0))
+    except (TypeError, ValueError):
+        sliding_window = 0
+
+    swa_pattern = _find_suffix(".attention.sliding_window_pattern")
+    full_interval = _find_suffix(".full_attention_interval")
+
+    full_bpt = 0.0
+    swa_bpt = 0.0
+
+    is_kv_list = isinstance(head_count_kv, list)
+    if not is_kv_list:
+        try:
+            kv_heads_scalar = int(head_count_kv)
+        except (TypeError, ValueError):
+            return None
+    else:
+        kv_heads_scalar = 0
+
+    if sliding_window > 0 and isinstance(swa_pattern, list) and len(swa_pattern) >= blocks:
+        for i in range(blocks):
+            kv_h = int(head_count_kv[i] or 0) if (is_kv_list and i < len(head_count_kv)) else kv_heads_scalar
+            if kv_h <= 0:
+                continue
+            if bool(swa_pattern[i]):
+                swa_bpt += kv_h * (k_swa + v_swa) * bpe
+            else:
+                full_bpt += kv_h * (k_dim + v_dim) * bpe
+    elif sliding_window > 0 and not isinstance(swa_pattern, list):
+        for i in range(blocks):
+            kv_h = int(head_count_kv[i] or 0) if (is_kv_list and i < len(head_count_kv)) else kv_heads_scalar
+            if kv_h <= 0:
+                continue
+            swa_bpt += kv_h * (k_swa + v_swa) * bpe
+    elif is_kv_list:
+        total_kv_heads = sum(int(h) for h in head_count_kv if h is not None)
+        full_bpt = total_kv_heads * (k_dim + v_dim) * bpe
+    else:
+        if full_interval:
+            try:
+                interval = int(full_interval)
+                attn_layers = max(1, blocks // interval) if interval > 1 else blocks
+            except (TypeError, ValueError):
+                attn_layers = blocks
+        else:
+            attn_layers = blocks
+        full_bpt = attn_layers * kv_heads_scalar * (k_dim + v_dim) * bpe
+
+    if full_bpt + swa_bpt <= 0:
+        return None
+    return {
+        "full_bytes_per_token": int(round(full_bpt)),
+        "swa_bytes_per_token": int(round(swa_bpt)),
+        "sliding_window": sliding_window,
+    }
+
+
 def has_cpu_resident_embeddings(model_info: dict[str, Any] | None) -> bool:
     """Return True if *model_info* indicates large CPU-resident PLE/n-gram embeddings."""
     if not model_info or not isinstance(model_info, dict):
         return False
-    return any(
-        isinstance(k, str)
-        and (k.endswith(".embedding_length_per_layer_input") or k.endswith(".ple.head_vocab_sizes"))
-        for k in model_info
-    )
+    for k, v in model_info.items():
+        if not isinstance(k, str):
+            continue
+        if k.endswith(".embedding_length_per_layer_input"):
+            try:
+                if float(v) > 0:
+                    return True
+            except (TypeError, ValueError):
+                continue
+        elif k.endswith(".ple.head_vocab_sizes"):
+            if isinstance(v, (list, tuple)) and len(v) > 0:
+                return True
+    return False
 
 
 def compute_cpu_resident_bytes(tensors: list[dict[str, Any]] | None) -> int:
@@ -272,13 +426,20 @@ def estimate_vram_bytes(
     parameter_size: str = "",
     kv_bytes_per_token: int | None = None,
     cpu_resident_bytes: int = 0,
+    kv_cache_profile: dict[str, int] | None = None,
 ) -> int:
     """Estimate total VRAM (GPU weights + KV cache + runtime buffer) in bytes."""
     base = max(0, int(model_size_bytes or 0))
     cpu_bytes = max(0, int(cpu_resident_bytes or 0))
     gpu_base = max(0, base - cpu_bytes)
     ctx = max(0, int(num_ctx or 0))
-    if kv_bytes_per_token is not None and kv_bytes_per_token > 0:
+    if kv_cache_profile is not None:
+        full_bpt = max(0, int(kv_cache_profile.get("full_bytes_per_token", 0)))
+        swa_bpt = max(0, int(kv_cache_profile.get("swa_bytes_per_token", 0)))
+        swa_win = max(0, int(kv_cache_profile.get("sliding_window", 0)))
+        swa_ctx = min(ctx, swa_win) if swa_win > 0 else ctx
+        kv_bytes = int(full_bpt * ctx + swa_bpt * swa_ctx)
+    elif kv_bytes_per_token is not None and kv_bytes_per_token > 0:
         kv_bytes = int(kv_bytes_per_token * ctx)
     else:
         params_b = _parse_param_billions(parameter_size)
