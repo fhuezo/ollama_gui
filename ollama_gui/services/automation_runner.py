@@ -560,7 +560,7 @@ class AutomationRunner:
             include_files=has_project,
             include_web=True,
             include_self=True,
-            include_mcp=True,
+            include_mcp=False,
             plan_mode=True,
         )
 
@@ -607,6 +607,7 @@ class AutomationRunner:
                 messages.append(
                     {
                         "role": "tool",
+                        "tool_name": tname,
                         "content": result.output or result.summary,
                     }
                 )

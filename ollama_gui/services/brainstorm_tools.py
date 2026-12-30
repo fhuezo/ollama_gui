@@ -819,7 +819,8 @@ class BrainstormToolRegistry:
             messages.append({"role": "system", "content": str(system).strip()})
         messages.append({"role": "user", "content": target_prompt})
 
-        res = client.chat(model=target_model, messages=messages, think=None)
+        stop_ev = self._stop_event_getter() if self._stop_event_getter is not None else None
+        res = client.chat(model=target_model, messages=messages, think=None, stop_event=stop_ev)
         if res.get("aborted"):
             return ToolResult(ok=False, summary=f"{target_model} aborted", output="Delegated call was aborted.")
         content = str(res.get("content") or "").strip()
@@ -934,7 +935,7 @@ class BrainstormToolRegistry:
                     tool_out = f"Tool '{tname}' is not allowed in read-only subagent."
                 else:
                     tool_out = self.execute(tname, targs).output
-                messages.append({"role": "tool", "content": tool_out})
+                messages.append({"role": "tool", "tool_name": tname, "content": tool_out})
 
         return ToolResult(
             ok=True,

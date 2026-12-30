@@ -511,6 +511,7 @@ class TestSelfAndMcpTools(unittest.TestCase):
                     {"role": "user", "content": "Best SQLite mode?"},
                 ],
                 think=None,
+                stop_event=None,
             )
 
             empty_mem = reg.execute("read_project_memory")
@@ -671,6 +672,38 @@ class TestV16ToolsAndPlanMode(unittest.TestCase):
         self.assertNotIn("edit_file", sub_tool_names)
         self.assertNotIn("run_command", sub_tool_names)
         self.assertNotIn("run_subagent", sub_tool_names)
+        second_msgs = mock_client.chat.call_args_list[1].kwargs["messages"]
+        tool_msgs = [m for m in second_msgs if m.get("role") == "tool"]
+        self.assertEqual(len(tool_msgs), 1)
+        self.assertEqual(tool_msgs[0].get("tool_name"), "read_file")
+
+    def test_delegate_to_model_passes_stop_event(self) -> None:
+        stop_ev = threading.Event()
+        mock_client = MagicMock()
+        mock_client.chat.return_value = {
+            "content": "Delegated response.",
+            "thinking": "",
+            "tool_calls": [],
+            "meta": {},
+            "aborted": False,
+        }
+        app = SimpleNamespace(model_manager=MagicMock(), client=mock_client)
+        reg = BrainstormToolRegistry(
+            lambda: str(self.root),
+            app=app,
+            stop_event_getter=lambda: stop_ev,
+        )
+        res = reg.execute(
+            "delegate_to_model",
+            {"model": "qwen3:8b", "prompt": "Check status"},
+        )
+        self.assertTrue(res.ok)
+        mock_client.chat.assert_called_once_with(
+            model="qwen3:8b",
+            messages=[{"role": "user", "content": "Check status"}],
+            think=None,
+            stop_event=stop_ev,
+        )
 
 
 class TestLocalPermissionsEnforcement(unittest.TestCase):

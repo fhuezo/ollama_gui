@@ -8,6 +8,7 @@ import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import customtkinter as ctk
 
@@ -197,7 +198,15 @@ class TestAutomationRunner(unittest.TestCase):
 
             store = Path(tmp) / "automations.json"
             client = _MockToolClient()
-            runner = AutomationRunner(lambda: client, store_path=store)
+            mock_mcp = MagicMock()
+            mock_mcp.get_ollama_tools.return_value = [
+                {
+                    "type": "function",
+                    "function": {"name": "mcp__demo__ping", "description": "Ping", "parameters": {}},
+                }
+            ]
+            fake_app = SimpleNamespace(mcp_manager=mock_mcp)
+            runner = AutomationRunner(lambda: client, app=fake_app, store_path=store)
             job = runner.add_job(
                 name="Tool Audit",
                 prompt="List files in project",
@@ -222,9 +231,12 @@ class TestAutomationRunner(unittest.TestCase):
             second_msgs = client.calls[1]["messages"]
             tool_msgs = [m for m in second_msgs if m.get("role") == "tool"]
             self.assertEqual(len(tool_msgs), 1)
+            self.assertEqual(tool_msgs[0].get("tool_name"), "list_project_files")
             self.assertIn("sample.py", tool_msgs[0]["content"])
             sent_tools = {t["function"]["name"] for t in client.calls[0]["tools"]}
             self.assertIn("list_project_files", sent_tools)
+            self.assertFalse(any(name.startswith("mcp__") for name in sent_tools))
+            mock_mcp.get_ollama_tools.assert_not_called()
             self.assertNotIn("create_file", sent_tools)
             self.assertNotIn("edit_file", sent_tools)
             self.assertNotIn("run_command", sent_tools)

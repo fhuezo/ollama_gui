@@ -3735,6 +3735,10 @@ class BrainstormView(ctk.CTkFrame):
                 ):
                     break
 
+                if speak_enabled and not turn_stop.is_set():
+                    for sent in splitter.flush():
+                        self._voice.enqueue_sentence(sent)
+
                 loop_messages.append(
                     {
                         "role": "assistant",
@@ -3791,7 +3795,7 @@ class BrainstormView(ctk.CTkFrame):
                             tid == self._turn_id and self._on_tool_executed(line, ok, changed, uid)
                         )
                     )
-                    loop_messages.append({"role": "tool", "content": tool_res.output})
+                    loop_messages.append({"role": "tool", "tool_name": t_name, "content": tool_res.output})
 
                 try:
                     refreshed = tools_reg.get_ollama_tools(plan_mode=plan_mode_active)
@@ -3811,7 +3815,11 @@ class BrainstormView(ctk.CTkFrame):
                 self._voice.finish_speech_session()
             elif speak_enabled:
                 self._voice.stop_speaking()
-            self._post_ui(lambda r=result, tid=turn_id: self._finish_turn(user_text, model, r, speak_enabled, tid))
+            self._post_ui(
+                lambda r=result, tid=turn_id: self._finish_turn(
+                    user_text, model, r, speak_enabled, tid, thread_model=executor_model
+                )
+            )
 
         def _err(exc):
             if turn_id != self._turn_id:
@@ -3845,6 +3853,7 @@ class BrainstormView(ctk.CTkFrame):
         result: dict[str, Any],
         speak_enabled: bool,
         turn_id: int | None = None,
+        thread_model: str | None = None,
     ) -> None:
         if turn_id is not None and turn_id != self._turn_id:
             return
@@ -3884,7 +3893,9 @@ class BrainstormView(ctk.CTkFrame):
             m_map = getattr(self, "_model_to_display", None)
             msg_model_label = m_map.get(model, self._model_var.get()) if isinstance(m_map, dict) else self._model_var.get()
             msgs.append({"role": "assistant", "content": content, "thinking": thinking, "model": msg_model_label})
-            updated = self._store.update_thread(self._active_thread.id, messages=msgs, model=model)
+            updated = self._store.update_thread(
+                self._active_thread.id, messages=msgs, model=thread_model or model
+            )
             if updated:
                 self._active_thread = updated
             if self._nav_tab == "Projects":
