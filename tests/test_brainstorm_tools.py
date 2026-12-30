@@ -13,7 +13,7 @@ from unittest.mock import MagicMock, patch
 from ollama_gui.models.data_models import LocalModel
 from ollama_gui.services.brainstorm_tools import BrainstormToolRegistry
 from ollama_gui.services.ollama_client import OllamaClient
-from ollama_gui.services.terminal_runner import CommandResult
+from ollama_gui.services.terminal_runner import CommandResult, normalize_permission_mode
 from ollama_gui.utils.hardware import GPUInfo
 
 
@@ -553,6 +553,113 @@ class TestV16ToolsAndPlanMode(unittest.TestCase):
         self.assertNotIn("edit_file", sub_tool_names)
         self.assertNotIn("run_command", sub_tool_names)
         self.assertNotIn("run_subagent", sub_tool_names)
+
+
+class TestLocalPermissionsEnforcement(unittest.TestCase):
+    """Verify normalize_permission_mode and Local Permissions gating in BrainstormToolRegistry."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name) / "proj"
+        self.root.mkdir()
+        (self.root / "notes.txt").write_text("hello\n", encoding="utf-8")
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_normalize_permission_mode(self) -> None:
+        self.assertEqual(normalize_permission_mode("ask"), "request_review")
+        self.assertEqual(normalize_permission_mode("request_review"), "request_review")
+        self.assertEqual(normalize_permission_mode("auto_readonly"), "auto")
+        self.assertEqual(normalize_permission_mode("auto"), "auto")
+        self.assertEqual(normalize_permission_mode("auto_all"), "turbo")
+        self.assertEqual(normalize_permission_mode("turbo"), "turbo")
+        self.assertEqual(normalize_permission_mode("unknown"), "auto")
+        self.assertEqual(normalize_permission_mode(""), "auto")
+
+    def test_request_review_prompts_for_mutating_sensitive_and_mcp(self) -> None:
+        approval_cb = MagicMock(return_value=False)
+        mock_mcp = MagicMock()
+        reg = BrainstormToolRegistry(
+            lambda: str(self.root),
+            mcp_manager=mock_mcp,
+            permission_mode_getter=lambda: "request_review",
+            tool_approval_cb=approval_cb,
+        )
+
+        # Read-only tool does not prompt
+        read_res = reg.execute("read_file", {"path": "notes.txt"})
+        self.assertTrue(read_res.ok)
+        approval_cb.assert_not_called()
+
+        # Mutating file tool prompts and denies cleanly
+        create_res = reg.execute("create_file", {"path": "new.txt", "content": "abc"})
+        self.assertFalse(create_res.ok)
+        self.assertEqual(create_res.summary, "Denied by user (create_file)")
+        self.assertIn("Local Permissions", create_res.output)
+        self.assertFalse((self.root / "new.txt").exists())
+
+        # Sensitive config tool prompts
+        cfg_res = reg.execute("update_model_settings", {"model": "qwen3:8b", "num_ctx": 8192})
+        self.assertFalse(cfg_res.ok)
+        self.assertEqual(cfg_res.summary, "Denied by user (update_model_settings)")
+
+        # MCP tool prompts
+        mcp_res = reg.execute("mcp__demo__ping", {"x": 1})
+        self.assertFalse(mcp_res.ok)
+        self.assertEqual(mcp_res.summary, "Denied by user (mcp__demo__ping)")
+        mock_mcp.call_tool.assert_not_called()
+
+        self.assertEqual(approval_cb.call_count, 3)
+
+    def test_auto_allows_file_edits_and_prompts_sensitive_tools(self) -> None:
+        approval_cb = MagicMock(return_value=False)
+        mock_mcp = MagicMock()
+        mock_mcp.call_tool.return_value = (True, "pong")
+        reg = BrainstormToolRegistry(
+            lambda: str(self.root),
+            mcp_manager=mock_mcp,
+            permission_mode_getter=lambda: "auto",
+            tool_approval_cb=approval_cb,
+        )
+
+        # File creation is auto-allowed (Undo covers edits)
+        create_res = reg.execute("create_file", {"path": "auto.txt", "content": "ok"})
+        self.assertTrue(create_res.ok)
+        self.assertTrue((self.root / "auto.txt").exists())
+        approval_cb.assert_not_called()
+
+        # MCP tool is auto-allowed under auto
+        mcp_res = reg.execute("mcp__demo__ping", {})
+        self.assertTrue(mcp_res.ok)
+        approval_cb.assert_not_called()
+
+        # add_mcp_server & update_model_settings prompt under auto
+        add_res = reg.execute("add_mcp_server", {"name": "s1", "command": "npx"})
+        self.assertFalse(add_res.ok)
+        self.assertEqual(add_res.summary, "Denied by user (add_mcp_server)")
+
+        upd_res = reg.execute("update_model_settings", {"model": "qwen3:8b", "num_ctx": 8192})
+        self.assertFalse(upd_res.ok)
+        self.assertEqual(upd_res.summary, "Denied by user (update_model_settings)")
+        self.assertEqual(approval_cb.call_count, 2)
+
+    def test_turbo_allows_all_tools_without_prompting(self) -> None:
+        approval_cb = MagicMock(return_value=False)
+        mock_mcp = MagicMock()
+        mock_mcp.call_tool.return_value = (True, "pong")
+        reg = BrainstormToolRegistry(
+            lambda: str(self.root),
+            mcp_manager=mock_mcp,
+            permission_mode_getter=lambda: "turbo",
+            tool_approval_cb=approval_cb,
+        )
+
+        create_res = reg.execute("create_file", {"path": "turbo.txt", "content": "fast"})
+        self.assertTrue(create_res.ok)
+        mcp_res = reg.execute("mcp__demo__ping", {})
+        self.assertTrue(mcp_res.ok)
+        approval_cb.assert_not_called()
 
 
 if __name__ == "__main__":

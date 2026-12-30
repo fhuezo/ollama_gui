@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING
 
 import customtkinter as ctk
 
+from ollama_gui.services.terminal_runner import normalize_permission_mode
 from ollama_gui.utils import config, theme
 
 if TYPE_CHECKING:
@@ -221,9 +222,47 @@ class SettingsView(ctk.CTkFrame):
             progress_color=self.BLUE,
         ).pack(anchor="w", padx=20, pady=(0, 16))
 
+        # --- Default Local Permissions ---
+        card7 = self._card(row=6)
+        ctk.CTkLabel(
+            card7,
+            text="Default Local Permissions",
+            font=ctk.CTkFont(size=14, weight="bold"),
+            text_color=self.TEXT,
+        ).pack(anchor="w", padx=20, pady=(16, 4))
+        ctk.CTkLabel(
+            card7,
+            text="Default Brainstorm agent permission mode on startup (can be overridden per session).",
+            font=ctk.CTkFont(size=11),
+            text_color=self.TEXT_DIM,
+        ).pack(anchor="w", padx=20, pady=(0, 8))
+
+        perm_frame = ctk.CTkFrame(card7, fg_color="transparent")
+        perm_frame.pack(anchor="w", padx=20, pady=(4, 16))
+
+        self._local_perm_var = ctk.StringVar(
+            value=normalize_permission_mode(str(config.get("local_permissions") or "auto"))
+        )
+        for label, value in (
+            ("Request Review", "request_review"),
+            ("Auto", "auto"),
+            ("Turbo", "turbo"),
+        ):
+            ctk.CTkRadioButton(
+                perm_frame,
+                text=label,
+                variable=self._local_perm_var,
+                value=value,
+                font=ctk.CTkFont(size=13),
+                text_color=self.TEXT,
+                fg_color=self.BLUE,
+                hover_color=theme.BLUE_HOVER,
+                border_color=theme.BORDER_STRONG,
+            ).pack(side="left", padx=(0, 16))
+
         # --- Save button ---
         save_row = ctk.CTkFrame(self._scroll, fg_color="transparent")
-        save_row.grid(row=6, column=0, sticky="w", padx=12, pady=(12, 16))
+        save_row.grid(row=7, column=0, sticky="w", padx=12, pady=(12, 16))
 
         ctk.CTkButton(
             save_row,
@@ -290,6 +329,7 @@ class SettingsView(ctk.CTkFrame):
             "connect_timeout": timeout,
             "startup_profile": startup_prof,
             "minimize_to_tray": bool(self._tray_var.get()),
+            "local_permissions": normalize_permission_mode(self._local_perm_var.get()),
         }
         config.save(updates)
 

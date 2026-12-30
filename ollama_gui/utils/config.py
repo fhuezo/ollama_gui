@@ -58,6 +58,7 @@ _DEFAULTS: dict[str, Any] = {
     "brainstorm_persona": "Collaborative Partner",
     "brainstorm_active_skills": [],
     "brainstorm_cmd_policy": "auto_readonly",
+    "local_permissions": "auto",
     "brainstorm_plan_mode": False,
     "minimize_to_tray": True,
 }

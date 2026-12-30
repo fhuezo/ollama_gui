@@ -12,7 +12,29 @@ import time
 from dataclasses import dataclass
 from typing import Callable
 
-VALID_POLICIES = ("ask", "auto_readonly", "auto_all")
+VALID_POLICIES = (
+    "ask",
+    "auto_readonly",
+    "auto_all",
+    "request_review",
+    "auto",
+    "turbo",
+)
+
+_PERMISSION_MODE_MAP: dict[str, str] = {
+    "ask": "request_review",
+    "request_review": "request_review",
+    "auto_readonly": "auto",
+    "auto": "auto",
+    "auto_all": "turbo",
+    "turbo": "turbo",
+}
+
+
+def normalize_permission_mode(mode: str) -> str:
+    """Normalize legacy or new permission mode names to ``request_review``, ``auto``, or ``turbo``."""
+    key = (mode or "").strip().lower() if isinstance(mode, str) else ""
+    return _PERMISSION_MODE_MAP.get(key, "auto")
 
 _BLOCKED_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\brm\s+-[a-z]*r[a-z]*f[a-z]*\s+(/(\*|\s|$)|~(/|\s|$))"),
@@ -197,8 +219,9 @@ class TerminalRunner:
                 category=category,
             )
 
-        needs_approval = self.policy == "ask" or (
-            self.policy == "auto_readonly" and category != "read_only"
+        norm_policy = normalize_permission_mode(self.policy)
+        needs_approval = norm_policy == "request_review" or (
+            norm_policy == "auto" and category != "read_only"
         )
         if needs_approval:
             if self.approval_cb is None:

@@ -19,7 +19,7 @@ from ollama_gui.services.brainstorm_memory import (
     append_project_memory,
     load_project_memory,
 )
-from ollama_gui.services.terminal_runner import compute_unified_diff
+from ollama_gui.services.terminal_runner import compute_unified_diff, normalize_permission_mode
 from ollama_gui.utils import config, hardware
 
 _IGNORED_DIRS = frozenset(
@@ -58,6 +58,11 @@ class ToolResult:
     changed_files: list[str] = field(default_factory=list)
     diff: str = ""
 
+
+MUTATING_FILE_TOOLS = frozenset({"create_file", "edit_file"})
+SENSITIVE_CONFIG_TOOLS = frozenset(
+    {"update_model_settings", "add_mcp_server", "toggle_mcp_server", "apply_profile"}
+)
 
 _MUTATING_TOOLS = frozenset(
     {
@@ -261,6 +266,8 @@ class BrainstormToolRegistry:
         terminal_runner: Any = None,
         stop_event_getter: Callable[[], threading.Event | None] | None = None,
         active_model_getter: Callable[[], str] | None = None,
+        permission_mode_getter: Callable[[], str] | None = None,
+        tool_approval_cb: Callable[[str, str], bool] | None = None,
     ) -> None:
         self._project_root_getter = project_root_getter
         self._app = app
@@ -268,6 +275,8 @@ class BrainstormToolRegistry:
         self._terminal_runner = terminal_runner
         self._stop_event_getter = stop_event_getter
         self._active_model_getter = active_model_getter
+        self._permission_mode_getter = permission_mode_getter
+        self._tool_approval_cb = tool_approval_cb
         self.undo_manager = UndoManager()
 
     # ------------------------------------------------------------------
@@ -1193,6 +1202,34 @@ class BrainstormToolRegistry:
         """Execute a tool by *name* with *arguments*, returning a safe ToolResult."""
         args = dict(arguments) if isinstance(arguments, dict) else {}
         try:
+            if (
+                self._permission_mode_getter is not None
+                and self._tool_approval_cb is not None
+                and name != "run_command"
+            ):
+                mode = normalize_permission_mode(self._permission_mode_getter())
+                needs_approval = False
+                if mode == "request_review":
+                    needs_approval = (
+                        name in MUTATING_FILE_TOOLS
+                        or name in SENSITIVE_CONFIG_TOOLS
+                        or name.startswith("mcp__")
+                    )
+                elif mode == "auto":
+                    needs_approval = name in ("add_mcp_server", "update_model_settings")
+
+                if needs_approval:
+                    try:
+                        detail = json.dumps(args, indent=2, ensure_ascii=False)
+                    except TypeError:
+                        detail = str(args)
+                    if not self._tool_approval_cb(name, detail):
+                        return ToolResult(
+                            ok=False,
+                            summary=f"Denied by user ({name})",
+                            output=f"Tool '{name}' was denied under Local Permissions.",
+                        )
+
             if name.startswith("mcp__"):
                 mgr = self._require_mcp()
                 ok, output = mgr.call_tool(name, args)

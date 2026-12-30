@@ -49,7 +49,11 @@ from ollama_gui.services.plan_tracker import (
     parse_plan_from_markdown,
 )
 from ollama_gui.services.skills_manager import SkillsManager
-from ollama_gui.services.terminal_runner import TerminalRunner, get_git_status_map
+from ollama_gui.services.terminal_runner import (
+    TerminalRunner,
+    get_git_status_map,
+    normalize_permission_mode,
+)
 from ollama_gui.services.voice_engine import (
     BRAINSTORM_SYSTEM_PROMPT,
     KOKORO_VOICES,
@@ -66,6 +70,10 @@ from ollama_gui.views.components.artifact_drawer import ArtifactDrawer
 from ollama_gui.views.components.confirmation_dialog import ConfirmationDialog
 from ollama_gui.views.components.markdown_transcript import MarkdownTranscriptHelper
 from ollama_gui.views.components.mcp_dialog import MCPManagerDialog
+from ollama_gui.views.components.permissions_popover import (
+    LocalPermissionsPopover,
+    format_permission_pill,
+)
 from ollama_gui.views.components.skills_dialog import SkillsManagerDialog
 from ollama_gui.views.components.tooltip import ToolTip, create_help_icon
 
@@ -282,10 +290,14 @@ class BrainstormView(ctk.CTkFrame):
         self._drawer_visible: bool = False
         self._git_status_map: dict[str, str] = {}
 
-        cmd_policy = str(config.get("brainstorm_cmd_policy") or "auto_readonly")
-        if cmd_policy not in ("ask", "auto_readonly", "auto_all"):
-            cmd_policy = "auto_readonly"
-        self._terminal = TerminalRunner(policy=cmd_policy, approval_cb=self._approve_command)
+        self._permission_mode: str = normalize_permission_mode(
+            str(config.get("local_permissions") or config.get("brainstorm_cmd_policy") or "auto")
+        )
+        self._perm_popover: LocalPermissionsPopover | None = None
+        self._terminal = TerminalRunner(
+            policy=self._permission_mode,
+            approval_cb=self._approve_command,
+        )
 
         shared_mcp = getattr(app, "mcp_manager", None)
         self._owns_mcp = shared_mcp is None
@@ -297,6 +309,8 @@ class BrainstormView(ctk.CTkFrame):
             terminal_runner=self._terminal,
             stop_event_getter=lambda: self._stop_event,
             active_model_getter=lambda: self._display_to_model.get(self._model_var.get(), ""),
+            permission_mode_getter=lambda: self._permission_mode,
+            tool_approval_cb=self._approve_tool_action,
         )
 
         self._deps_ok, self._missing_deps = self._voice.check_dependencies()
@@ -794,31 +808,6 @@ class BrainstormView(ctk.CTkFrame):
             "Skills, Persona & Project Rules\n\n"
             "Choose a constructive persona, toggle reusable Markdown skills,\n"
             "and view auto-loaded AGENTS.md / CLAUDE.md project rules.",
-        )
-
-        _policy_to_label = {"ask": "Ask", "auto_readonly": "Auto RO", "auto_all": "Auto All"}
-        self._cmd_policy_var = ctk.StringVar(value=_policy_to_label.get(self._terminal.policy, "Auto RO"))
-        self._cmd_policy_menu = ctk.CTkOptionMenu(
-            agent_bar,
-            variable=self._cmd_policy_var,
-            values=["Ask", "Auto RO", "Auto All"],
-            width=82,
-            height=24,
-            corner_radius=6,
-            fg_color=theme.SURFACE,
-            button_color=theme.SURFACE_HOVER,
-            button_hover_color=self.BLUE,
-            text_color=self.TEXT,
-            font=ctk.CTkFont(size=10),
-            command=self._on_cmd_policy_changed,
-        )
-        self._cmd_policy_menu.pack(side="left", padx=(0, 6))
-        ToolTip(
-            self._cmd_policy_menu,
-            "Terminal Command Policy\n\n"
-            "• Ask: Prompt before every command.\n"
-            "• Auto RO: Auto-run read-only checks (git status, pytest, ruff); ask for mutating.\n"
-            "• Auto All: Run non-blocked commands without prompting.",
         )
 
         self._panel_btn = ctk.CTkButton(
@@ -1507,6 +1496,30 @@ class BrainstormView(ctk.CTkFrame):
             "Press Enter to send, Shift+Enter for a newline.",
         )
 
+        perm_label, perm_color = format_permission_pill(self._permission_mode)
+        self._perm_btn = ctk.CTkButton(
+            input_row,
+            text=perm_label,
+            width=136,
+            height=50,
+            corner_radius=8,
+            fg_color=theme.SURFACE,
+            hover_color=theme.SURFACE_HOVER,
+            border_width=1,
+            border_color=theme.BORDER,
+            text_color=perm_color,
+            font=ctk.CTkFont(size=11, weight="bold"),
+            command=self._open_permissions_popover,
+        )
+        self._perm_btn.grid(row=0, column=1, padx=(0, 8))
+        ToolTip(
+            self._perm_btn,
+            "Local Permissions (session override)\n\n"
+            "• Request Review: Ask before commands, edits, or MCP tools.\n"
+            "• Auto: Auto-allow read-only commands & reversible file edits.\n"
+            "• Turbo: Run all commands and tools without prompting.",
+        )
+
         self._send_btn = ctk.CTkButton(
             input_row,
             text="Send ➤",
@@ -1518,7 +1531,7 @@ class BrainstormView(ctk.CTkFrame):
             font=ctk.CTkFont(size=12, weight="bold"),
             command=self._send_text_input,
         )
-        self._send_btn.grid(row=0, column=1)
+        self._send_btn.grid(row=0, column=2)
         ToolTip(self._send_btn, "Send Text Message\n\nSends your typed prompt using the active project context and thread.")
 
         for w in (self, self._transcript, self._transcript._textbox, self._input_box, self._input_box._textbox):
@@ -2944,11 +2957,109 @@ class BrainstormView(ctk.CTkFrame):
             "dim",
         )
 
-    def _on_cmd_policy_changed(self, label: str) -> None:
-        mapping = {"Ask": "ask", "Auto RO": "auto_readonly", "Auto All": "auto_all"}
-        policy = mapping.get(label, "auto_readonly")
-        self._terminal.policy = policy
-        config.save({"brainstorm_cmd_policy": policy})
+    def _open_permissions_popover(self) -> None:
+        if self._perm_popover is not None and self._perm_popover.winfo_exists():
+            self._perm_popover.destroy()
+            self._perm_popover = None
+            return
+        settings_default = normalize_permission_mode(str(config.get("local_permissions") or "auto"))
+        self._perm_popover = LocalPermissionsPopover(
+            self,
+            anchor_widget=self._perm_btn,
+            current_mode=self._permission_mode,
+            settings_default=settings_default,
+            on_select=self._on_permission_mode_selected,
+        )
+
+    def _on_permission_mode_selected(self, mode: str) -> None:
+        norm = normalize_permission_mode(mode)
+        self._permission_mode = norm
+        self._terminal.policy = norm
+        label, color = format_permission_pill(norm)
+        if hasattr(self, "_perm_btn") and self._perm_btn.winfo_exists():
+            self._perm_btn.configure(text=label, text_color=color)
+
+    def _approve_tool_action(self, action_label: str, detail: str) -> bool:
+        """Prompt user on the Tk main thread before running a gated tool action."""
+        if not self.winfo_exists():
+            return False
+        done_evt = threading.Event()
+        decision = {"allow": False}
+
+        def _show_modal() -> None:
+            if not self.winfo_exists():
+                done_evt.set()
+                return
+            dlg = ctk.CTkToplevel(self)
+            dlg.title("Approve Tool Action")
+            dlg.configure(fg_color=theme.BG)
+            dlg.transient(self)
+            dlg.grab_set()
+            dlg.focus_force()
+
+            def _finish(allow: bool) -> None:
+                if not done_evt.is_set():
+                    decision["allow"] = allow
+                    done_evt.set()
+                if dlg.winfo_exists():
+                    dlg.destroy()
+
+            dlg.protocol("WM_DELETE_WINDOW", lambda: _finish(False))
+            dlg.bind("<Escape>", lambda _: _finish(False))
+
+            ctk.CTkLabel(
+                dlg,
+                text=f"Allow {action_label}?",
+                font=ctk.CTkFont(size=14, weight="bold"),
+                text_color=theme.TEXT,
+                anchor="w",
+            ).pack(fill="x", padx=16, pady=(14, 6))
+
+            detail_box = ctk.CTkTextbox(
+                dlg,
+                height=100,
+                fg_color=theme.CARD_BG,
+                border_color=theme.BORDER,
+                border_width=1,
+                text_color=theme.TEXT,
+                font=ctk.CTkFont(family="Consolas", size=11),
+                wrap="word",
+            )
+            detail_box.pack(fill="both", expand=True, padx=16, pady=(0, 12))
+            detail_box.insert("1.0", detail or "(no arguments)")
+            detail_box.configure(state="disabled")
+
+            btn_row = ctk.CTkFrame(dlg, fg_color="transparent")
+            btn_row.pack(fill="x", padx=16, pady=(0, 14))
+            ctk.CTkButton(
+                btn_row,
+                text="Deny",
+                width=84,
+                height=30,
+                corner_radius=6,
+                fg_color=theme.SURFACE,
+                hover_color=theme.SURFACE_HOVER,
+                text_color=theme.TEXT,
+                command=lambda: _finish(False),
+            ).pack(side="right", padx=(8, 0))
+            ctk.CTkButton(
+                btn_row,
+                text="Allow",
+                width=84,
+                height=30,
+                corner_radius=6,
+                fg_color=theme.GREEN,
+                hover_color=theme.GREEN_HOVER,
+                text_color="#ffffff",
+                font=ctk.CTkFont(weight="bold"),
+                command=lambda: _finish(True),
+            ).pack(side="right")
+
+            theme.center_window(dlg, self, 480, 240)
+
+        self.after(0, _show_modal)
+        done_evt.wait(timeout=120.0)
+        return bool(decision["allow"])
 
     def _toggle_artifact_drawer(self) -> None:
         if self._drawer_visible:
