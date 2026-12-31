@@ -2,15 +2,20 @@
 
 from __future__ import annotations
 
+import base64
 import sys
 import tempfile
 import threading
 import unittest
+import zipfile
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import customtkinter as ctk
+
 from ollama_gui.services import audio_chimes, brainstorm_memory
+from ollama_gui.utils import config
 
 try:
     import numpy as np
@@ -316,6 +321,262 @@ class TestFormatToolLogLine(unittest.TestCase):
             format_tool_log_line("list_ollama_models", {"ignored": "x"}, "3 model(s)"),
             "🔧 list_ollama_models → 3 model(s)\n",
         )
+
+
+class TestBrainstormAttachments(unittest.TestCase):
+    """Tests for universal file & image attachment loaders, formatters, and BrainstormView chips."""
+
+    def test_load_attachment_file_text_code_and_repo_doc(self) -> None:
+        from ollama_gui.views.brainstorm_view import load_attachment_file
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            md_path = root / "notes.md"
+            md_path.write_text("# Title\n\nSome notes.", encoding="utf-8")
+            py_path = root / "script.py"
+            py_path.write_text("print('hi')\n", encoding="utf-8")
+            json_path = root / "data.json"
+            json_path.write_text('{"ok": true}\n', encoding="utf-8")
+
+            res_md = load_attachment_file(md_path)
+            self.assertEqual(res_md["kind"], "file")
+            self.assertEqual(res_md["name"], "notes.md")
+            self.assertEqual(res_md["content"], "# Title\n\nSome notes.")
+            self.assertEqual(res_md["chars"], len("# Title\n\nSome notes."))
+            self.assertFalse(res_md["truncated"])
+
+            res_py = load_attachment_file(py_path)
+            self.assertEqual(res_py["kind"], "file")
+            self.assertIn("print('hi')", res_py["content"])
+
+            res_json = load_attachment_file(json_path)
+            self.assertEqual(res_json["kind"], "file")
+            self.assertIn('"ok": true', res_json["content"])
+
+        repo_doc = Path(__file__).resolve().parent.parent / "docs" / "BLENDER_MCP_SETUP.md"
+        if repo_doc.is_file():
+            doc_res = load_attachment_file(repo_doc)
+            self.assertEqual(doc_res["kind"], "file")
+            self.assertEqual(doc_res["name"], "BLENDER_MCP_SETUP.md")
+            self.assertGreater(doc_res["chars"], 0)
+
+    def test_load_attachment_file_truncation(self) -> None:
+        from ollama_gui.views.brainstorm_view import load_attachment_file
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            big_path = Path(tmpdir) / "big.txt"
+            big_path.write_text("A" * 200, encoding="utf-8")
+            res = load_attachment_file(big_path, max_chars=50)
+            self.assertTrue(res["truncated"])
+            self.assertEqual(res["chars"], 200)
+            self.assertEqual(res["content"], ("A" * 50) + "\n\n[... truncated ...]")
+
+    def test_load_attachment_file_image_png(self) -> None:
+        from PIL import Image
+
+        from ollama_gui.views.brainstorm_view import load_attachment_file
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            img_path = Path(tmpdir) / "sample.png"
+            Image.new("RGB", (32, 24), color=(10, 120, 240)).save(img_path, format="PNG")
+            res = load_attachment_file(img_path)
+            self.assertEqual(res["kind"], "image")
+            self.assertEqual(res["name"], "sample.png")
+            raw = base64.b64decode(res["b64"])
+            self.assertTrue(raw.startswith(b"\x89PNG"))
+
+    def test_load_attachment_file_docx(self) -> None:
+        from ollama_gui.views.brainstorm_view import load_attachment_file
+
+        xml = (
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+            "<w:body>"
+            "<w:p><w:r><w:t>First paragraph.</w:t></w:r></w:p>"
+            "<w:p><w:r><w:t>Second </w:t></w:r><w:r><w:t>line.</w:t></w:r></w:p>"
+            "</w:body>"
+            "</w:document>"
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            docx_path = Path(tmpdir) / "sample.docx"
+            with zipfile.ZipFile(docx_path, "w") as zf:
+                zf.writestr("word/document.xml", xml.encode("utf-8"))
+            res = load_attachment_file(docx_path)
+            self.assertEqual(res["kind"], "file")
+            self.assertEqual(res["name"], "sample.docx")
+            self.assertEqual(res["content"], "First paragraph.\nSecond line.")
+            self.assertFalse(res["truncated"])
+
+    def test_load_attachment_file_rejects_binary_and_missing(self) -> None:
+        from ollama_gui.views.brainstorm_view import load_attachment_file
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            bin_path = Path(tmpdir) / "blob.bin"
+            bin_path.write_bytes(b"ELF\x00\x01\x02\x03")
+            with self.assertRaises(ValueError):
+                load_attachment_file(bin_path)
+            with self.assertRaises(FileNotFoundError):
+                load_attachment_file(Path(tmpdir) / "does_not_exist.txt")
+
+    def test_format_attached_file_label(self) -> None:
+        from ollama_gui.views.brainstorm_view import format_attached_file_label
+
+        self.assertEqual(
+            format_attached_file_label({"name": "notes.txt", "chars": 512, "truncated": False}),
+            "notes.txt (512 B)",
+        )
+        self.assertEqual(
+            format_attached_file_label({"name": "BLENDER_MCP_SETUP.md", "chars": 4301, "truncated": False}),
+            "BLENDER_MCP_SETUP.md (4.2 KB)",
+        )
+        self.assertEqual(
+            format_attached_file_label({"name": "huge.log", "chars": 10240, "truncated": True}),
+            "huge.log (10.0 KB, truncated)",
+        )
+
+    def test_format_attached_files_for_prompt(self) -> None:
+        from ollama_gui.views.brainstorm_view import format_attached_files_for_prompt
+
+        self.assertEqual(format_attached_files_for_prompt("Hello", []), "Hello")
+
+        files = [{"name": "BLENDER_MCP_SETUP.md", "content": "# Setup\nRun blender."}]
+        out = format_attached_files_for_prompt("Summarize this", files)
+        self.assertIn("Summarize this", out)
+        self.assertIn('<attached_file name="BLENDER_MCP_SETUP.md">\n# Setup\nRun blender.\n</attached_file>', out)
+
+        out_empty = format_attached_files_for_prompt("   ", files)
+        self.assertTrue(out_empty.startswith("Please review the attached file(s).\n\n"))
+        self.assertIn('<attached_file name="BLENDER_MCP_SETUP.md">', out_empty)
+
+    def test_brainstorm_view_attachment_chips_and_transcript_rendering(self) -> None:
+        from ollama_gui.services.brainstorm_store import BrainstormStore
+        from ollama_gui.views.brainstorm_view import BrainstormView
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = Path(tmpdir)
+            orig_dir, orig_file, orig_cache = config._CONFIG_DIR, config._CONFIG_FILE, config._config
+            config._CONFIG_DIR = tmp_path
+            config._CONFIG_FILE = tmp_path / "config.json"
+            config._config = None
+
+            root = ctk.CTk()
+            root.withdraw()
+            view = None
+            try:
+                fake_app = MagicMock()
+                fake_app.mcp_manager = MagicMock()
+                fake_app.mcp_manager.list_servers.return_value = []
+                store = BrainstormStore(store_file=tmp_path / "threads.json")
+
+                with (
+                    patch("ollama_gui.views.brainstorm_view.BrainstormStore", return_value=store),
+                    patch("ollama_gui.views.brainstorm_view.GlobalHotkeyManager") as mock_hk,
+                    patch.object(BrainstormView, "_refresh_audio_devices"),
+                ):
+                    mock_hk.return_value.start.return_value = (False, "disabled")
+                    view = BrainstormView(root, app=fake_app)
+                    root.update()
+
+                f1 = {
+                    "kind": "file",
+                    "name": "notes.txt",
+                    "path": str(tmp_path / "notes.txt"),
+                    "content": "SECRET_FILE_BODY_LINE",
+                    "chars": 21,
+                    "truncated": False,
+                }
+                view._add_pending_files([f1])
+                root.update()
+
+                self.assertEqual(len(view._pending_files), 1)
+                self.assertEqual(view._file_badge.cget("text"), "📄 notes.txt ✕")
+                self.assertEqual(view._attach_chip_frame.winfo_manager(), "grid")
+                self.assertEqual(view._file_badge.winfo_manager(), "pack")
+                self.assertEqual(view._shot_badge.winfo_manager(), "")
+
+                # Coexist with image attachment
+                view._add_pending_images(["ZmFrZV9iNjQ="])
+                root.update()
+                self.assertEqual(view._shot_badge.winfo_manager(), "pack")
+                self.assertEqual(view._file_badge.winfo_manager(), "pack")
+
+                # Clearing files preserves pending images
+                view._clear_pending_files()
+                root.update()
+                self.assertEqual(view._pending_files, [])
+                self.assertEqual(view._pending_images, ["ZmFrZV9iNjQ="])
+                self.assertEqual(view._file_badge.winfo_manager(), "")
+                self.assertEqual(view._shot_badge.winfo_manager(), "pack")
+                self.assertEqual(view._attach_chip_frame.winfo_manager(), "grid")
+
+                # Clearing images hides the strip completely
+                view._clear_pending_screenshot()
+                root.update()
+                self.assertEqual(view._pending_images, [])
+                self.assertEqual(view._attach_chip_frame.winfo_manager(), "")
+
+                # Verify _send_text_input allows sending with empty text when files are pending
+                view._add_pending_files([f1])
+                view._input_box.delete("1.0", "end")
+                with patch.object(view, "_start_turn") as mock_start:
+                    view._send_text_input()
+                mock_start.assert_called_once_with("Please review the attached file(s).")
+                view._clear_pending_files()
+
+                # Verify _start_turn + _finish_turn saves full <attached_file> in m["content"]
+                # while keeping display_text + attached_files compact in transcript
+                view._display_to_model = {"Gemma 4": "gemma4"}
+                view._model_to_display = {"gemma4": "Gemma 4"}
+                view._model_var.set("Gemma 4")
+                thread = store.create_thread(project_path="", model="gemma4")
+                view._active_thread = thread
+                view._add_pending_files([f1])
+                with (
+                    patch.object(
+                        fake_app.client,
+                        "chat",
+                        return_value={"content": "Looks good!", "thinking": "", "tool_calls": [], "meta": {}},
+                    ),
+                    patch(
+                        "ollama_gui.views.brainstorm_view.run_in_thread",
+                        side_effect=lambda fn, on_success=None, on_error=None: on_success(fn()) if on_success else fn(),
+                    ),
+                ):
+                    view._start_turn("Check this file")
+                    root.update()
+
+                saved_user = view._active_thread.messages[0]
+                self.assertIn('<attached_file name="notes.txt">', saved_user["content"])
+                self.assertIn("SECRET_FILE_BODY_LINE", saved_user["content"])
+                self.assertEqual(saved_user["display_text"], "Check this file")
+                self.assertEqual(saved_user["attached_files"], ["notes.txt (21 B)"])
+
+                # Follow-up API messages include full attached content from thread history
+                followup_msgs = view._build_api_messages("And what about line 1?")
+                self.assertTrue(
+                    any("SECRET_FILE_BODY_LINE" in m.get("content", "") for m in followup_msgs if m.get("role") == "user")
+                )
+
+                # Re-rendering thread shows compact chip + display_text without dumping raw XML
+                view._render_active_thread()
+                root.update()
+                transcript_text = view._transcript._textbox.get("1.0", "end")
+                self.assertIn("📄 [Attached: notes.txt (21 B)]", transcript_text)
+                self.assertIn("Check this file", transcript_text)
+                self.assertNotIn("SECRET_FILE_BODY_LINE", transcript_text)
+            finally:
+                if view is not None:
+                    try:
+                        view.shutdown()
+                    except Exception:
+                        pass
+                try:
+                    root.destroy()
+                except Exception:
+                    pass
+                config._CONFIG_DIR = orig_dir
+                config._CONFIG_FILE = orig_file
+                config._config = orig_cache
 
 
 if __name__ == "__main__":

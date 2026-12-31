@@ -13,6 +13,8 @@ import sys
 import threading
 import time
 import tkinter as tk
+import xml.etree.ElementTree as ET
+import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
 from tkinter import filedialog
@@ -87,6 +89,124 @@ if TYPE_CHECKING:
 
 
 _INTERRUPTED_MARKER = "[Interrupted aloud here — remaining response was not heard by the user.]"
+
+_IMAGE_EXTENSIONS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif"})
+_MAX_ATTACHED_FILE_CHARS = 60_000
+_MAX_ATTACHED_RAW_BYTES = 5 * 1024 * 1024
+
+
+def _encode_pil_image(img: Any) -> str:
+    """Resize image (max 1280px), normalize mode safely, and return PNG base64."""
+    work = img.copy()
+    work.thumbnail((1280, 1280))
+    if work.mode not in ("RGB", "RGBA"):
+        has_alpha = "A" in work.mode or "transparency" in getattr(work, "info", {})
+        work = work.convert("RGBA" if has_alpha else "RGB")
+    buf = io.BytesIO()
+    work.save(buf, format="PNG")
+    return base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+def _extract_docx_text(file_path: Path) -> str:
+    """Extract plain paragraph text from a .docx archive's word/document.xml."""
+    try:
+        with zipfile.ZipFile(file_path, "r") as zf:
+            xml_bytes = zf.read("word/document.xml")
+    except (zipfile.BadZipFile, KeyError, OSError) as exc:
+        raise ValueError(f"'{file_path.name}' is not a valid DOCX document.") from exc
+
+    try:
+        root = ET.fromstring(xml_bytes)
+    except ET.ParseError as exc:
+        raise ValueError(f"'{file_path.name}' contains malformed DOCX XML.") from exc
+
+    paragraphs: list[str] = []
+    for elem in root.iter():
+        if elem.tag.endswith("}p") or elem.tag in ("w:p", "p"):
+            parts: list[str] = []
+            for child in elem.iter():
+                if (child.tag.endswith("}t") or child.tag in ("w:t", "t")) and child.text:
+                    parts.append(child.text)
+            if parts:
+                paragraphs.append("".join(parts))
+    return "\n".join(paragraphs)
+
+
+def load_attachment_file(file_path: str | Path, max_chars: int = _MAX_ATTACHED_FILE_CHARS) -> dict[str, Any]:
+    """Load an image, DOCX, or UTF-8 text/code file into a normalized Brainstorm attachment dict."""
+    p = Path(file_path)
+    if not p.exists() or not p.is_file():
+        raise FileNotFoundError(f"File not found: {p}")
+
+    ext = p.suffix.lower()
+    if ext in _IMAGE_EXTENSIONS:
+        from PIL import Image
+
+        with Image.open(p) as im:
+            b64 = _encode_pil_image(im)
+        return {"kind": "image", "name": p.name, "path": str(p), "b64": b64}
+
+    if ext == ".docx":
+        full_text = _extract_docx_text(p)
+    else:
+        size = p.stat().st_size
+        if size > _MAX_ATTACHED_RAW_BYTES:
+            raise ValueError(
+                f"'{p.name}' exceeds the {_MAX_ATTACHED_RAW_BYTES // (1024 * 1024)} MB attachment limit."
+            )
+        raw = p.read_bytes()
+        if b"\x00" in raw[:4096]:
+            raise ValueError(
+                f"'{p.name}' appears to be a binary file and cannot be attached as text or image."
+            )
+        full_text = raw.decode("utf-8", errors="replace").replace("\r\n", "\n")
+
+    truncated = len(full_text) > max_chars
+    text = (full_text[:max_chars] + "\n\n[... truncated ...]") if truncated else full_text
+    return {
+        "kind": "file",
+        "name": p.name,
+        "path": str(p),
+        "content": text,
+        "chars": len(full_text),
+        "truncated": truncated,
+    }
+
+
+def format_attached_file_label(file_info: dict[str, Any]) -> str:
+    """Format a compact display label for an attached file (e.g. 'BLENDER_MCP_SETUP.md (4.2 KB)')."""
+    name = str(file_info.get("name") or "file")
+    raw_chars = file_info.get("chars")
+    if isinstance(raw_chars, (int, float)) and raw_chars >= 0:
+        chars = int(raw_chars)
+    else:
+        chars = len(str(file_info.get("content") or ""))
+    if chars < 1024:
+        size_str = f"{chars} B"
+    elif chars < 1024 * 1024:
+        size_str = f"{chars / 1024:.1f} KB"
+    else:
+        size_str = f"{chars / (1024 * 1024):.1f} MB"
+    if file_info.get("truncated"):
+        return f"{name} ({size_str}, truncated)"
+    return f"{name} ({size_str})"
+
+
+def format_attached_files_for_prompt(user_text: str, attached_files: list[dict[str, Any]]) -> str:
+    """Wrap attached file contents in <attached_file> XML blocks appended to user_text."""
+    if not attached_files:
+        return user_text
+    blocks: list[str] = []
+    for item in attached_files:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("name") or "file")
+        content = str(item.get("content") or "")
+        blocks.append(f'<attached_file name="{name}">\n{content}\n</attached_file>')
+    if not blocks:
+        return user_text
+    prompt_head = user_text.strip() or "Please review the attached file(s)."
+    return f"{prompt_head}\n\n" + "\n\n".join(blocks)
 
 _TOOL_PREVIEW_KEYS: dict[str, tuple[str, ...]] = {
     "web_search": ("query",),
@@ -327,6 +447,8 @@ class BrainstormView(ctk.CTkFrame):
         self._sync_heard_prefix: str = ""
         self._sync_saved_turn_id: int = 0
         self._sync_turn_user_text: str = ""
+        self._sync_turn_display_text: str = ""
+        self._sync_turn_attached_files: list[str] = []
         self._sync_turn_model_label: str = ""
         self._sync_turn_thread_model: str = ""
         self._turn_user_ts: str = ""
@@ -360,6 +482,7 @@ class BrainstormView(ctk.CTkFrame):
         self._project_labels: list[str] = []
         self._pending_images: list[str] = []
         self._pending_image_b64: str | None = None
+        self._pending_files: list[dict[str, Any]] = []
         self._search_matches: list[tuple[str, str]] = []
         self._search_idx: int = 0
         self._compacting: bool = False
@@ -1142,7 +1265,7 @@ class BrainstormView(ctk.CTkFrame):
         input_row.grid(row=5, column=0, sticky="ew", padx=14, pady=(0, 12))
         input_row.grid_columnconfigure(0, weight=1)
 
-        # Attachment chip strip (shown above input when _pending_images is non-empty)
+        # Attachment chip strip (shown above input when _pending_images or _pending_files is non-empty)
         self._attach_chip_frame = ctk.CTkFrame(input_row, fg_color="transparent")
         self._shot_badge = ctk.CTkButton(
             self._attach_chip_frame,
@@ -1156,8 +1279,24 @@ class BrainstormView(ctk.CTkFrame):
             font=ctk.CTkFont(size=10, weight="bold"),
             command=self._clear_pending_screenshot,
         )
-        self._shot_badge.pack(side="left")
         ToolTip(self._shot_badge, "Pending Image Attachments\n\nClick to remove all attached images before sending.")
+
+        self._file_badge = ctk.CTkButton(
+            self._attach_chip_frame,
+            text="📄 1 file ✕",
+            width=110,
+            height=22,
+            corner_radius=6,
+            fg_color=self.GREEN,
+            hover_color=theme.GREEN_HOVER,
+            text_color="#ffffff",
+            font=ctk.CTkFont(size=10, weight="bold"),
+            command=self._clear_pending_files,
+        )
+        ToolTip(
+            self._file_badge,
+            "Pending File Attachments\n\nClick to remove attached text/code/doc files before sending.",
+        )
 
         self._input_box = ctk.CTkTextbox(
             input_row,
@@ -1178,8 +1317,8 @@ class BrainstormView(ctk.CTkFrame):
         self._input_box._textbox.bind("<Control-V>", self._on_paste_clipboard)
         ToolTip(
             self._input_box,
-            "Hybrid Text & Image Composer\n\n"
-            "Type prompts or paste screenshots/images directly with Ctrl+V.\n"
+            "Hybrid Text, File & Image Composer\n\n"
+            "Type prompts or paste screenshots/files directly with Ctrl+V.\n"
             "Press Enter to send, Shift+Enter for a newline.",
         )
 
@@ -1217,13 +1356,13 @@ class BrainstormView(ctk.CTkFrame):
             border_color=theme.BORDER,
             text_color=self.TEXT,
             font=ctk.CTkFont(size=14),
-            command=self._attach_image_file,
+            command=self._attach_files,
         )
         self._attach_btn.grid(row=1, column=2, padx=(0, 4))
         ToolTip(
             self._attach_btn,
-            "Attach Image File(s)\n\n"
-            "Browse for one or more images (PNG, JPEG, WebP) to attach\n"
+            "Attach File(s) or Image(s)\n\n"
+            "Attach Markdown, text, code, JSON, CSV, DOCX, or image files\n"
             "to your next turn.",
         )
 
@@ -2191,7 +2330,13 @@ class BrainstormView(ctk.CTkFrame):
             ts_arg = ts_val if isinstance(ts_val, str) else ""
             if role == "user":
                 self._append_speaker_header("You", "user", ts_arg)
-                self._append_text(f"{content}\n\n")
+                attached = m.get("attached_files")
+                if isinstance(attached, list) and attached:
+                    joined = ", ".join(str(x) for x in attached)
+                    self._append_text(f"📄 [Attached: {joined}]\n", "dim")
+                display = m.get("display_text")
+                shown_text = str(display) if isinstance(display, str) and display else content
+                self._append_text(f"{shown_text}\n\n")
             else:
                 model_label = str(m.get("model") or self._model_var.get())
                 self._append_speaker_header(model_label, "assistant", ts_arg)
@@ -2904,8 +3049,15 @@ class BrainstormView(ctk.CTkFrame):
 
     def _send_text_input(self) -> None:
         text = self._input_box.get("1.0", "end").strip()
+        has_images = bool(getattr(self, "_pending_images", None) or getattr(self, "_pending_image_b64", None))
+        has_files = bool(getattr(self, "_pending_files", None))
         if not text:
-            return
+            if has_files:
+                text = "Please review the attached file(s)."
+            elif has_images:
+                text = "Please inspect the attached image(s)."
+            else:
+                return
         if self._generating or self._voice.is_speaking or self._voice.is_speech_session_active:
             self._interrupt_all()
         self._input_box.delete("1.0", "end")
@@ -3312,14 +3464,34 @@ class BrainstormView(ctk.CTkFrame):
     @staticmethod
     def _encode_image_pil(img: Any) -> str:
         """Resize image (max 1280px), normalize mode safely, and return PNG base64."""
-        work = img.copy()
-        work.thumbnail((1280, 1280))
-        if work.mode not in ("RGB", "RGBA"):
-            has_alpha = "A" in work.mode or "transparency" in getattr(work, "info", {})
-            work = work.convert("RGBA" if has_alpha else "RGB")
-        buf = io.BytesIO()
-        work.save(buf, format="PNG")
-        return base64.b64encode(buf.getvalue()).decode("ascii")
+        return _encode_pil_image(img)
+
+    def _refresh_attachment_chips(self) -> None:
+        has_imgs = bool(getattr(self, "_pending_images", None))
+        has_files = bool(getattr(self, "_pending_files", None))
+        shot_badge = getattr(self, "_shot_badge", None)
+        file_badge = getattr(self, "_file_badge", None)
+        chip_frame = getattr(self, "_attach_chip_frame", None)
+
+        if shot_badge is not None and shot_badge.winfo_exists():
+            if has_imgs:
+                if shot_badge.winfo_manager() == "":
+                    shot_badge.pack(side="left", padx=(0, 6))
+            elif shot_badge.winfo_manager() != "":
+                shot_badge.pack_forget()
+
+        if file_badge is not None and file_badge.winfo_exists():
+            if has_files:
+                if file_badge.winfo_manager() == "":
+                    file_badge.pack(side="left", padx=(0, 6))
+            elif file_badge.winfo_manager() != "":
+                file_badge.pack_forget()
+
+        if chip_frame is not None and chip_frame.winfo_exists():
+            if has_imgs or has_files:
+                chip_frame.grid(row=0, column=0, columnspan=5, sticky="w", pady=(0, 4))
+            else:
+                chip_frame.grid_forget()
 
     def _add_pending_images(self, b64_list: list[str]) -> None:
         clean = [b for b in b64_list if isinstance(b, str) and b]
@@ -3331,8 +3503,31 @@ class BrainstormView(ctk.CTkFrame):
         label = f"🖼 {count} image{'s' if count != 1 else ''} ✕"
         if hasattr(self, "_shot_badge") and self._shot_badge.winfo_exists():
             self._shot_badge.configure(text=label)
-        if hasattr(self, "_attach_chip_frame") and self._attach_chip_frame.winfo_exists():
-            self._attach_chip_frame.grid(row=0, column=0, columnspan=5, sticky="w", pady=(0, 4))
+        self._refresh_attachment_chips()
+
+    def _add_pending_files(self, files: list[dict[str, Any]]) -> None:
+        clean = [dict(f) for f in files if isinstance(f, dict) and f.get("kind") == "file"]
+        if not clean:
+            return
+        existing_paths = {str(f.get("path") or "") for f in self._pending_files if f.get("path")}
+        for item in clean:
+            path_key = str(item.get("path") or "")
+            if path_key and path_key in existing_paths:
+                self._pending_files = [
+                    f for f in self._pending_files if str(f.get("path") or "") != path_key
+                ]
+            if path_key:
+                existing_paths.add(path_key)
+            self._pending_files.append(item)
+        count = len(self._pending_files)
+        if count == 1:
+            name = truncate(str(self._pending_files[0].get("name") or "file"), 28)
+            label = f"📄 {name} ✕"
+        else:
+            label = f"📄 {count} files ✕"
+        if hasattr(self, "_file_badge") and self._file_badge.winfo_exists():
+            self._file_badge.configure(text=label)
+        self._refresh_attachment_chips()
 
     def _on_paste_clipboard(self, _event=None) -> str | None:
         try:
@@ -3352,48 +3547,84 @@ class BrainstormView(ctk.CTkFrame):
             self._append_text("🖼 Pasted image from clipboard.\n\n", "dim")
             return "break"
         if isinstance(clip, (list, tuple)):
-            img_exts = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif"}
-            encoded: list[str] = []
+            encoded_imgs: list[str] = []
+            loaded_files: list[dict[str, Any]] = []
+            skipped_names: list[str] = []
             for item in clip:
                 p = Path(str(item))
-                if p.is_file() and p.suffix.lower() in img_exts:
-                    try:
-                        with Image.open(p) as im:
-                            encoded.append(self._encode_image_pil(im))
-                    except Exception:
-                        pass
-            if encoded:
-                self._add_pending_images(encoded)
-                self._append_text(f"🖼 Pasted {len(encoded)} image(s) from clipboard.\n\n", "dim")
+                if not p.is_file():
+                    continue
+                try:
+                    loaded = load_attachment_file(p)
+                except Exception:
+                    skipped_names.append(p.name)
+                    continue
+                if loaded.get("kind") == "image":
+                    b64 = loaded.get("b64")
+                    if isinstance(b64, str) and b64:
+                        encoded_imgs.append(b64)
+                elif loaded.get("kind") == "file":
+                    loaded_files.append(loaded)
+            if encoded_imgs:
+                self._add_pending_images(encoded_imgs)
+                self._append_text(f"🖼 Pasted {len(encoded_imgs)} image(s) from clipboard.\n\n", "dim")
+            if loaded_files:
+                self._add_pending_files(loaded_files)
+                labels = ", ".join(format_attached_file_label(f) for f in loaded_files)
+                self._append_text(f"📎 Pasted {labels} from clipboard.\n\n", "dim")
+            if encoded_imgs or loaded_files:
+                return "break"
+            if skipped_names:
+                self._append_text(
+                    f"⚠ Could not attach clipboard file(s): {', '.join(skipped_names)}\n\n",
+                    "error",
+                )
                 return "break"
         return None
 
-    def _attach_image_file(self) -> None:
-        try:
-            from PIL import Image
-        except Exception as exc:
-            self._append_text(f"⚠ Image attachment unavailable (Pillow missing): {exc}\n\n", "error")
-            return
+    def _attach_files(self) -> None:
         paths = filedialog.askopenfilenames(
             parent=self,
-            title="Attach Image(s)",
+            title="Attach File(s) or Image(s)",
             filetypes=[
+                (
+                    "Supported files",
+                    "*.md *.txt *.py *.js *.ts *.json *.yaml *.yml *.toml *.csv *.xml *.html *.css *.log *.docx *.png *.jpg *.jpeg *.webp *.bmp *.gif",
+                ),
+                (
+                    "Documents & Code",
+                    "*.md *.txt *.py *.js *.ts *.json *.yaml *.yml *.toml *.csv *.xml *.html *.css *.sql *.sh *.ps1 *.gd *.cs *.cpp *.h *.log *.docx",
+                ),
                 ("Image files", "*.png *.jpg *.jpeg *.webp *.bmp *.gif"),
                 ("All files", "*.*"),
             ],
         )
         if not paths:
             return
-        encoded: list[str] = []
+        encoded_imgs: list[str] = []
+        loaded_files: list[dict[str, Any]] = []
         for fp in paths:
             try:
-                with Image.open(fp) as im:
-                    encoded.append(self._encode_image_pil(im))
+                item = load_attachment_file(fp)
             except Exception as exc:
-                self._append_text(f"⚠ Could not load image '{Path(fp).name}': {exc}\n\n", "error")
-        if encoded:
-            self._add_pending_images(encoded)
-            self._append_text(f"📎 Attached {len(encoded)} image(s) for your next turn.\n\n", "dim")
+                self._append_text(f"⚠ Could not attach '{Path(fp).name}': {exc}\n\n", "error")
+                continue
+            if item.get("kind") == "image":
+                b64 = item.get("b64")
+                if isinstance(b64, str) and b64:
+                    encoded_imgs.append(b64)
+            elif item.get("kind") == "file":
+                loaded_files.append(item)
+        if encoded_imgs:
+            self._add_pending_images(encoded_imgs)
+            self._append_text(f"📎 Attached {len(encoded_imgs)} image(s) for your next turn.\n\n", "dim")
+        if loaded_files:
+            self._add_pending_files(loaded_files)
+            labels = ", ".join(format_attached_file_label(f) for f in loaded_files)
+            self._append_text(f"📎 Attached {labels} for your next turn.\n\n", "dim")
+
+    def _attach_image_file(self) -> None:
+        self._attach_files()
 
     def _capture_screenshot(self) -> None:
         try:
@@ -3414,8 +3645,11 @@ class BrainstormView(ctk.CTkFrame):
     def _clear_pending_screenshot(self) -> None:
         self._pending_images = []
         self._pending_image_b64 = None
-        if hasattr(self, "_attach_chip_frame") and self._attach_chip_frame.winfo_exists():
-            self._attach_chip_frame.grid_forget()
+        self._refresh_attachment_chips()
+
+    def _clear_pending_files(self) -> None:
+        self._pending_files = []
+        self._refresh_attachment_chips()
 
     def _refresh_undo_button(self) -> None:
         undo_btn = getattr(self, "_undo_btn", None)
@@ -3800,7 +4034,19 @@ class BrainstormView(ctk.CTkFrame):
             elif self._sync_saved_turn_id != turn_id and self._sync_turn_user_text:
                 user_ts = getattr(self, "_turn_user_ts", "") or datetime.now(timezone.utc).isoformat()
                 asst_ts = datetime.now(timezone.utc).isoformat()
-                msgs.append({"role": "user", "content": self._sync_turn_user_text, "ts": user_ts})
+                user_entry: dict[str, Any] = {
+                    "role": "user",
+                    "content": self._sync_turn_user_text,
+                    "ts": user_ts,
+                }
+                att_labels = getattr(self, "_sync_turn_attached_files", None)
+                if isinstance(att_labels, list) and att_labels:
+                    disp = getattr(self, "_sync_turn_display_text", "")
+                    user_entry["display_text"] = (
+                        disp if isinstance(disp, str) and disp else self._sync_turn_user_text
+                    )
+                    user_entry["attached_files"] = list(att_labels)
+                msgs.append(user_entry)
                 msgs.append(
                     {
                         "role": "assistant",
@@ -3879,6 +4125,8 @@ class BrainstormView(ctk.CTkFrame):
             self._sync_thread_msg_index = msg_idx
             self._sync_saved_turn_id = tid
             self._sync_turn_user_text = ""
+            self._sync_turn_display_text = ""
+            self._sync_turn_attached_files = []
             self._sync_turn_model_label = ""
             self._sync_turn_thread_model = ""
             self._sync_pending_mark = ""
@@ -3987,6 +4235,17 @@ class BrainstormView(ctk.CTkFrame):
         if images:
             self._clear_pending_screenshot()
 
+        raw_files = getattr(self, "_pending_files", None)
+        pending_files: list[dict[str, Any]] = []
+        if isinstance(raw_files, list) and raw_files:
+            pending_files = [f for f in raw_files if isinstance(f, dict) and f.get("kind") == "file"]
+        if pending_files:
+            self._clear_pending_files()
+
+        display_user_text = user_text.strip() or "Please review the attached file(s)." if pending_files else user_text
+        effective_user_text = format_attached_files_for_prompt(user_text, pending_files)
+        attached_labels = [format_attached_file_label(f) for f in pending_files]
+
         self._interrupted_remaining = ""
         self._hide_continue_btn()
 
@@ -4013,7 +4272,9 @@ class BrainstormView(ctk.CTkFrame):
         self._sync_heard_prefix = ""
         self._sync_saved_turn_id = 0
         m_map = getattr(self, "_model_to_display", None)
-        self._sync_turn_user_text = user_text
+        self._sync_turn_user_text = effective_user_text
+        self._sync_turn_display_text = display_user_text
+        self._sync_turn_attached_files = list(attached_labels)
         self._sync_turn_model_label = (
             m_map.get(model, self._model_var.get()) if isinstance(m_map, dict) else self._model_var.get()
         )
@@ -4024,7 +4285,9 @@ class BrainstormView(ctk.CTkFrame):
         if images:
             n_img = len(images)
             self._append_text(f"🖼 [{n_img} image{'s' if n_img != 1 else ''} attached]\n", "dim")
-        self._append_text(f"{user_text}\n\n")
+        if attached_labels:
+            self._append_text(f"📄 [Attached: {', '.join(attached_labels)}]\n", "dim")
+        self._append_text(f"{display_user_text}\n\n")
         nick = planner_display if use_planner else self._model_var.get()
         self._append_speaker_header(nick, "assistant", None)
         mark_name = f"asst_{turn_id}"
@@ -4047,7 +4310,7 @@ class BrainstormView(ctk.CTkFrame):
             )
 
         api_messages = self._build_api_messages(
-            user_text,
+            effective_user_text,
             tools_enabled=tools_enabled,
             image_b64=images[0] if images else None,
             images=images or None,
@@ -4116,7 +4379,7 @@ class BrainstormView(ctk.CTkFrame):
                     else:
                         active_thread.messages = compacted
                     work_messages = self._build_api_messages(
-                        user_text,
+                        effective_user_text,
                         tools_enabled=tools_enabled,
                         image_b64=images[0] if images else None,
                         images=images or None,
@@ -4277,7 +4540,7 @@ class BrainstormView(ctk.CTkFrame):
                 self._voice.stop_speaking()
             self._post_ui(
                 lambda r=result, tid=turn_id: self._finish_turn(
-                    user_text, model, r, speak_enabled, tid, thread_model=executor_model
+                    effective_user_text, model, r, speak_enabled, tid, thread_model=executor_model
                 )
             )
 
@@ -4367,7 +4630,18 @@ class BrainstormView(ctk.CTkFrame):
             msgs = list(self._active_thread.messages)
             user_ts = getattr(self, "_turn_user_ts", "") or datetime.now(timezone.utc).isoformat()
             asst_ts = datetime.now(timezone.utc).isoformat()
-            msgs.append({"role": "user", "content": user_text, "ts": user_ts})
+            user_entry: dict[str, Any] = {"role": "user", "content": user_text, "ts": user_ts}
+            att_labels = getattr(self, "_sync_turn_attached_files", None)
+            if (
+                turn_id is not None
+                and turn_id == getattr(self, "_sync_turn_id", None)
+                and isinstance(att_labels, list)
+                and att_labels
+            ):
+                disp = getattr(self, "_sync_turn_display_text", "")
+                user_entry["display_text"] = disp if isinstance(disp, str) and disp else user_text
+                user_entry["attached_files"] = list(att_labels)
+            msgs.append(user_entry)
             m_map = getattr(self, "_model_to_display", None)
             msg_model_label = m_map.get(model, self._model_var.get()) if isinstance(m_map, dict) else self._model_var.get()
             saved_content = content
@@ -4429,7 +4703,18 @@ class BrainstormView(ctk.CTkFrame):
             ):
                 steps = parse_plan_from_markdown(content)
                 if steps:
-                    self._plan_state = PlanState(goal=user_text, steps=steps, raw_markdown=content)
+                    sync_disp = getattr(self, "_sync_turn_display_text", "")
+                    plan_goal = (
+                        sync_disp
+                        if (
+                            turn_id is not None
+                            and turn_id == getattr(self, "_sync_turn_id", None)
+                            and isinstance(sync_disp, str)
+                            and sync_disp
+                        )
+                        else user_text
+                    )
+                    self._plan_state = PlanState(goal=plan_goal, steps=steps, raw_markdown=content)
                     if hasattr(self, "_artifact_drawer"):
                         self._artifact_drawer.set_plan(self._plan_state)
                         self._artifact_drawer.add_artifact("Plan", content)
