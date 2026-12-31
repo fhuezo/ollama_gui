@@ -62,6 +62,7 @@ from ollama_gui.services.plan_tracker import (
     build_plan_mode_instruction,
     parse_plan_from_markdown,
 )
+from ollama_gui.services.project_brain import BrainAsset, ProjectBrain
 from ollama_gui.services.skills_manager import SkillsManager
 from ollama_gui.services.terminal_runner import (
     TerminalRunner,
@@ -234,6 +235,10 @@ _TOOL_PREVIEW_KEYS: dict[str, tuple[str, ...]] = {
     "get_brainstorm_guide": ("topic",),
     "delegate_to_model": ("model", "task"),
     "run_subagent": ("model", "task"),
+    "view_image": ("target",),
+    "read_brain_asset": ("asset_id",),
+    "save_brain_artifact": ("title",),
+    "list_brain_assets": ("query", "kind"),
 }
 
 
@@ -559,6 +564,7 @@ class BrainstormView(ctk.CTkFrame):
         self._sync_turn_user_text: str = ""
         self._sync_turn_display_text: str = ""
         self._sync_turn_attached_files: list[str] = []
+        self._sync_turn_attached_assets: list[dict[str, str]] = []
         self._sync_turn_model_label: str = ""
         self._sync_turn_thread_model: str = ""
         self._turn_user_ts: str = ""
@@ -592,6 +598,7 @@ class BrainstormView(ctk.CTkFrame):
         self._project_labels: list[str] = []
         self._pending_images: list[str] = []
         self._pending_image_b64: str | None = None
+        self._pending_image_meta: list[dict[str, str]] = []
         self._pending_files: list[dict[str, Any]] = []
         self._search_matches: list[tuple[str, str]] = []
         self._search_idx: int = 0
@@ -634,6 +641,8 @@ class BrainstormView(ctk.CTkFrame):
             tool_approval_cb=self._approve_tool_action,
             brainstorm_settings_cb=self._apply_live_brainstorm_settings,
             on_tasks_updated=lambda items: self._post_ui(lambda it=list(items): self._update_task_strip(it)),
+            brain_getter=self._get_project_brain,
+            on_brain_updated=lambda: self._post_ui(self._refresh_brain_drawer),
         )
 
         self._deps_ok, self._missing_deps = self._voice.check_dependencies()
@@ -693,7 +702,10 @@ class BrainstormView(ctk.CTkFrame):
             on_proceed=self._proceed_from_plan,
             on_undo=self._undo_by_id,
             on_close=self._toggle_artifact_drawer,
+            on_open_brain_folder=self._open_brain_folder,
+            on_delete_brain_asset=self._delete_brain_asset,
         )
+        self._refresh_brain_drawer()
 
     def _build_navigator(self) -> None:
         self._nav_panel = ctk.CTkFrame(
@@ -1710,11 +1722,48 @@ class BrainstormView(ctk.CTkFrame):
         self._render_active_thread()
         self._set_nav_tab(self._nav_tab)
 
+    def _get_project_brain(self) -> ProjectBrain:
+        return ProjectBrain(getattr(self, "_active_project_path", ""))
+
+    def _refresh_brain_drawer(self) -> None:
+        drawer = getattr(self, "_artifact_drawer", None)
+        if drawer is None:
+            return
+        try:
+            if not drawer.winfo_exists():
+                return
+            assets = self._get_project_brain().list_assets(limit=50)
+            drawer.set_brain_assets(assets)
+        except Exception:
+            pass
+
+    def _open_brain_folder(self) -> None:
+        try:
+            brain = self._get_project_brain()
+            brain.base_dir.mkdir(parents=True, exist_ok=True)
+            target = str(brain.base_dir)
+            if sys.platform == "win32":
+                os.startfile(target)  # type: ignore[attr-defined]
+            elif sys.platform == "darwin":
+                subprocess.Popen(["open", target])
+            else:
+                subprocess.Popen(["xdg-open", target])
+        except Exception:
+            pass
+
+    def _delete_brain_asset(self, asset_id: str) -> None:
+        try:
+            self._get_project_brain().delete_asset(asset_id)
+        except Exception:
+            pass
+        self._refresh_brain_drawer()
+
     def _refresh_project_files(self) -> None:
         if self._active_project_path and Path(self._active_project_path).is_dir():
             self._project_files = list_project_files(self._active_project_path)
         else:
             self._project_files = []
+        self._refresh_brain_drawer()
 
     def _render_nav_content(self) -> None:
         for w in self._nav_toolbar.winfo_children():
@@ -2219,6 +2268,7 @@ class BrainstormView(ctk.CTkFrame):
             )
         config.save({"brainstorm_active_thread_id": self._active_thread.id})
         self._refresh_project_files()
+        self._refresh_brain_drawer()
         self._rebuild_context()
         self._render_active_thread()
         self._render_nav_content()
@@ -2260,6 +2310,7 @@ class BrainstormView(ctk.CTkFrame):
             self._model_var.set(self._model_to_display[t.model])
             self._active_model_name = t.model
         self._refresh_project_files()
+        self._refresh_brain_drawer()
         self._rebuild_context()
         self._render_active_thread()
         self._render_nav_content()
@@ -3789,11 +3840,33 @@ class BrainstormView(ctk.CTkFrame):
             else:
                 chip_frame.grid_forget()
 
-    def _add_pending_images(self, b64_list: list[str]) -> None:
-        clean = [b for b in b64_list if isinstance(b, str) and b]
+    def _add_pending_images(
+        self,
+        b64_list: list[str],
+        meta_list: list[dict[str, str]] | None = None,
+    ) -> None:
+        clean: list[str] = []
+        clean_meta: list[dict[str, str]] = []
+        for idx, b in enumerate(b64_list):
+            if not (isinstance(b, str) and b):
+                continue
+            clean.append(b)
+            raw_m = meta_list[idx] if meta_list and idx < len(meta_list) else None
+            if isinstance(raw_m, dict):
+                clean_meta.append(
+                    {
+                        "name": str(raw_m.get("name") or "pasted_image.png"),
+                        "source": str(raw_m.get("source") or "paste"),
+                    }
+                )
+            else:
+                clean_meta.append({"name": "pasted_image.png", "source": "paste"})
         if not clean:
             return
+        if not hasattr(self, "_pending_image_meta"):
+            self._pending_image_meta = []
         self._pending_images.extend(clean)
+        self._pending_image_meta.extend(clean_meta)
         self._pending_image_b64 = self._pending_images[0]
         count = len(self._pending_images)
         label = f"🖼 {count} image{'s' if count != 1 else ''} ✕"
@@ -3839,11 +3912,12 @@ class BrainstormView(ctk.CTkFrame):
                 b64 = self._encode_image_pil(clip)
             except Exception:
                 return None
-            self._add_pending_images([b64])
+            self._add_pending_images([b64], [{"name": "pasted_image.png", "source": "paste"}])
             self._append_text("🖼 Pasted image from clipboard.\n\n", "dim")
             return "break"
         if isinstance(clip, (list, tuple)):
             encoded_imgs: list[str] = []
+            encoded_img_meta: list[dict[str, str]] = []
             loaded_files: list[dict[str, Any]] = []
             skipped_names: list[str] = []
             for item in clip:
@@ -3859,10 +3933,11 @@ class BrainstormView(ctk.CTkFrame):
                     b64 = loaded.get("b64")
                     if isinstance(b64, str) and b64:
                         encoded_imgs.append(b64)
+                        encoded_img_meta.append({"name": p.name, "source": "paste"})
                 elif loaded.get("kind") == "file":
                     loaded_files.append(loaded)
             if encoded_imgs:
-                self._add_pending_images(encoded_imgs)
+                self._add_pending_images(encoded_imgs, encoded_img_meta)
                 self._append_text(f"🖼 Pasted {len(encoded_imgs)} image(s) from clipboard.\n\n", "dim")
             if loaded_files:
                 self._add_pending_files(loaded_files)
@@ -3898,6 +3973,7 @@ class BrainstormView(ctk.CTkFrame):
         if not paths:
             return
         encoded_imgs: list[str] = []
+        encoded_img_meta: list[dict[str, str]] = []
         loaded_files: list[dict[str, Any]] = []
         for fp in paths:
             try:
@@ -3909,10 +3985,13 @@ class BrainstormView(ctk.CTkFrame):
                 b64 = item.get("b64")
                 if isinstance(b64, str) and b64:
                     encoded_imgs.append(b64)
+                    encoded_img_meta.append(
+                        {"name": str(item.get("name") or Path(fp).name), "source": "attach"}
+                    )
             elif item.get("kind") == "file":
                 loaded_files.append(item)
         if encoded_imgs:
-            self._add_pending_images(encoded_imgs)
+            self._add_pending_images(encoded_imgs, encoded_img_meta)
             self._append_text(f"📎 Attached {len(encoded_imgs)} image(s) for your next turn.\n\n", "dim")
         if loaded_files:
             self._add_pending_files(loaded_files)
@@ -3935,12 +4014,13 @@ class BrainstormView(ctk.CTkFrame):
             self._append_text(f"⚠ Screenshot capture failed: {exc}\n\n", "error")
             return
 
-        self._add_pending_images([b64])
+        self._add_pending_images([b64], [{"name": "screen_snapshot.png", "source": "screenshot"}])
         self._append_text("📷 Attached screen snapshot for your next turn.\n\n", "dim")
 
     def _clear_pending_screenshot(self) -> None:
         self._pending_images = []
         self._pending_image_b64 = None
+        self._pending_image_meta = []
         self._refresh_attachment_chips()
 
     def _clear_pending_files(self) -> None:
@@ -4129,6 +4209,12 @@ class BrainstormView(ctk.CTkFrame):
             mem_text = load_project_memory(proj_path).strip()
             if mem_text:
                 sys_parts.append(f"\nPersistent Project Memory:\n\n{mem_text}")
+        try:
+            brain_summary = self._get_project_brain().build_context_summary(max_items=12)
+        except Exception:
+            brain_summary = ""
+        if brain_summary:
+            sys_parts.append(f"\nProject Brain Assets (stored in .ollama_brain/):\n{brain_summary}")
         msgs: list[dict[str, Any]] = [{"role": "system", "content": "\n".join(sys_parts)}]
         if self._active_thread:
             for m in self._active_thread.messages:
@@ -4343,6 +4429,14 @@ class BrainstormView(ctk.CTkFrame):
                         disp if isinstance(disp, str) and disp else self._sync_turn_user_text
                     )
                     user_entry["attached_files"] = list(att_labels)
+                att_assets = getattr(self, "_sync_turn_attached_assets", None)
+                if isinstance(att_assets, list) and att_assets:
+                    if "display_text" not in user_entry:
+                        disp = getattr(self, "_sync_turn_display_text", "")
+                        user_entry["display_text"] = (
+                            disp if isinstance(disp, str) and disp else self._sync_turn_user_text
+                        )
+                    user_entry["attached_assets"] = [dict(a) for a in att_assets]
                 msgs.append(user_entry)
                 msgs.append(
                     {
@@ -4424,6 +4518,7 @@ class BrainstormView(ctk.CTkFrame):
             self._sync_turn_user_text = ""
             self._sync_turn_display_text = ""
             self._sync_turn_attached_files = []
+            self._sync_turn_attached_assets = []
             self._sync_turn_model_label = ""
             self._sync_turn_thread_model = ""
             self._sync_pending_mark = ""
@@ -4524,6 +4619,7 @@ class BrainstormView(ctk.CTkFrame):
         )
         raw_imgs = getattr(self, "_pending_images", None)
         pending_b64 = getattr(self, "_pending_image_b64", None)
+        pending_img_meta = list(getattr(self, "_pending_image_meta", []))
         images: list[str] = []
         if isinstance(raw_imgs, list) and raw_imgs:
             images = [img for img in raw_imgs if isinstance(img, str) and img]
@@ -4542,6 +4638,61 @@ class BrainstormView(ctk.CTkFrame):
         display_user_text = user_text.strip() or "Please review the attached file(s)." if pending_files else user_text
         effective_user_text = format_attached_files_for_prompt(user_text, pending_files)
         attached_labels = [format_attached_file_label(f) for f in pending_files]
+
+        saved_brain_assets: list[BrainAsset] = []
+        if images or pending_files:
+            thread_id = str(getattr(self._active_thread, "id", "") or "")
+            try:
+                brain = self._get_project_brain()
+            except Exception as exc:
+                get_voice_logger().warning("Project Brain unavailable: %s", exc)
+                brain = None
+            if brain is not None:
+                for idx, img_b64 in enumerate(images):
+                    meta = (
+                        pending_img_meta[idx]
+                        if idx < len(pending_img_meta) and isinstance(pending_img_meta[idx], dict)
+                        else {}
+                    )
+                    img_name = str(meta.get("name") or "pasted_image.png")
+                    img_source = str(meta.get("source") or "paste")
+                    try:
+                        saved_brain_assets.append(
+                            brain.save_image_b64(
+                                img_b64,
+                                name=img_name,
+                                source=img_source,
+                                thread_id=thread_id,
+                                caption=display_user_text[:200],
+                            )
+                        )
+                    except Exception as exc:
+                        get_voice_logger().warning("Failed to save image to Project Brain: %s", exc)
+                for pf in pending_files:
+                    try:
+                        saved_brain_assets.append(
+                            brain.save_file_content(
+                                name=str(pf.get("name") or "attached_file.txt"),
+                                content=str(pf.get("content") or ""),
+                                source="attach",
+                                thread_id=thread_id,
+                                caption=display_user_text[:200],
+                            )
+                        )
+                    except Exception as exc:
+                        get_voice_logger().warning("Failed to save attached file to Project Brain: %s", exc)
+
+        if saved_brain_assets:
+            self._refresh_brain_drawer()
+            ref_lines = ["[Project Brain saved references]"]
+            for asset in saved_brain_assets:
+                ref_lines.append(f"- id={asset.id} ({asset.kind}, {asset.name}) -> {asset.abs_path}")
+            ref_block = "\n".join(ref_lines)
+            effective_user_text = (
+                f"{effective_user_text}\n\n{ref_block}"
+                if effective_user_text.strip()
+                else ref_block
+            )
 
         self._interrupted_remaining = ""
         self._hide_continue_btn()
@@ -4572,6 +4723,9 @@ class BrainstormView(ctk.CTkFrame):
         self._sync_turn_user_text = effective_user_text
         self._sync_turn_display_text = display_user_text
         self._sync_turn_attached_files = list(attached_labels)
+        self._sync_turn_attached_assets = [
+            {"id": a.id, "kind": a.kind, "name": a.name} for a in saved_brain_assets
+        ]
         self._sync_turn_model_label = (
             m_map.get(model, self._model_var.get()) if isinstance(m_map, dict) else self._model_var.get()
         )
@@ -4581,7 +4735,19 @@ class BrainstormView(ctk.CTkFrame):
         self._append_speaker_header("You", "user", self._turn_user_ts)
         if images:
             n_img = len(images)
-            self._append_text(f"🖼 [{n_img} image{'s' if n_img != 1 else ''} attached]\n", "dim")
+            saved_img_assets = [a for a in saved_brain_assets if a.kind == "image"]
+            if n_img == 1 and len(saved_img_assets) == 1:
+                self._append_text(
+                    f"🖼 [1 image attached · saved as {saved_img_assets[0].id}]\n",
+                    "dim",
+                )
+            elif saved_img_assets:
+                self._append_text(
+                    f"🖼 [{n_img} image{'s' if n_img != 1 else ''} attached · saved in Project Brain]\n",
+                    "dim",
+                )
+            else:
+                self._append_text(f"🖼 [{n_img} image{'s' if n_img != 1 else ''} attached]\n", "dim")
         if attached_labels:
             self._append_text(f"📄 [Attached: {', '.join(attached_labels)}]\n", "dim")
         self._append_text(f"{display_user_text}\n\n")
@@ -4811,6 +4977,8 @@ class BrainstormView(ctk.CTkFrame):
 
                 step_call_records: list[dict[str, Any]] = []
                 step_results: list[tuple[bool, str]] = []
+                step_tool_images: list[str] = []
+                step_tool_image_notes: list[str] = []
 
                 for tc in tool_calls:
                     if turn_stop.is_set() or turn_id != self._turn_id:
@@ -4863,6 +5031,28 @@ class BrainstormView(ctk.CTkFrame):
                         )
                     )
                     loop_messages.append({"role": "tool", "tool_name": t_name, "content": tool_res.output})
+                    tool_imgs = getattr(tool_res, "images", None)
+                    if isinstance(tool_imgs, list) and tool_imgs:
+                        remaining_slots = 4 - len(step_tool_images)
+                        if remaining_slots > 0:
+                            added = [
+                                img for img in tool_imgs if isinstance(img, str) and img
+                            ][:remaining_slots]
+                            if added:
+                                step_tool_images.extend(added)
+                                step_tool_image_notes.append(str(tool_res.summary or t_name))
+
+                if step_tool_images:
+                    loop_messages.append(
+                        {
+                            "role": "user",
+                            "content": (
+                                "[Visual inspection image(s) loaded by tool: "
+                                f"{', '.join(step_tool_image_notes)}]"
+                            ),
+                            "images": step_tool_images,
+                        }
+                    )
 
                 guard_msg = loop_guard.record_step(step_call_records, step_results)
                 if guard_msg == "abort_stuck":
@@ -5032,6 +5222,17 @@ class BrainstormView(ctk.CTkFrame):
                 disp = getattr(self, "_sync_turn_display_text", "")
                 user_entry["display_text"] = disp if isinstance(disp, str) and disp else user_text
                 user_entry["attached_files"] = list(att_labels)
+            att_assets = getattr(self, "_sync_turn_attached_assets", None)
+            if (
+                turn_id is not None
+                and turn_id == getattr(self, "_sync_turn_id", None)
+                and isinstance(att_assets, list)
+                and att_assets
+            ):
+                if "display_text" not in user_entry:
+                    disp = getattr(self, "_sync_turn_display_text", "")
+                    user_entry["display_text"] = disp if isinstance(disp, str) and disp else user_text
+                user_entry["attached_assets"] = [dict(a) for a in att_assets]
             msgs.append(user_entry)
             m_map = getattr(self, "_model_to_display", None)
             msg_model_label = m_map.get(model, self._model_var.get()) if isinstance(m_map, dict) else self._model_var.get()

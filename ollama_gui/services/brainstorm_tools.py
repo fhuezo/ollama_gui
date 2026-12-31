@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import base64
 import fnmatch
 import html
+import io
 import json
 import math
 import os
@@ -27,6 +29,7 @@ from ollama_gui.services.brainstorm_memory import (
 )
 from ollama_gui.services.context_offload import ScratchOffloader
 from ollama_gui.services.mcp_manager import discover_local_mcp_configs
+from ollama_gui.services.project_brain import ProjectBrain
 from ollama_gui.services.terminal_runner import compute_unified_diff, normalize_permission_mode
 from ollama_gui.services.voice_engine import KOKORO_VOICES, WHISPER_MODELS
 from ollama_gui.utils import config, hardware
@@ -116,6 +119,7 @@ class ToolResult:
     undo_id: str | None = None
     changed_files: list[str] = field(default_factory=list)
     diff: str = ""
+    images: list[str] = field(default_factory=list)
 
 
 MUTATING_FILE_TOOLS = frozenset({"create_file", "edit_file"})
@@ -338,6 +342,8 @@ class BrainstormToolRegistry:
         scratch_offloader: ScratchOffloader | None = None,
         brainstorm_settings_cb: Callable[[dict[str, Any]], None] | None = None,
         on_tasks_updated: Callable[[list[TaskItem]], None] | None = None,
+        brain_getter: Callable[[], ProjectBrain] | None = None,
+        on_brain_updated: Callable[[], None] | None = None,
     ) -> None:
         self._project_root_getter = project_root_getter
         self._app = app
@@ -350,6 +356,8 @@ class BrainstormToolRegistry:
         self._offloader = scratch_offloader or ScratchOffloader()
         self._brainstorm_settings_cb = brainstorm_settings_cb
         self._on_tasks_updated = on_tasks_updated
+        self._brain_getter = brain_getter
+        self._on_brain_updated = on_brain_updated
         self._task_checklist = TaskChecklist()
         self.undo_manager = UndoManager()
 
@@ -931,7 +939,7 @@ class BrainstormToolRegistry:
                     "limit": limit,
                     "format": "json",
                 },
-                headers={"User-Agent": "OllamaGUI/1.9.7 (local-desktop-client)"},
+                headers={"User-Agent": "OllamaGUI/2.0.0 (local-desktop-client)"},
                 timeout=12,
             )
             status_code = getattr(wiki_resp, "status_code", 200)
@@ -1405,6 +1413,274 @@ class BrainstormToolRegistry:
         if not content.strip():
             return ToolResult(ok=True, summary="Memory empty", output="No project memory recorded yet.")
         return ToolResult(ok=True, summary=f"Read {len(content)} chars", output=content)
+
+    # ------------------------------------------------------------------
+    # Project Brain Tools
+    # ------------------------------------------------------------------
+
+    def _get_brain(self) -> ProjectBrain:
+        if self._brain_getter is not None:
+            return self._brain_getter()
+        return ProjectBrain((self._project_root_getter() or "").strip())
+
+    def list_brain_assets(
+        self,
+        kind: str = "all",
+        query: str = "",
+        limit: int = 20,
+    ) -> ToolResult:
+        """List stored images, files, and artifacts in Project Brain."""
+        brain = self._get_brain()
+        cap = max(1, min(int(limit), 100))
+        clean_kind = (kind or "all").strip().lower() or "all"
+        assets = brain.list_assets(kind=clean_kind, query=query, limit=cap)
+        if not assets:
+            return ToolResult(
+                ok=True,
+                summary="0 brain assets",
+                output="No matching assets found in Project Brain.",
+            )
+
+        lines: list[str] = []
+        for asset in assets:
+            dims_or_size = (
+                f"{asset.width}x{asset.height}"
+                if asset.kind == "image" and asset.width > 0 and asset.height > 0
+                else f"{asset.size_bytes} B"
+            )
+            caption_part = f' — "{asset.caption}"' if asset.caption else ""
+            tags_part = f" tags={','.join(asset.tags)}" if asset.tags else ""
+            lines.append(
+                f"- [{asset.id} | {asset.kind} | {dims_or_size}] {asset.name}"
+                f"{caption_part}{tags_part} (path: {asset.abs_path})"
+            )
+        return ToolResult(
+            ok=True,
+            summary=f"{len(assets)} brain asset(s)",
+            output="\n".join(lines),
+        )
+
+    def view_image(self, target: str) -> ToolResult:
+        """Load an image from Project Brain or the active project for visual inspection."""
+        clean_target = (target or "").strip()
+        if not clean_target:
+            return ToolResult(ok=False, summary="Empty target", output="Image target must not be empty.")
+
+        brain = self._get_brain()
+        resolved_path: Path | None = None
+        display_name = ""
+        asset_id = ""
+        access_error: str | None = None
+
+        # (a) Exact asset_id
+        asset = brain.get_asset(clean_target)
+        if asset is not None:
+            if asset.kind != "image":
+                return ToolResult(
+                    ok=False,
+                    summary="Not an image",
+                    output=f"Asset '{clean_target}' is kind '{asset.kind}', not an image.",
+                )
+            resolved_path = Path(asset.abs_path)
+            display_name = asset.name
+            asset_id = asset.id
+
+        # (b) Relative path inside brain.base_dir (reject traversal)
+        if resolved_path is None and not Path(clean_target).is_absolute():
+            try:
+                brain_base = brain.base_dir.resolve()
+                cand = (brain_base / clean_target).resolve()
+                cand.relative_to(brain_base)
+                if cand.is_file():
+                    resolved_path = cand
+                    display_name = cand.name
+            except (OSError, ValueError):
+                pass
+
+        # (c) Path inside active project root (only if project root set)
+        if resolved_path is None:
+            raw_root = (self._project_root_getter() or "").strip()
+            if raw_root and Path(raw_root).is_dir():
+                try:
+                    _, proj_target = self._resolve_project_path(clean_target)
+                    if proj_target.is_file():
+                        resolved_path = proj_target
+                        display_name = proj_target.name
+                except ValueError as exc:
+                    access_error = str(exc)
+
+        # (d) Exact abs_path matching an indexed BrainAsset in brain
+        if resolved_path is None:
+            try:
+                target_norm = os.path.normcase(str(Path(clean_target).resolve()))
+            except OSError:
+                target_norm = os.path.normcase(clean_target)
+            for item in brain.list_assets(kind="all", limit=1000):
+                item_norm = os.path.normcase(item.abs_path)
+                if item.abs_path == clean_target or item_norm == target_norm:
+                    if item.kind != "image":
+                        return ToolResult(
+                            ok=False,
+                            summary="Not an image",
+                            output=f"Asset '{item.id}' is kind '{item.kind}', not an image.",
+                        )
+                    cand = Path(item.abs_path)
+                    if cand.is_file():
+                        resolved_path = cand
+                        display_name = item.name
+                        asset_id = item.id
+                    break
+
+        if resolved_path is None or not resolved_path.is_file():
+            detail = access_error or f"Image not found or outside allowed directories: {clean_target}"
+            return ToolResult(ok=False, summary="Image not found", output=detail)
+
+        try:
+            from PIL import Image
+
+            with Image.open(resolved_path) as im:
+                work = im.copy()
+            work.thumbnail((1280, 1280))
+            if work.mode not in ("RGB", "RGBA"):
+                has_alpha = "A" in work.mode or "transparency" in getattr(work, "info", {})
+                work = work.convert("RGBA" if has_alpha else "RGB")
+            w, h = work.size
+            buf = io.BytesIO()
+            work.save(buf, format="PNG")
+            b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+        except Exception as exc:
+            return ToolResult(
+                ok=False,
+                summary="Invalid image",
+                output=f"Failed to load image '{display_name}': {exc}",
+            )
+
+        aid = asset_id or "project_file"
+        return ToolResult(
+            ok=True,
+            summary=f"Loaded image {display_name} ({w}x{h})",
+            output=(
+                f"Image loaded for visual inspection: {display_name} ({w}x{h})\n"
+                f"Path: {resolved_path}\n"
+                f"ID: {aid}"
+            ),
+            images=[b64],
+        )
+
+    def read_brain_asset(
+        self,
+        asset_id: str,
+        start_line: int = 1,
+        end_line: int = 200,
+    ) -> ToolResult:
+        """Read a stored Project Brain text/artifact slice, or delegate images to view_image."""
+        clean_id = (asset_id or "").strip()
+        if not clean_id:
+            return ToolResult(ok=False, summary="Empty asset_id", output="asset_id must not be empty.")
+
+        brain = self._get_brain()
+        asset = brain.get_asset(clean_id)
+        if asset is None:
+            return ToolResult(
+                ok=False,
+                summary="Asset not found",
+                output=f"Brain asset '{clean_id}' not found.",
+            )
+
+        if asset.kind == "image":
+            return self.view_image(clean_id)
+
+        try:
+            text = Path(asset.abs_path).read_text(encoding="utf-8", errors="replace")
+        except OSError as exc:
+            return ToolResult(
+                ok=False,
+                summary="Read failed",
+                output=f"Failed to read asset '{clean_id}': {exc}",
+            )
+
+        lines = text.splitlines()
+        total = len(lines)
+        start = max(1, int(start_line))
+        end = max(start, int(end_line))
+        if end - start + 1 > 250:
+            end = start + 250 - 1
+
+        if total == 0:
+            return ToolResult(
+                ok=True,
+                summary=f"{asset.name} (empty)",
+                output=f"{asset.name} (id={asset.id}, 0 lines)\n(empty)",
+            )
+        if start > total:
+            return ToolResult(
+                ok=True,
+                summary=f"{asset.name} (past EOF)",
+                output=f"{asset.name} (id={asset.id}, {total} lines total); start_line={start} is past EOF.",
+            )
+
+        actual_end = min(end, total)
+        header = f"{asset.name} (id={asset.id}, lines {start}-{actual_end} of {total})\n"
+        out_parts = [header]
+        char_count = len(header)
+        max_chars = 12000
+        truncated = False
+        for idx in range(start, actual_end + 1):
+            entry = f"{idx}: {lines[idx - 1]}\n"
+            if char_count + len(entry) > max_chars:
+                truncated = True
+                break
+            out_parts.append(entry)
+            char_count += len(entry)
+
+        output = "".join(out_parts).rstrip("\n")
+        if truncated:
+            note = "\n[Output capped at 12000 chars; narrow start_line/end_line to read further.]"
+            if len(output) + len(note) <= max_chars:
+                output += note
+            else:
+                output = output[: max_chars - len(note)].rstrip("\n") + note
+
+        return ToolResult(
+            ok=True,
+            summary=f"{asset.name} (lines {start}-{actual_end} of {total})",
+            output=output,
+        )
+
+    def save_brain_artifact(
+        self,
+        title: str,
+        content: str,
+        tags: list[str] | None = None,
+    ) -> ToolResult:
+        """Save a Markdown specification, note, or report to Project Brain."""
+        clean_title = (title or "").strip()
+        if not clean_title:
+            return ToolResult(
+                ok=False,
+                summary="Empty title",
+                output="Artifact title must not be empty.",
+            )
+        raw_content = content if isinstance(content, str) else str(content or "")
+        if not raw_content.strip():
+            return ToolResult(
+                ok=False,
+                summary="Empty content",
+                output="Artifact content must not be empty.",
+            )
+
+        brain = self._get_brain()
+        asset = brain.save_artifact(clean_title, raw_content, tags=tags)
+        if self._on_brain_updated is not None:
+            try:
+                self._on_brain_updated()
+            except Exception:
+                pass
+        return ToolResult(
+            ok=True,
+            summary=f"Saved artifact {asset.name}",
+            output=f"Saved artifact to Project Brain:\nID: {asset.id}\nPath: {asset.abs_path}",
+        )
 
     # ------------------------------------------------------------------
     # Scratch Inspection, Brainstorm Guide & Self-Config Tools
@@ -1884,6 +2160,60 @@ class BrainstormToolRegistry:
                     },
                     required=["steps"],
                 ),
+                _schema(
+                    "list_brain_assets",
+                    "List stored images, attached files, and artifacts in Project Brain.",
+                    {
+                        "kind": {
+                            "type": "string",
+                            "enum": ["all", "image", "file", "artifact"],
+                            "description": "Filter by asset kind (default 'all').",
+                        },
+                        "query": {
+                            "type": "string",
+                            "description": "Optional case-insensitive filter matching ID, name, caption, or tags.",
+                        },
+                        "limit": {
+                            "type": "integer",
+                            "description": "Maximum assets to return (default 20).",
+                        },
+                    },
+                ),
+                _schema(
+                    "view_image",
+                    "Load an image (by Project Brain asset_id, brain-relative path, or project-relative path) for visual inspection.",
+                    {
+                        "target": {
+                            "type": "string",
+                            "description": "Asset ID (e.g. img_...) or relative path inside Project Brain or active project.",
+                        },
+                    },
+                    required=["target"],
+                ),
+                _schema(
+                    "read_brain_asset",
+                    "Read a line range from a stored Project Brain file or artifact (images delegate to view_image).",
+                    {
+                        "asset_id": {"type": "string", "description": "Project Brain asset ID."},
+                        "start_line": {"type": "integer", "description": "1-indexed start line (default 1)."},
+                        "end_line": {"type": "integer", "description": "1-indexed end line (default 200)."},
+                    },
+                    required=["asset_id"],
+                ),
+                _schema(
+                    "save_brain_artifact",
+                    "Save a persistent Markdown artifact (spec, plan, note, or report) into Project Brain.",
+                    {
+                        "title": {"type": "string", "description": "Short descriptive title for the artifact."},
+                        "content": {"type": "string", "description": "Full Markdown content to save."},
+                        "tags": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": "Optional tags for organizing/searching the artifact.",
+                        },
+                    },
+                    required=["title", "content"],
+                ),
             ]
         )
 
@@ -2090,6 +2420,10 @@ class BrainstormToolRegistry:
                     "run_command": self.run_command,
                     "remember_decision": self.remember_decision,
                     "read_project_memory": self.read_project_memory,
+                    "list_brain_assets": self.list_brain_assets,
+                    "view_image": self.view_image,
+                    "read_brain_asset": self.read_brain_asset,
+                    "save_brain_artifact": self.save_brain_artifact,
                     "read_scratch": self.read_scratch,
                     "search_scratch": self.search_scratch,
                     "get_brainstorm_guide": self.get_brainstorm_guide,
@@ -2120,6 +2454,7 @@ class BrainstormToolRegistry:
                         undo_id=res.undo_id,
                         changed_files=res.changed_files,
                         diff=res.diff,
+                        images=res.images,
                     )
             return res
         except Exception as exc:

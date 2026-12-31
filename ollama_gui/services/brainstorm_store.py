@@ -15,6 +15,7 @@ BRAINSTORM_THREADS_FILE = Path.home() / ".ollama_gui" / "brainstorm" / "threads.
 
 _IGNORED_DIRS = {
     ".git",
+    ".ollama_brain",
     "node_modules",
     "venv",
     ".venv",

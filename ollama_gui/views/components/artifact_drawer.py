@@ -1,16 +1,23 @@
-"""Collapsible right-hand Inspector drawer with Plan, Diffs, and Artifacts tabs."""
+"""Collapsible right-hand Inspector drawer with Plan, Diffs, Artifacts, and Brain tabs."""
 
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 from tkinter import filedialog
-from typing import Callable
+from typing import Any, Callable
 
 import customtkinter as ctk
 
 from ollama_gui.services.plan_tracker import PlanState, PlanStep
 from ollama_gui.utils import theme
+from ollama_gui.utils.formatting import format_bytes
+
+try:
+    from PIL import Image
+except ImportError:  # pragma: no cover - optional fallback
+    Image = None  # type: ignore[assignment]
 
 
 @dataclass
@@ -29,7 +36,7 @@ class _ArtifactEntry:
 
 
 class ArtifactDrawer(ctk.CTkFrame):
-    """Collapsible right-hand Inspector panel for Plans, Diffs, and Artifacts."""
+    """Collapsible right-hand Inspector panel for Plans, Diffs, Artifacts, and Brain."""
 
     def __init__(
         self,
@@ -37,6 +44,8 @@ class ArtifactDrawer(ctk.CTkFrame):
         on_proceed: Callable[[], None] | None = None,
         on_undo: Callable[[str], None] | None = None,
         on_close: Callable[[], None] | None = None,
+        on_open_brain_folder: Callable[[], None] | None = None,
+        on_delete_brain_asset: Callable[[str], None] | None = None,
         **kwargs,
     ) -> None:
         kwargs.setdefault("fg_color", theme.CARD_BG)
@@ -48,13 +57,22 @@ class ArtifactDrawer(ctk.CTkFrame):
         self._on_proceed = on_proceed
         self._on_undo = on_undo
         self._on_close = on_close
+        self._on_open_brain_folder = on_open_brain_folder
+        self._on_delete_brain_asset = on_delete_brain_asset
 
         self._plan = PlanState()
         self._diffs: list[_DiffEntry] = []
         self._artifacts: list[_ArtifactEntry] = []
+        self._brain_assets: list[dict[str, Any]] = []
+        self._brain_filtered: list[dict[str, Any]] = []
+        self._brain_label_map: dict[str, dict[str, Any]] = {}
+        self._brain_preview_ctk_img: ctk.CTkImage | None = None
+        self._brain_copy_after_id: str | None = None
 
         self._diff_var = ctk.StringVar(value="(no diffs)")
         self._artifact_var = ctk.StringVar(value="(no artifacts)")
+        self._brain_filter_var = ctk.StringVar(value="All")
+        self._brain_asset_var = ctk.StringVar(value="(no brain assets)")
 
         self._build()
         self.apply_theme_tags()
@@ -105,10 +123,12 @@ class ArtifactDrawer(ctk.CTkFrame):
         self._tab_plan = self._tabs.add("Plan")
         self._tab_diffs = self._tabs.add("Diffs")
         self._tab_artifacts = self._tabs.add("Artifacts")
+        self._tab_brain = self._tabs.add("Brain")
 
         self._build_plan_tab()
         self._build_diffs_tab()
         self._build_artifacts_tab()
+        self._build_brain_tab()
 
     # ------------------------------------------------------------------
     # Plan Tab
@@ -420,8 +440,370 @@ class ArtifactDrawer(ctk.CTkFrame):
             Path(file_path).write_text(entry.content, encoding="utf-8")
 
     # ------------------------------------------------------------------
+    # Brain Tab
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _normalize_brain_asset(item: Any) -> dict[str, Any]:
+        """Normalize a brain asset dict or dataclass/object into a uniform dict."""
+        if isinstance(item, dict):
+            getter = item.get
+        else:
+            def getter(key: str, default: Any = None) -> Any:
+                return getattr(item, key, default)
+
+        def _safe_int(val: Any) -> int:
+            try:
+                return int(val) if val is not None else 0
+            except (TypeError, ValueError):
+                return 0
+
+        abs_path = str(getter("abs_path") or "")
+        asset_id = str(getter("id") or "")
+        kind = str(getter("kind") or "file").strip().lower() or "file"
+        raw_name = getter("name")
+        name = str(raw_name) if raw_name else (Path(abs_path).name if abs_path else asset_id or "unnamed")
+
+        return {
+            "id": asset_id,
+            "kind": kind,
+            "name": name,
+            "abs_path": abs_path,
+            "caption": str(getter("caption") or ""),
+            "width": _safe_int(getter("width")),
+            "height": _safe_int(getter("height")),
+            "size_bytes": _safe_int(getter("size_bytes")),
+            "created_at": str(getter("created_at") or ""),
+            "source": str(getter("source") or ""),
+        }
+
+    def _build_brain_tab(self) -> None:
+        tab = self._tab_brain
+        tab.grid_columnconfigure(0, weight=1)
+        tab.grid_rowconfigure(3, weight=1)
+
+        self._brain_filter_seg = ctk.CTkSegmentedButton(
+            tab,
+            values=["All", "Images", "Files", "Artifacts"],
+            variable=self._brain_filter_var,
+            command=self._on_brain_filter_changed,
+            height=26,
+            fg_color=theme.SURFACE,
+            selected_color=theme.BLUE,
+            selected_hover_color=theme.BLUE_HOVER,
+            unselected_color=theme.SURFACE,
+            unselected_hover_color=theme.SURFACE_HOVER,
+            text_color=theme.TEXT,
+            font=ctk.CTkFont(size=11),
+        )
+        self._brain_filter_seg.grid(row=0, column=0, sticky="ew", padx=6, pady=(6, 4))
+
+        self._brain_menu = ctk.CTkOptionMenu(
+            tab,
+            values=["(no brain assets)"],
+            variable=self._brain_asset_var,
+            command=self._on_brain_asset_selected,
+            height=28,
+            fg_color=theme.SURFACE,
+            button_color=theme.SURFACE_HOVER,
+            button_hover_color=theme.BLUE,
+            text_color=theme.TEXT,
+        )
+        self._brain_menu.grid(row=1, column=0, sticky="ew", padx=6, pady=(0, 4))
+
+        self._brain_meta_lbl = ctk.CTkLabel(
+            tab,
+            text="",
+            font=ctk.CTkFont(size=11),
+            text_color=theme.TEXT_DIM,
+            anchor="w",
+            justify="left",
+            wraplength=280,
+        )
+        self._brain_meta_lbl.grid(row=2, column=0, sticky="ew", padx=8, pady=(0, 4))
+
+        self._brain_preview_frame = ctk.CTkFrame(
+            tab,
+            fg_color=theme.CARD_BG,
+            border_color=theme.BORDER,
+            border_width=1,
+            corner_radius=8,
+        )
+        self._brain_preview_frame.grid(row=3, column=0, sticky="nsew", padx=6, pady=(0, 6))
+        self._brain_preview_frame.grid_columnconfigure(0, weight=1)
+        self._brain_preview_frame.grid_rowconfigure(0, weight=1)
+
+        self._brain_image_lbl = ctk.CTkLabel(
+            self._brain_preview_frame,
+            text="",
+            font=ctk.CTkFont(size=11),
+            text_color=theme.TEXT_DIM,
+            wraplength=260,
+            justify="center",
+        )
+        self._brain_image_lbl.grid(row=0, column=0, sticky="nsew", padx=8, pady=8)
+
+        self._brain_text_box = ctk.CTkTextbox(
+            self._brain_preview_frame,
+            fg_color=theme.CARD_BG,
+            border_color=theme.BORDER,
+            border_width=0,
+            text_color=theme.TEXT,
+            font=ctk.CTkFont(family="Consolas", size=11),
+            wrap="word",
+        )
+        self._brain_text_box.grid(row=0, column=0, sticky="nsew", padx=4, pady=4)
+        self._brain_text_box.configure(state="disabled")
+        self._brain_text_box.grid_remove()
+
+        actions = ctk.CTkFrame(tab, fg_color="transparent")
+        actions.grid(row=4, column=0, sticky="ew", padx=6, pady=(0, 6))
+        actions.grid_columnconfigure(0, weight=1)
+        actions.grid_columnconfigure(1, weight=1)
+        actions.grid_columnconfigure(2, weight=1)
+
+        self._brain_copy_btn = ctk.CTkButton(
+            actions,
+            text="📋 Copy Path",
+            height=28,
+            corner_radius=6,
+            fg_color=theme.SURFACE,
+            hover_color=theme.SURFACE_HOVER,
+            text_color=theme.TEXT,
+            font=ctk.CTkFont(size=11),
+            state="disabled",
+            command=self._copy_brain_path,
+        )
+        self._brain_copy_btn.grid(row=0, column=0, sticky="ew", padx=(0, 3))
+
+        self._brain_folder_btn = ctk.CTkButton(
+            actions,
+            text="📂 Folder",
+            height=28,
+            corner_radius=6,
+            fg_color=theme.SURFACE,
+            hover_color=theme.SURFACE_HOVER,
+            text_color=theme.TEXT,
+            font=ctk.CTkFont(size=11),
+            command=self._handle_open_brain_folder,
+        )
+        self._brain_folder_btn.grid(row=0, column=1, sticky="ew", padx=3)
+
+        self._brain_remove_btn = ctk.CTkButton(
+            actions,
+            text="🗑 Remove",
+            height=28,
+            corner_radius=6,
+            fg_color=theme.SURFACE,
+            hover_color=theme.RED,
+            text_color=theme.TEXT,
+            font=ctk.CTkFont(size=11, weight="bold"),
+            state="disabled",
+            command=self._handle_delete_brain_asset,
+        )
+        self._brain_remove_btn.grid(row=0, column=2, sticky="ew", padx=(3, 0))
+
+        self._brain_status_lbl = ctk.CTkLabel(
+            actions,
+            text="",
+            font=ctk.CTkFont(size=10),
+            text_color=theme.GREEN,
+            height=14,
+        )
+        self._brain_status_lbl.grid(row=1, column=0, columnspan=3, sticky="w", padx=2, pady=(2, 0))
+
+        self._render_selected_brain_asset()
+
+    def _on_brain_filter_changed(self, value: str | None = None) -> None:
+        if value is not None:
+            self._brain_filter_var.set(value)
+        self._apply_brain_filter()
+
+    def _on_brain_asset_selected(self, _value: str) -> None:
+        self._render_selected_brain_asset()
+
+    def _apply_brain_filter(self) -> None:
+        selected_prev = self._get_selected_brain_asset()
+        prev_id = selected_prev["id"] if selected_prev and selected_prev.get("id") else None
+
+        filt = self._brain_filter_var.get()
+        kind_map = {
+            "Images": "image",
+            "Files": "file",
+            "Artifacts": "artifact",
+        }
+        target_kind = kind_map.get(filt)
+        if target_kind is None:
+            self._brain_filtered = list(self._brain_assets)
+        else:
+            self._brain_filtered = [a for a in self._brain_assets if a.get("kind") == target_kind]
+
+        self._brain_label_map.clear()
+        if not self._brain_filtered:
+            self._brain_menu.configure(values=["(no brain assets)"])
+            self._brain_asset_var.set("(no brain assets)")
+            self._render_selected_brain_asset()
+            return
+
+        icon_map = {"image": "🖼", "artifact": "📝", "file": "📄"}
+        base_labels = [
+            f"{icon_map.get(a.get('kind', 'file'), '📄')} {a.get('name', 'unnamed')}"
+            for a in self._brain_filtered
+        ]
+        counts = Counter(base_labels)
+
+        labels: list[str] = []
+        selected_label: str | None = None
+        for idx, (asset, base) in enumerate(zip(self._brain_filtered, base_labels)):
+            label = base
+            if counts[base] > 1:
+                suffix = (asset.get("id") or "")[:6] or str(idx + 1)
+                label = f"{base} ({suffix})"
+            if label in self._brain_label_map:
+                label = f"{label} #{idx + 1}"
+            self._brain_label_map[label] = asset
+            labels.append(label)
+            if prev_id is not None and asset.get("id") == prev_id:
+                selected_label = label
+
+        self._brain_menu.configure(values=labels)
+        self._brain_asset_var.set(selected_label or labels[0])
+        self._render_selected_brain_asset()
+
+    def _get_selected_brain_asset(self) -> dict[str, Any] | None:
+        return self._brain_label_map.get(self._brain_asset_var.get())
+
+    def _clear_brain_image_label(self, text: str = "") -> None:
+        """Clear any attached Tk PhotoImage before dropping our CTkImage reference."""
+        # CTkLabel._update_image() does not clear _label's image option when image=None.
+        if hasattr(self._brain_image_lbl, "_label"):
+            self._brain_image_lbl._label.configure(image="")
+        self._brain_image_lbl.configure(image=None, text=text)
+        self._brain_preview_ctk_img = None
+
+    def _render_selected_brain_asset(self) -> None:
+        asset = self._get_selected_brain_asset()
+        if asset is None:
+            self._brain_meta_lbl.configure(text="")
+            self._brain_text_box.grid_remove()
+            self._clear_brain_image_label(
+                "No assets stored in .ollama_brain/ yet.\n"
+                "Images and files sent in Brainstorm are saved here automatically."
+            )
+            self._brain_image_lbl.grid()
+            self._brain_copy_btn.configure(state="disabled")
+            self._brain_remove_btn.configure(state="disabled")
+            return
+
+        meta_parts: list[str] = []
+        if asset["width"] > 0 and asset["height"] > 0:
+            meta_parts.append(f"{asset['width']}×{asset['height']}")
+        if asset["size_bytes"] > 0:
+            meta_parts.append(format_bytes(asset["size_bytes"]))
+        if asset["source"]:
+            meta_parts.append(f"Source: {asset['source']}")
+        meta_line = " • ".join(meta_parts)
+        caption = asset["caption"].strip()
+        if caption:
+            meta_text = f"{meta_line}\n{caption}" if meta_line else caption
+        else:
+            meta_text = meta_line or asset["kind"].capitalize()
+        self._brain_meta_lbl.configure(text=meta_text)
+
+        has_path = bool(asset["abs_path"])
+        self._brain_copy_btn.configure(state="normal" if has_path else "disabled")
+        self._brain_remove_btn.configure(state="normal")
+
+        kind = asset["kind"]
+        abs_path = asset["abs_path"]
+        file_path = Path(abs_path) if abs_path else None
+
+        if kind == "image":
+            self._brain_text_box.grid_remove()
+            self._brain_image_lbl.grid()
+            if Image is None:
+                self._clear_brain_image_label("Image preview unavailable (Pillow is not installed).")
+                return
+            if file_path is None or not file_path.is_file():
+                self._clear_brain_image_label(
+                    f"Image file not found:\n{abs_path or asset['name']}"
+                )
+                return
+            try:
+                with Image.open(file_path) as opened:
+                    thumb = opened.copy()
+                if thumb.mode not in ("RGB", "RGBA"):
+                    thumb = thumb.convert("RGBA")
+                thumb.thumbnail((260, 220))
+                ctk_img = ctk.CTkImage(light_image=thumb, dark_image=thumb, size=thumb.size)
+                self._brain_preview_ctk_img = ctk_img
+                self._brain_image_lbl.configure(image=ctk_img, text="")
+            except Exception as exc:
+                self._clear_brain_image_label(f"Unable to preview image:\n{exc}")
+            return
+
+        # Text / artifact preview
+        self._brain_image_lbl.grid_remove()
+        self._clear_brain_image_label("")
+        self._brain_text_box.grid()
+
+        if file_path is not None and file_path.is_file():
+            try:
+                with file_path.open("r", encoding="utf-8", errors="replace") as fh:
+                    preview_text = fh.read(6000)
+                if not preview_text:
+                    preview_text = "(empty file)"
+            except Exception as exc:
+                preview_text = f"Unable to read file:\n{exc}"
+        elif caption:
+            preview_text = f"File not found: {abs_path or asset['name']}\n\n{caption}"
+        else:
+            preview_text = f"File not found:\n{abs_path or asset['name']}"
+
+        self._brain_text_box.configure(state="normal")
+        self._brain_text_box.delete("1.0", "end")
+        self._brain_text_box.insert("1.0", preview_text)
+        self._brain_text_box.configure(state="disabled")
+
+    def _copy_brain_path(self) -> None:
+        asset = self._get_selected_brain_asset()
+        if asset is None or not asset.get("abs_path"):
+            return
+        self.clipboard_clear()
+        self.clipboard_append(asset["abs_path"])
+        if self._brain_copy_after_id is not None:
+            try:
+                self.after_cancel(self._brain_copy_after_id)
+            except Exception:
+                pass
+            self._brain_copy_after_id = None
+        self._brain_status_lbl.configure(text="Copied!")
+        self._brain_copy_after_id = self.after(1500, self._clear_brain_copy_status)
+
+    def _clear_brain_copy_status(self) -> None:
+        self._brain_copy_after_id = None
+        if self.winfo_exists() and self._brain_status_lbl.winfo_exists():
+            self._brain_status_lbl.configure(text="")
+
+    def _handle_open_brain_folder(self) -> None:
+        if self._on_open_brain_folder is not None:
+            self._on_open_brain_folder()
+
+    def _handle_delete_brain_asset(self) -> None:
+        if self._on_delete_brain_asset is None:
+            return
+        asset = self._get_selected_brain_asset()
+        if asset is not None:
+            self._on_delete_brain_asset(asset["id"])
+
+    # ------------------------------------------------------------------
     # Public API & Callbacks
     # ------------------------------------------------------------------
+
+    def set_brain_assets(self, assets: list[Any]) -> None:
+        """Normalize *assets*, apply the active filter, and refresh the Brain tab."""
+        self._brain_assets = [self._normalize_brain_asset(item) for item in (assets or [])]
+        self._apply_brain_filter()
 
     def set_plan(self, plan: PlanState) -> None:
         """Update the Plan tab with *plan* and render its checklist."""
@@ -452,8 +834,8 @@ class ArtifactDrawer(ctk.CTkFrame):
         self._render_selected_artifact()
 
     def select_tab(self, tab_name: str) -> None:
-        """Switch the active Inspector tab ('Plan', 'Diffs', or 'Artifacts')."""
-        if tab_name in ("Plan", "Diffs", "Artifacts"):
+        """Switch the active Inspector tab ('Plan', 'Diffs', 'Artifacts', or 'Brain')."""
+        if tab_name in ("Plan", "Diffs", "Artifacts", "Brain"):
             self._tabs.set(tab_name)
 
     def clear(self) -> None:
@@ -476,6 +858,12 @@ class ArtifactDrawer(ctk.CTkFrame):
         tb.tag_configure("diff_del", foreground=theme.get_tk_color(theme.RED))
         tb.tag_configure("diff_hunk", foreground=theme.get_tk_color(theme.BLUE))
         tb.tag_configure("diff_meta", foreground=theme.get_tk_color(theme.TEXT_DIM))
+        if hasattr(self, "_brain_text_box"):
+            self._brain_text_box.configure(
+                fg_color=theme.CARD_BG,
+                border_color=theme.BORDER,
+                text_color=theme.TEXT,
+            )
 
     def _handle_proceed(self) -> None:
         if self._on_proceed is not None:
