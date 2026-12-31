@@ -278,5 +278,45 @@ class TestBrainstormMemory(unittest.TestCase):
         self.assertIsNot(unchanged, msgs[:4])
 
 
+class TestFormatToolLogLine(unittest.TestCase):
+    """Tests for format_tool_log_line argument preview helper."""
+
+    def test_known_tools_preview_and_fallback(self) -> None:
+        from ollama_gui.views.brainstorm_view import format_tool_log_line
+
+        self.assertEqual(
+            format_tool_log_line("web_search", {"query": "Juxtappose app"}, "1 web result(s) via Bing"),
+            '🔧 web_search("Juxtappose app") → 1 web result(s) via Bing\n',
+        )
+        self.assertEqual(
+            format_tool_log_line("read_file", {"path": "ollama_gui/app.py"}, "Read 120 lines"),
+            '🔧 read_file("ollama_gui/app.py") → Read 120 lines\n',
+        )
+        self.assertEqual(
+            format_tool_log_line("run_command", {"command": "pytest   tests/\n  -v"}, "Exit 0"),
+            '🔧 run_command("pytest tests/ -v") → Exit 0\n',
+        )
+
+    def test_truncation_and_empty_args(self) -> None:
+        from ollama_gui.views.brainstorm_view import format_tool_log_line
+
+        long_q = "a" * 60
+        out = format_tool_log_line("web_search", {"query": long_q}, "0 results")
+        self.assertEqual(out, f'🔧 web_search("{"a" * 47}…") → 0 results\n')
+
+        self.assertEqual(
+            format_tool_log_line("web_search", {}, "Empty query"),
+            "🔧 web_search → Empty query\n",
+        )
+        self.assertEqual(
+            format_tool_log_line("web_search", None, "Empty query"),
+            "🔧 web_search → Empty query\n",
+        )
+        self.assertEqual(
+            format_tool_log_line("list_ollama_models", {"ignored": "x"}, "3 model(s)"),
+            "🔧 list_ollama_models → 3 model(s)\n",
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

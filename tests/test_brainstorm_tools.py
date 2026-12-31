@@ -278,6 +278,12 @@ class TestWorkspaceFileTools(unittest.TestCase):
 class TestWebTools(unittest.TestCase):
     def setUp(self) -> None:
         self.registry = BrainstormToolRegistry(lambda: "")
+        self._cfg_patcher = patch(
+            "ollama_gui.services.brainstorm_tools.config.get",
+            side_effect=lambda k: {"web_search_provider": "Auto (Free)", "web_search_api_key": ""}.get(k),
+        )
+        self._cfg_patcher.start()
+        self.addCleanup(self._cfg_patcher.stop)
 
     def test_web_search_bing_rss_primary(self) -> None:
         bing_rss = """<?xml version="1.0" encoding="utf-8"?>
@@ -412,6 +418,194 @@ class TestWebTools(unittest.TestCase):
 
         self.assertTrue(zero_res.ok)
         self.assertEqual(zero_res.summary, "0 results")
+
+    def test_is_poisoned_search_results_heuristics(self) -> None:
+        # Poisoned Bing honeypot results (Google Translate / Classroom / Microsoft Login)
+        honeypot_items = [
+            {"title": "Google Translate", "url": "https://translate.google.com/", "snippet": "Translate text"},
+            {"title": "Google Classroom", "url": "https://classroom.google.com/", "snippet": "Sign in"},
+            {"title": "Microsoft Account", "url": "https://account.microsoft.com/", "snippet": "Manage account"},
+            {"title": "Sign in", "url": "https://login.microsoftonline.com/", "snippet": "Login"},
+        ]
+        self.assertTrue(
+            BrainstormToolRegistry._is_poisoned_search_results("Juxtappose design app", honeypot_items)
+        )
+
+        # Unrelated junk results (Tyson Chicken Strips / NMSU) with zero query overlap
+        unrelated_items = [
+            {"title": "Tyson Crispy Chicken Strips", "url": "https://www.tyson.com/products", "snippet": "Delicious frozen chicken"},
+            {"title": "New Mexico State University", "url": "https://nmsu.edu/", "snippet": "Aggies campus directory"},
+        ]
+        self.assertTrue(
+            BrainstormToolRegistry._is_poisoned_search_results("Juxtappose", unrelated_items)
+        )
+
+        # Real matching result is accepted
+        real_items = [
+            {"title": "Juxtappose — Visual Moodboards", "url": "https://juxtappose.app/", "snippet": "Design comparison tool"}
+        ]
+        self.assertFalse(
+            BrainstormToolRegistry._is_poisoned_search_results("Juxtappose", real_items)
+        )
+
+        # Query explicitly asking for Google Translate is NOT flagged as honeypot
+        self.assertFalse(
+            BrainstormToolRegistry._is_poisoned_search_results("google translate", honeypot_items[:2])
+        )
+
+        # Empty / punctuation-only, short, and stopword queries are handled safely
+        self.assertFalse(BrainstormToolRegistry._is_poisoned_search_results("", unrelated_items))
+        self.assertFalse(BrainstormToolRegistry._is_poisoned_search_results("???", unrelated_items))
+        self.assertFalse(
+            BrainstormToolRegistry._is_poisoned_search_results(
+                "uv",
+                [{"title": "uv — Python package manager", "url": "https://docs.astral.sh/uv/", "snippet": "Fast"}],
+            )
+        )
+        self.assertFalse(
+            BrainstormToolRegistry._is_poisoned_search_results(
+                "best free tool",
+                [{"title": "Free Developer Tool", "url": "https://example.com/", "snippet": "Guide"}],
+            )
+        )
+        self.assertFalse(BrainstormToolRegistry._is_poisoned_search_results("Juxtappose", []))
+
+    def test_web_search_bing_poisoned_fallback_and_filtered_error(self) -> None:
+        poisoned_bing_rss = """<?xml version="1.0" encoding="utf-8"?>
+        <rss version="2.0"><channel>
+          <item><title>Google Translate</title><link>https://translate.google.com/</link><description>Translate</description></item>
+          <item><title>Google Classroom</title><link>https://classroom.google.com/</link><description>Classroom</description></item>
+          <item><title>Microsoft Login</title><link>https://login.microsoftonline.com/</link><description>Sign in</description></item>
+        </channel></rss>
+        """
+        bing_resp = MagicMock(status_code=200, text=poisoned_bing_rss)
+        ddg_202 = MagicMock(status_code=202)
+        wiki_empty = MagicMock(status_code=200)
+        wiki_empty.json.return_value = ["Juxtappose", [], [], []]
+
+        with (
+            patch("ollama_gui.services.brainstorm_tools.requests.get", side_effect=[bing_resp, wiki_empty]),
+            patch("ollama_gui.services.brainstorm_tools.requests.post", return_value=ddg_202),
+        ):
+            res = self.registry.execute("web_search", {"query": "Juxtappose"})
+
+        self.assertFalse(res.ok)
+        self.assertEqual(res.summary, "Unrelated results filtered")
+        self.assertIn("Juxtappose", res.output)
+        self.assertIn("Tavily", res.output)
+        self.assertIn("Serper", res.output)
+        bing_resp.close.assert_called_once()
+        ddg_202.close.assert_called_once()
+        wiki_empty.close.assert_called_once()
+
+    def test_web_search_api_providers_success_env_fallback_and_error_redaction(self) -> None:
+        # 1. Tavily success
+        tavily_resp = MagicMock(status_code=200)
+        tavily_resp.json.return_value = {
+            "results": [{"title": "Tavily Hit", "url": "https://tavily.example/1", "content": "Snippet T"}]
+        }
+        with (
+            patch(
+                "ollama_gui.services.brainstorm_tools.config.get",
+                side_effect=lambda k: {"web_search_provider": "Tavily", "web_search_api_key": "tvly-secret-123"}.get(k),
+            ),
+            patch("ollama_gui.services.brainstorm_tools.requests.post", return_value=tavily_resp) as mock_post,
+        ):
+            res_t = self.registry.execute("web_search", {"query": "juxtappose", "max_results": 4})
+        self.assertTrue(res_t.ok)
+        self.assertEqual(res_t.summary, "1 web result(s) via Tavily")
+        self.assertIn("[Tavily Hit](https://tavily.example/1)", res_t.output)
+        self.assertEqual(mock_post.call_args.kwargs["json"]["api_key"], "tvly-secret-123")
+        tavily_resp.close.assert_called_once()
+
+        # 2. Serper (Google) via env var fallback
+        serper_resp = MagicMock(status_code=200)
+        serper_resp.json.return_value = {
+            "organic": [{"title": "Serper Hit", "link": "https://serper.example/1", "snippet": "Snippet S"}]
+        }
+        with (
+            patch(
+                "ollama_gui.services.brainstorm_tools.config.get",
+                side_effect=lambda k: {"web_search_provider": "Serper (Google)", "web_search_api_key": ""}.get(k),
+            ),
+            patch.dict("os.environ", {"SERPER_API_KEY": "serper-env-key"}),
+            patch("ollama_gui.services.brainstorm_tools.requests.post", return_value=serper_resp) as mock_post,
+        ):
+            res_s = self.registry.execute("web_search", {"query": "juxtappose", "max_results": 3})
+        self.assertTrue(res_s.ok)
+        self.assertEqual(res_s.summary, "1 web result(s) via Serper (Google)")
+        self.assertEqual(mock_post.call_args.kwargs["headers"]["X-API-KEY"], "serper-env-key")
+        serper_resp.close.assert_called_once()
+
+        # 3. Brave GET success
+        brave_resp = MagicMock(status_code=200)
+        brave_resp.json.return_value = {
+            "web": {"results": [{"title": "Brave Hit", "url": "https://brave.example/1", "description": "Snippet B"}]}
+        }
+        with (
+            patch(
+                "ollama_gui.services.brainstorm_tools.config.get",
+                side_effect=lambda k: {"web_search_provider": "Brave", "web_search_api_key": "brave-key-1"}.get(k),
+            ),
+            patch("ollama_gui.services.brainstorm_tools.requests.get", return_value=brave_resp) as mock_get,
+        ):
+            res_b = self.registry.execute("web_search", {"query": "juxtappose", "max_results": 2})
+        self.assertTrue(res_b.ok)
+        self.assertEqual(res_b.summary, "1 web result(s) via Brave")
+        self.assertEqual(mock_get.call_args.kwargs["headers"]["X-Subscription-Token"], "brave-key-1")
+        brave_resp.close.assert_called_once()
+
+        # 4. Ollama Web POST success
+        ollama_resp = MagicMock(status_code=200)
+        ollama_resp.json.return_value = {
+            "results": [{"title": "Ollama Hit", "url": "https://ollama.example/1", "content": "Snippet O"}]
+        }
+        with (
+            patch(
+                "ollama_gui.services.brainstorm_tools.config.get",
+                side_effect=lambda k: {"web_search_provider": "Ollama Web", "web_search_api_key": "oll-key-1"}.get(k),
+            ),
+            patch("ollama_gui.services.brainstorm_tools.requests.post", return_value=ollama_resp) as mock_post,
+        ):
+            res_o = self.registry.execute("web_search", {"query": "juxtappose", "max_results": 2})
+        self.assertTrue(res_o.ok)
+        self.assertEqual(res_o.summary, "1 web result(s) via Ollama Web")
+        self.assertEqual(mock_post.call_args.kwargs["headers"]["Authorization"], "Bearer oll-key-1")
+        ollama_resp.close.assert_called_once()
+
+        # 5. API error falls back to Bing RSS and never leaks api_key even if exception contains it
+        err_resp = MagicMock(status_code=401)
+        err_resp.raise_for_status.side_effect = RuntimeError("Unauthorized key=super-secret-token")
+        bing_ok = MagicMock(
+            status_code=200,
+            text="<rss><channel><item><title>Juxtappose Home</title><link>https://juxtappose.app/</link><description>Official</description></item></channel></rss>",
+        )
+        with (
+            patch(
+                "ollama_gui.services.brainstorm_tools.config.get",
+                side_effect=lambda k: {"web_search_provider": "Tavily", "web_search_api_key": "super-secret-token"}.get(k),
+            ),
+            patch("ollama_gui.services.brainstorm_tools.requests.post", return_value=err_resp),
+            patch("ollama_gui.services.brainstorm_tools.requests.get", return_value=bing_ok),
+        ):
+            res_fb = self.registry.execute("web_search", {"query": "Juxtappose"})
+        self.assertTrue(res_fb.ok)
+        self.assertEqual(res_fb.summary, "1 web result(s) via Bing")
+        err_resp.close.assert_called_once()
+
+        # If Bing also fails, error detail must redact api_key
+        with (
+            patch(
+                "ollama_gui.services.brainstorm_tools.config.get",
+                side_effect=lambda k: {"web_search_provider": "Tavily", "web_search_api_key": "super-secret-token"}.get(k),
+            ),
+            patch("ollama_gui.services.brainstorm_tools.requests.post", side_effect=[err_resp, RuntimeError("DDG down")]),
+            patch("ollama_gui.services.brainstorm_tools.requests.get", side_effect=[RuntimeError("Bing down"), RuntimeError("Wiki down")]),
+        ):
+            res_all_err = self.registry.execute("web_search", {"query": "Juxtappose"})
+        self.assertFalse(res_all_err.ok)
+        self.assertNotIn("super-secret-token", res_all_err.output)
+        self.assertIn("***", res_all_err.output)
 
     def test_fetch_webpage_strips_tags_truncates_and_rejects_non_http(self) -> None:
         bad = self.registry.execute("fetch_webpage", {"url": "file:///etc/passwd"})
@@ -1085,6 +1279,8 @@ class TestV190OffloadingGuideAndSettingsTools(unittest.TestCase):
             "brainstorm_voice_sync": True,
             "brainstorm_hands_free": True,
             "local_permissions": "auto",
+            "web_search_provider": "Tavily",
+            "web_search_api_key": "secret-tavily-key-999",
         }
         cb_calls: list[dict] = []
         approval_cb = MagicMock(return_value=True)
@@ -1105,8 +1301,12 @@ class TestV190OffloadingGuideAndSettingsTools(unittest.TestCase):
              patch("ollama_gui.services.brainstorm_tools.config.save", side_effect=lambda u: fake_cfg.update(u)) as mock_save:
             got = reg.execute("get_brainstorm_settings")
             self.assertTrue(got.ok)
+            self.assertNotIn("secret-tavily-key-999", got.output)
+            self.assertNotIn("web_search_api_key", got.output)
             parsed = json.loads(got.output)
             self.assertEqual(parsed["current"]["brainstorm_vad_prob"], 0.45)
+            self.assertEqual(parsed["current"]["web_search_provider"], "Tavily")
+            self.assertTrue(parsed["current"]["web_search_has_key"])
             self.assertIn("af_heart", parsed["valid_options"]["kokoro_voice"])
             self.assertIn("small.en", parsed["valid_options"]["whisper_model"])
             approval_cb.assert_not_called()

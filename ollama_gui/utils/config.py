@@ -63,6 +63,8 @@ _DEFAULTS: dict[str, Any] = {
     "local_permissions": "auto",
     "brainstorm_plan_mode": False,
     "minimize_to_tray": True,
+    "web_search_provider": "Auto (Free)",
+    "web_search_api_key": "",
 }
 
 _lock = threading.Lock()
@@ -129,6 +131,10 @@ def load() -> dict[str, Any]:
             _config["brainstorm_active_skills"] = []
         else:
             _config["brainstorm_active_skills"] = [str(x) for x in _config["brainstorm_active_skills"] if x]
+        if not isinstance(_config.get("web_search_provider"), str) or not _config["web_search_provider"].strip():
+            _config["web_search_provider"] = "Auto (Free)"
+        if not isinstance(_config.get("web_search_api_key"), str):
+            _config["web_search_api_key"] = ""
         return _config.copy()
 
 

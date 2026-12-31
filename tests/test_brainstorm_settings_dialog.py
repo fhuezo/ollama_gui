@@ -41,6 +41,9 @@ def _sample_state(*, kokoro_ready: bool = True) -> dict[str, Any]:
         "effort_values": ["Off", "Auto", "Low", "Medium", "High"],
         "planner": "Same as Active",
         "planner_values": ["Same as Active", "qwen3:32b", "gemma3:27b"],
+        "web_search_provider": "Auto (Free)",
+        "web_search_provider_values": ["Auto (Free)", "Tavily", "Serper (Google)", "Brave", "Ollama Web"],
+        "web_search_api_key": "",
         "kokoro_ready": kokoro_ready,
     }
 
@@ -186,6 +189,64 @@ class TestBrainstormSettingsDialog(unittest.TestCase):
 
                 self.assertEqual(observed, [(key, False)])
                 self.assertFalse(dlg.winfo_exists())
+
+    def test_web_search_engine_controls_hints_and_callbacks(self) -> None:
+        events: list[tuple[str, Any]] = []
+        dlg = BrainstormSettingsDialog(
+            self.root,
+            state=_sample_state(),
+            callbacks={
+                "on_web_search_provider": lambda v: events.append(("provider", v)),
+                "on_web_search_api_key": lambda v: events.append(("api_key", v)),
+            },
+        )
+        self.root.update()
+        dlg._tabview.set("Agent & Models")
+        self.root.update()
+
+        for key in (
+            "web_search_provider",
+            "web_search_api_key",
+            "web_search_hint",
+            "web_search_key_status",
+            "web_search_key_reveal",
+            "web_search_key_save",
+        ):
+            self.assertIn(key, dlg._widgets)
+
+        # Masked by default and toggles via reveal button
+        entry = dlg._widgets["web_search_api_key"]
+        self.assertEqual(entry.cget("show"), "•")
+        dlg._widgets["web_search_key_reveal"].invoke()
+        self.assertEqual(entry.cget("show"), "")
+        dlg._widgets["web_search_key_reveal"].invoke()
+        self.assertEqual(entry.cget("show"), "•")
+
+        # Switching provider updates hint and fires callback
+        menu = dlg._widgets["web_search_provider"]
+        for provider, expected_snippet in (
+            ("Tavily", "1,000 AI searches/month"),
+            ("Serper (Google)", "2,500 real Google searches"),
+            ("Brave", "$5/mo free credit"),
+            ("Ollama Web", "ollama.com/settings/keys"),
+            ("Auto (Free)", "Bing (with anti-poison filter)"),
+        ):
+            menu.set(provider)
+            menu.cget("command")(provider)
+            self.root.update()
+            self.assertIn(expected_snippet, dlg._widgets["web_search_hint"].cget("text"))
+
+        # Saving API key fires callback and sets status label
+        dlg._vars["web_search_api_key"].set("  tvly-test-key  ")
+        dlg._widgets["web_search_key_save"].invoke()
+        self.root.update()
+        self.assertEqual(dlg._widgets["web_search_key_status"].cget("text"), "✓ Saved")
+        self.assertIn(("provider", "Tavily"), events)
+        self.assertIn(("api_key", "tvly-test-key"), events)
+
+        dlg._close()
+        self.root.update()
+        self.assertFalse(dlg.winfo_exists())
 
 
 if __name__ == "__main__":

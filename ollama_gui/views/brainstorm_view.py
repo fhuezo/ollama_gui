@@ -41,7 +41,7 @@ from ollama_gui.services.brainstorm_store import (
     list_project_files,
     list_projects,
 )
-from ollama_gui.services.brainstorm_tools import BrainstormToolRegistry
+from ollama_gui.services.brainstorm_tools import WEB_SEARCH_PROVIDERS, BrainstormToolRegistry
 from ollama_gui.services.mcp_manager import MCPManager
 from ollama_gui.services.model_manager import ModelManager
 from ollama_gui.services.ollama_client import OllamaClient
@@ -87,6 +87,40 @@ if TYPE_CHECKING:
 
 
 _INTERRUPTED_MARKER = "[Interrupted aloud here — remaining response was not heard by the user.]"
+
+_TOOL_PREVIEW_KEYS: dict[str, tuple[str, ...]] = {
+    "web_search": ("query",),
+    "fetch_webpage": ("url",),
+    "read_file": ("path",),
+    "create_file": ("path",),
+    "edit_file": ("path",),
+    "list_files": ("path",),
+    "list_project_files": ("pattern", "path"),
+    "search_files": ("pattern", "query"),
+    "search_in_files": ("query", "glob"),
+    "run_command": ("command",),
+    "read_scratch": ("query", "scratch_id"),
+    "search_scratch": ("query", "scratch_id"),
+    "get_brainstorm_guide": ("topic",),
+    "delegate_to_model": ("model", "task"),
+    "run_subagent": ("model", "task"),
+}
+
+
+def format_tool_log_line(t_name: str, t_args: dict[str, Any] | None, summary: str) -> str:
+    """Format a compact tool execution log line with an optional primary argument preview."""
+    preview = ""
+    if isinstance(t_args, dict):
+        for key in _TOOL_PREVIEW_KEYS.get(t_name, ()):
+            raw = t_args.get(key)
+            if isinstance(raw, str):
+                collapsed = " ".join(raw.split())
+                if collapsed:
+                    preview = truncate(collapsed, 48)
+                    break
+    if preview:
+        return f'🔧 {t_name}("{preview}") → {summary}\n'
+    return f"🔧 {t_name} → {summary}\n"
 
 
 class _FilePreviewDialog(ctk.CTkToplevel):
@@ -2379,6 +2413,9 @@ class BrainstormView(ctk.CTkFrame):
             "effort_values": list(self.EFFORT_VALUES),
             "planner": self._planner_var.get(),
             "planner_values": list(self._planner_values),
+            "web_search_provider": str(config.get("web_search_provider") or "Auto (Free)"),
+            "web_search_provider_values": list(WEB_SEARCH_PROVIDERS),
+            "web_search_api_key": str(config.get("web_search_api_key") or ""),
             "kokoro_ready": bool(self._voice.is_kokoro_ready()),
         }
         if not self._deps_ok:
@@ -2403,6 +2440,12 @@ class BrainstormView(ctk.CTkFrame):
             "on_tools": lambda val: (self._tools_var.set(bool(val)), self._on_tools_toggled()),
             "on_effort": lambda val: (self._effort_var.set(val), config.save({"brainstorm_effort": val})),
             "on_planner": lambda val: (self._planner_var.set(val), self._on_planner_changed(val)),
+            "on_web_search_provider": lambda val: config.save(
+                {"web_search_provider": str(val or "Auto (Free)").strip() or "Auto (Free)"}
+            ),
+            "on_web_search_api_key": lambda val: config.save(
+                {"web_search_api_key": str(val or "").strip()}
+            ),
             "on_open_skills": self._open_skills_dialog,
             "on_open_mcp": self._open_mcp_dialog,
             "on_open_memory": self._open_memory_dialog,
@@ -4189,7 +4232,7 @@ class BrainstormView(ctk.CTkFrame):
                     play_chime("tool_start", out_dev, chimes_on)
                     tool_res = tools_reg.execute(t_name, t_args)
                     play_chime("tool_done", out_dev, chimes_on)
-                    log_line = f"🔧 {t_name} → {tool_res.summary}\n"
+                    log_line = format_tool_log_line(t_name, t_args, tool_res.summary)
                     diff_text = getattr(tool_res, "diff", "")
                     if isinstance(diff_text, str) and diff_text.strip():
                         path_label = str(

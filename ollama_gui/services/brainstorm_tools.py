@@ -54,6 +54,56 @@ _HTTP_HEADERS = {
     )
 }
 
+WEB_SEARCH_PROVIDERS = ["Auto (Free)", "Tavily", "Serper (Google)", "Brave", "Ollama Web"]
+_SEARCH_STOPWORDS = frozenset(
+    {
+        "the",
+        "and",
+        "for",
+        "with",
+        "from",
+        "that",
+        "this",
+        "what",
+        "how",
+        "are",
+        "was",
+        "were",
+        "tool",
+        "app",
+        "website",
+        "search",
+        "find",
+        "about",
+        "into",
+        "your",
+        "can",
+        "not",
+        "but",
+        "all",
+        "you",
+        "get",
+        "use",
+        "best",
+        "top",
+        "new",
+        "free",
+    }
+)
+_BING_HONEYPOT_DOMAINS = (
+    "translate.google.",
+    "accounts.google.",
+    "classroom.google.",
+    "account.microsoft.",
+    "login.microsoftonline.",
+)
+_WEB_SEARCH_ENV_KEYS = {
+    "Tavily": "TAVILY_API_KEY",
+    "Serper (Google)": "SERPER_API_KEY",
+    "Brave": "BRAVE_API_KEY",
+    "Ollama Web": "OLLAMA_API_KEY",
+}
+
 
 @dataclass
 class ToolResult:
@@ -567,15 +617,208 @@ class BrainstormToolRegistry:
                 lines.append(f"   {item['snippet']}")
         return "\n".join(lines)
 
+    @staticmethod
+    def _is_poisoned_search_results(query: str, items: list[dict[str, str]]) -> bool:
+        """Return True when search results appear unrelated or dominated by honeypot login/translate pages."""
+        if not items:
+            return False
+
+        all_tokens = re.findall(r"[a-z0-9]+", (query or "").lower())
+        meaningful = [t for t in all_tokens if len(t) >= 3 and t not in _SEARCH_STOPWORDS]
+        if not meaningful:
+            meaningful = all_tokens
+        if not meaningful:
+            return False
+
+        sample = items[:5]
+        honeypot_hits = sum(
+            1
+            for it in sample
+            if any(dom in str(it.get("url", "")).lower() for dom in _BING_HONEYPOT_DOMAINS)
+        )
+        honeypot_query_tokens = {"google", "translate", "classroom", "microsoft", "login", "account"}
+        if honeypot_hits >= max(2, (len(sample) + 1) // 2) and not any(
+            t in honeypot_query_tokens for t in all_tokens
+        ):
+            return True
+
+        haystack = " ".join(
+            f"{it.get('title', '')} {it.get('url', '')} {it.get('snippet', '')}"
+            for it in sample
+        ).lower()
+        has_overlap = any(
+            (tok in haystack) or (len(tok) >= 5 and tok[:4] in haystack)
+            for tok in meaningful
+        )
+        return not has_overlap
+
+    def _search_tavily(self, query: str, limit: int, api_key: str) -> list[dict[str, str]]:
+        resp = None
+        try:
+            resp = requests.post(
+                "https://api.tavily.com/search",
+                json={
+                    "api_key": api_key,
+                    "query": query,
+                    "max_results": limit,
+                    "search_depth": "basic",
+                },
+                timeout=12,
+            )
+            status_code = getattr(resp, "status_code", 200)
+            if status_code != 200:
+                resp.raise_for_status()
+                raise RuntimeError(f"HTTP {status_code}")
+            payload = resp.json() or {}
+            items: list[dict[str, str]] = []
+            for row in payload.get("results", []) or []:
+                if not isinstance(row, dict):
+                    continue
+                title = str(row.get("title") or "").strip()
+                url = str(row.get("url") or "").strip()
+                snippet = str(row.get("content") or "").strip()
+                if title and url:
+                    items.append({"title": title, "url": url, "snippet": snippet})
+                    if len(items) >= limit:
+                        break
+            return items
+        finally:
+            if resp is not None:
+                self._close_response(resp)
+
+    def _search_serper(self, query: str, limit: int, api_key: str) -> list[dict[str, str]]:
+        resp = None
+        try:
+            resp = requests.post(
+                "https://google.serper.dev/search",
+                headers={"X-API-KEY": api_key, "Content-Type": "application/json"},
+                json={"q": query, "num": limit},
+                timeout=12,
+            )
+            status_code = getattr(resp, "status_code", 200)
+            if status_code != 200:
+                resp.raise_for_status()
+                raise RuntimeError(f"HTTP {status_code}")
+            payload = resp.json() or {}
+            items: list[dict[str, str]] = []
+            for row in payload.get("organic", []) or []:
+                if not isinstance(row, dict):
+                    continue
+                title = str(row.get("title") or "").strip()
+                url = str(row.get("link") or "").strip()
+                snippet = str(row.get("snippet") or "").strip()
+                if title and url:
+                    items.append({"title": title, "url": url, "snippet": snippet})
+                    if len(items) >= limit:
+                        break
+            return items
+        finally:
+            if resp is not None:
+                self._close_response(resp)
+
+    def _search_brave(self, query: str, limit: int, api_key: str) -> list[dict[str, str]]:
+        resp = None
+        try:
+            resp = requests.get(
+                "https://api.search.brave.com/res/v1/web/search",
+                headers={"X-Subscription-Token": api_key, "Accept": "application/json"},
+                params={"q": query, "count": limit},
+                timeout=12,
+            )
+            status_code = getattr(resp, "status_code", 200)
+            if status_code != 200:
+                resp.raise_for_status()
+                raise RuntimeError(f"HTTP {status_code}")
+            payload = resp.json() or {}
+            web_block = payload.get("web") if isinstance(payload.get("web"), dict) else {}
+            items: list[dict[str, str]] = []
+            for row in (web_block or {}).get("results", []) or []:
+                if not isinstance(row, dict):
+                    continue
+                title = str(row.get("title") or "").strip()
+                url = str(row.get("url") or "").strip()
+                snippet = str(row.get("description") or "").strip()
+                if title and url:
+                    items.append({"title": title, "url": url, "snippet": snippet})
+                    if len(items) >= limit:
+                        break
+            return items
+        finally:
+            if resp is not None:
+                self._close_response(resp)
+
+    def _search_ollama_web(self, query: str, limit: int, api_key: str) -> list[dict[str, str]]:
+        resp = None
+        try:
+            resp = requests.post(
+                "https://ollama.com/api/web_search",
+                headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+                json={"query": query, "max_results": limit},
+                timeout=12,
+            )
+            status_code = getattr(resp, "status_code", 200)
+            if status_code != 200:
+                resp.raise_for_status()
+                raise RuntimeError(f"HTTP {status_code}")
+            payload = resp.json() or {}
+            items: list[dict[str, str]] = []
+            for row in payload.get("results", []) or []:
+                if not isinstance(row, dict):
+                    continue
+                title = str(row.get("title") or "").strip()
+                url = str(row.get("url") or "").strip()
+                snippet = str(row.get("content") or "").strip()
+                if title and url:
+                    items.append({"title": title, "url": url, "snippet": snippet})
+                    if len(items) >= limit:
+                        break
+            return items
+        finally:
+            if resp is not None:
+                self._close_response(resp)
+
     def web_search(self, query: str, max_results: int = 5) -> ToolResult:
-        """Search the web via a resilient cascade: Bing RSS -> DuckDuckGo HTML -> Wikipedia."""
+        """Search the web via optional API provider or free cascade: Bing RSS -> DuckDuckGo -> Wikipedia."""
         clean_q = (query or "").strip()
         if not clean_q:
             return ToolResult(ok=False, summary="Empty query", output="Search query must not be empty.")
 
         limit = max(1, min(int(max_results), 20))
         any_http_200 = False
+        bing_poisoned = False
         errors: list[str] = []
+
+        # 0. Optional configured API provider (falls back to free cascade if blank/error)
+        provider = str(config.get("web_search_provider") or "Auto (Free)").strip()
+        api_key = str(config.get("web_search_api_key") or "").strip()
+        if provider != "Auto (Free)" and not api_key:
+            env_key = _WEB_SEARCH_ENV_KEYS.get(provider, "")
+            if env_key:
+                api_key = os.environ.get(env_key, "").strip()
+
+        if provider != "Auto (Free)" and api_key:
+            provider_map: dict[str, Callable[[str, int, str], list[dict[str, str]]]] = {
+                "Tavily": self._search_tavily,
+                "Serper (Google)": self._search_serper,
+                "Brave": self._search_brave,
+                "Ollama Web": self._search_ollama_web,
+            }
+            search_fn = provider_map.get(provider)
+            if search_fn is not None:
+                try:
+                    items = search_fn(clean_q, limit, api_key)
+                    if items:
+                        return ToolResult(
+                            ok=True,
+                            summary=f"{len(items)} web result(s) via {provider}",
+                            output=self._format_search_results(items),
+                        )
+                    any_http_200 = True
+                except Exception as exc:
+                    err_msg = str(exc)
+                    if api_key:
+                        err_msg = err_msg.replace(api_key, "***")
+                    errors.append(f"{provider}: {err_msg}")
 
         # 1. Primary — Bing RSS
         bing_resp = None
@@ -592,7 +835,7 @@ class BrainstormToolRegistry:
                 errors.append(f"Bing RSS: HTTP {status_code}")
             else:
                 root = ET.fromstring(bing_resp.text)
-                items: list[dict[str, str]] = []
+                items = []
                 for item_el in root.findall(".//item"):
                     title = self._clean_html_fragment(item_el.findtext("title") or "")
                     link = (item_el.findtext("link") or "").strip()
@@ -601,13 +844,19 @@ class BrainstormToolRegistry:
                         items.append({"title": title, "url": link, "snippet": snippet})
                         if len(items) >= limit:
                             break
-                any_http_200 = True
                 if items:
-                    return ToolResult(
-                        ok=True,
-                        summary=f"{len(items)} web result(s) via Bing",
-                        output=self._format_search_results(items),
-                    )
+                    if self._is_poisoned_search_results(clean_q, items):
+                        bing_poisoned = True
+                        errors.append("Bing RSS: discarded unrelated anti-bot/honeypot results")
+                    else:
+                        any_http_200 = True
+                        return ToolResult(
+                            ok=True,
+                            summary=f"{len(items)} web result(s) via Bing",
+                            output=self._format_search_results(items),
+                        )
+                else:
+                    any_http_200 = True
         except Exception as exc:
             errors.append(f"Bing RSS: {exc}")
         finally:
@@ -657,7 +906,7 @@ class BrainstormToolRegistry:
                     "limit": limit,
                     "format": "json",
                 },
-                headers={"User-Agent": "OllamaGUI/1.9.1 (local-desktop-client)"},
+                headers={"User-Agent": "OllamaGUI/1.9.2 (local-desktop-client)"},
                 timeout=12,
             )
             status_code = getattr(wiki_resp, "status_code", 200)
@@ -692,6 +941,21 @@ class BrainstormToolRegistry:
         finally:
             if wiki_resp is not None:
                 self._close_response(wiki_resp)
+
+        if bing_poisoned:
+            err_detail = "\n".join(f"- {e}" for e in errors) if errors else ""
+            return ToolResult(
+                ok=False,
+                summary="Unrelated results filtered",
+                output=(
+                    f"Bing returned unrelated anti-bot results for '{clean_q}', "
+                    "and fallback search engines returned no usable results.\n"
+                    "Double-check spelling or add descriptive keywords to narrow the query.\n"
+                    "Tip: For reliable searches, add an optional free Tavily or Serper API key "
+                    "in Brainstorm → Settings → Agent & Models."
+                    + (f"\n\nDetails:\n{err_detail}" if err_detail else "")
+                ),
+            )
 
         if any_http_200:
             return ToolResult(
@@ -1172,6 +1436,8 @@ class BrainstormToolRegistry:
                 "brainstorm_voice_sync": config.get("brainstorm_voice_sync"),
                 "brainstorm_hands_free": config.get("brainstorm_hands_free"),
                 "local_permissions": config.get("local_permissions"),
+                "web_search_provider": str(config.get("web_search_provider") or "Auto (Free)"),
+                "web_search_has_key": bool(str(config.get("web_search_api_key") or "").strip()),
             },
             "valid_options": {
                 "vad_prob": "0.20–0.85",
@@ -1180,6 +1446,7 @@ class BrainstormToolRegistry:
                 "kokoro_voice": list(KOKORO_VOICES),
                 "whisper_model": list(WHISPER_MODELS),
                 "local_permissions": ["request_review", "auto", "turbo"],
+                "web_search_provider": list(WEB_SEARCH_PROVIDERS),
                 "barge_in": "boolean",
                 "chimes": "boolean",
                 "voice_sync": "boolean",

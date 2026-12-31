@@ -94,6 +94,20 @@ GUIDE_TOPICS: dict[str, str] = {
         "directory tree, `AGENTS.md`/`CLAUDE.md` rules, and `BRAINSTORM_MEMORY.md`; `+ Workspace` mounts "
         "multi-root workspace context when collaborating across related directories."
     ),
+    "search": (
+        "### Web Search Engine, Anti-Poisoning & Free-Tier API Providers\n"
+        "- **`Auto (Free)` (default)**: Zero-config cascade — Bing RSS → DuckDuckGo HTML → Wikipedia OpenSearch.\n"
+        "- **Anti-Poisoning Filter**: Automatically detects and discards unrelated Bing anti-bot/honeypot "
+        "results (e.g. Google Translate/Classroom or Microsoft Login links with zero query token overlap) and "
+        "falls through to DuckDuckGo/Wikipedia, or returns a clear filtered error if all fallbacks miss.\n"
+        "- **Optional Free-Tier API Keys** (`Brainstorm → Settings → Agent & Models → Web Search Engine`):\n"
+        "  - **Tavily** (`TAVILY_API_KEY`): 1,000 AI searches/month free, no credit card (`app.tavily.com`).\n"
+        "  - **Serper (Google)** (`SERPER_API_KEY`): 2,500 real Google searches free (`serper.dev`).\n"
+        "  - **Brave** (`BRAVE_API_KEY`): $5/mo free credit (~1,000 queries) at `api.search.brave.com`.\n"
+        "  - **Ollama Web** (`OLLAMA_API_KEY`): Uses your Ollama cloud API key (`ollama.com/settings/keys`).\n"
+        "- **Automatic Fallback**: If a configured API provider is missing a key or errors, `web_search` "
+        "falls back smoothly to the free cascade without exposing your API key."
+    ),
 }
 
 

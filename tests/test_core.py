@@ -119,6 +119,17 @@ class TestConfig(unittest.TestCase):
         config.save({"brainstorm_whisper_model": "base.en", "brainstorm_speed": 1.2})
         self.assertEqual(config.get("brainstorm_whisper_model"), "base.en")
         self.assertEqual(config.get("brainstorm_speed"), 1.2)
+        self.assertEqual(config.get("web_search_provider"), "Auto (Free)")
+        self.assertEqual(config.get("web_search_api_key"), "")
+
+        config._CONFIG_FILE.write_text(
+            json.dumps({"web_search_provider": 123, "web_search_api_key": None}),
+            encoding="utf-8",
+        )
+        config._config = None
+        loaded = config.load()
+        self.assertEqual(loaded["web_search_provider"], "Auto (Free)")
+        self.assertEqual(loaded["web_search_api_key"], "")
 
     def test_minimize_to_tray_default_and_manager(self) -> None:
         from ollama_gui.utils.tray import SystemTrayManager

@@ -34,12 +34,22 @@ class BrainstormSettingsDialog(ctk.CTkToplevel):
 
         self._vars: dict[str, Any] = {}
         self._widgets: dict[str, Any] = {}
+        self._closing = False
+        self._key_status_after_id: str | None = None
+        self._last_saved_api_key = str(self._state.get("web_search_api_key") or "").strip()
 
         self._build()
         theme.center_window(self, master, 680, 620)
 
     def _close(self) -> None:
         """Release modal grab and destroy the dialog cleanly."""
+        self._closing = True
+        if self._key_status_after_id is not None:
+            try:
+                self.after_cancel(self._key_status_after_id)
+            except Exception:
+                pass
+            self._key_status_after_id = None
         try:
             self.grab_release()
         except Exception:
@@ -509,7 +519,124 @@ class BrainstormSettingsDialog(ctk.CTkToplevel):
             tooltip="Optional dedicated planner model used when Plan Mode is enabled.",
         )
 
-        # 2. Quick-Launch Extensions & Memory
+        # 2. Web Search Engine
+        search_card = self._make_section_card(scroll, "Web Search Engine")
+        provider_values = [
+            "Auto (Free)",
+            "Tavily",
+            "Serper (Google)",
+            "Brave",
+            "Ollama Web",
+        ]
+        provider_tip = (
+            "Web Search Engine\n\n"
+            "• Auto (Free): Zero-config Bing (anti-poison filtered) → DuckDuckGo → Wikipedia.\n"
+            "• Tavily: 1,000 AI searches/month free, no credit card (app.tavily.com).\n"
+            "• Serper (Google): 2,500 real Google searches free, no credit card (serper.dev).\n"
+            "• Brave: $5/mo free credit (~1,000 queries) at api.search.brave.com.\n"
+            "• Ollama Web: Uses your Ollama cloud API key (ollama.com/settings/keys)."
+        )
+        provider_menu = self._add_option_row(
+            search_card,
+            row=1,
+            label="Search Provider",
+            state_key="web_search_provider",
+            values_key="web_search_provider_values",
+            callback_key="on_web_search_provider",
+            default_values=provider_values,
+            tooltip=provider_tip,
+        )
+        provider_menu.configure(command=self._on_web_search_provider_changed)
+
+        ctk.CTkLabel(
+            search_card,
+            text="API Key (optional)",
+            font=ctk.CTkFont(size=12, weight="bold"),
+            text_color=theme.TEXT,
+        ).grid(row=2, column=0, sticky="w", padx=(14, 10), pady=6)
+
+        key_wrap = ctk.CTkFrame(search_card, fg_color="transparent")
+        key_wrap.grid(row=2, column=1, columnspan=2, sticky="e", padx=14, pady=6)
+
+        status_lbl = ctk.CTkLabel(
+            key_wrap,
+            text="",
+            font=ctk.CTkFont(size=11, weight="bold"),
+            text_color=theme.GREEN,
+        )
+        status_lbl.pack(side="left", padx=(0, 8))
+        self._widgets["web_search_key_status"] = status_lbl
+
+        key_var = ctk.StringVar(value=str(self._state.get("web_search_api_key") or ""))
+        self._vars["web_search_api_key"] = key_var
+        key_entry = ctk.CTkEntry(
+            key_wrap,
+            textvariable=key_var,
+            show="•",
+            width=185,
+            height=28,
+            corner_radius=6,
+            fg_color=theme.CARD_BG,
+            border_color=theme.BORDER,
+            text_color=theme.TEXT,
+            font=ctk.CTkFont(size=11),
+        )
+        key_entry.pack(side="left")
+        key_entry.bind("<Return>", lambda _e: self._save_web_search_api_key(only_if_changed=False))
+        key_entry.bind("<FocusOut>", lambda _e: self._save_web_search_api_key(only_if_changed=True))
+        self._widgets["web_search_api_key"] = key_entry
+        ToolTip(
+            key_entry,
+            "Optional API key for Tavily, Serper, Brave, or Ollama Web.\n"
+            "Stored locally in ~/.ollama_gui/config.json and never sent to local models.",
+        )
+
+        reveal_btn = ctk.CTkButton(
+            key_wrap,
+            text="👁",
+            width=30,
+            height=28,
+            corner_radius=6,
+            fg_color=theme.CARD_BG,
+            hover_color=theme.SURFACE_HOVER,
+            border_color=theme.BORDER,
+            border_width=1,
+            text_color=theme.TEXT,
+            font=ctk.CTkFont(size=12),
+            command=self._toggle_web_search_key_visibility,
+        )
+        reveal_btn.pack(side="left", padx=(6, 0))
+        self._widgets["web_search_key_reveal"] = reveal_btn
+        ToolTip(reveal_btn, "Show or hide the API key.")
+
+        save_btn = ctk.CTkButton(
+            key_wrap,
+            text="Save",
+            width=58,
+            height=28,
+            corner_radius=6,
+            fg_color=theme.BLUE,
+            hover_color=theme.BLUE_HOVER,
+            text_color="#ffffff",
+            font=ctk.CTkFont(size=11, weight="bold"),
+            command=lambda: self._save_web_search_api_key(only_if_changed=False),
+        )
+        save_btn.pack(side="left", padx=(6, 0))
+        self._widgets["web_search_key_save"] = save_btn
+
+        hint_lbl = ctk.CTkLabel(
+            search_card,
+            text=self._web_search_hint_for(str(self._vars["web_search_provider"].get() or "Auto (Free)")),
+            font=ctk.CTkFont(size=11),
+            text_color=theme.TEXT_DIM,
+            wraplength=540,
+            justify="left",
+            anchor="w",
+        )
+        hint_lbl.grid(row=3, column=0, columnspan=3, sticky="w", padx=14, pady=(0, 10))
+        self._widgets["web_search_hint"] = hint_lbl
+
+        # 3. Quick-Launch Extensions & Memory
         ext_card = self._make_section_card(scroll, "Persona, Integrations & Memory")
         launch_items = [
             (
@@ -530,6 +657,66 @@ class BrainstormSettingsDialog(ctk.CTkToplevel):
         ]
         for idx, (btn_text, desc, cb_key) in enumerate(launch_items, start=1):
             self._add_action_row(ext_card, idx, btn_text, desc, cb_key)
+
+    _WEB_SEARCH_HINTS: dict[str, str] = {
+        "Auto (Free)": "Zero-config free cascade: Bing (with anti-poison filter) → DuckDuckGo → Wikipedia.",
+        "Tavily": "Free tier: 1,000 AI searches/month, no credit card (app.tavily.com). Falls back to Free if blank.",
+        "Serper (Google)": "Free tier: 2,500 real Google searches, no credit card (serper.dev). Falls back to Free if blank.",
+        "Brave": "$5/mo free credit (~1,000 queries) at api.search.brave.com. Falls back to Free if blank.",
+        "Ollama Web": "Uses your Ollama cloud API key (ollama.com/settings/keys). Falls back to Free if blank.",
+    }
+
+    @classmethod
+    def _web_search_hint_for(cls, provider: str) -> str:
+        return cls._WEB_SEARCH_HINTS.get(
+            provider,
+            cls._WEB_SEARCH_HINTS["Auto (Free)"],
+        )
+
+    def _on_web_search_provider_changed(self, value: str) -> None:
+        hint_lbl = self._widgets.get("web_search_hint")
+        if hint_lbl is not None and hint_lbl.winfo_exists():
+            hint_lbl.configure(text=self._web_search_hint_for(value))
+        self._invoke("on_web_search_provider", value)
+
+    def _toggle_web_search_key_visibility(self) -> None:
+        entry = self._widgets.get("web_search_api_key")
+        if entry is None or not entry.winfo_exists():
+            return
+        cur_show = entry.cget("show")
+        entry.configure(show="" if cur_show else "•")
+
+    def _save_web_search_api_key(self, *, only_if_changed: bool = False) -> None:
+        if self._closing or not self.winfo_exists():
+            return
+        key_var = self._vars.get("web_search_api_key")
+        if key_var is None:
+            return
+        val = str(key_var.get() or "").strip()
+        if only_if_changed and val == self._last_saved_api_key:
+            return
+        self._last_saved_api_key = val
+        self._invoke("on_web_search_api_key", val)
+
+        status_lbl = self._widgets.get("web_search_key_status")
+        if status_lbl is not None and status_lbl.winfo_exists():
+            if self._key_status_after_id is not None:
+                try:
+                    self.after_cancel(self._key_status_after_id)
+                except Exception:
+                    pass
+                self._key_status_after_id = None
+            status_lbl.configure(text="✓ Saved")
+
+            def _clear_status() -> None:
+                self._key_status_after_id = None
+                try:
+                    if self.winfo_exists() and status_lbl.winfo_exists():
+                        status_lbl.configure(text="")
+                except Exception:
+                    pass
+
+            self._key_status_after_id = self.after(2000, _clear_status)
 
     def _build_actions_tab(self, parent) -> None:
         parent.grid_columnconfigure(0, weight=1)
