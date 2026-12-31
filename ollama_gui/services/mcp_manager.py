@@ -101,6 +101,16 @@ MCP_PRESETS: dict[str, dict[str, Any]] = {
         "enabled": True,
         "description": "Anthropic's local Knowledge Graph memory bank for persistent facts across sessions.",
     },
+    "blender": {
+        "transport": "stdio",
+        "command": "uvx",
+        "args": ["blender-mcp"],
+        "env": {},
+        "url": "",
+        "headers": {},
+        "enabled": True,
+        "description": "ahujasid/blender-mcp — inspect Blender scenes and create/modify 3D objects, materials, and lighting via socket.",
+    },
 }
 
 
@@ -841,9 +851,14 @@ class MCPManager:
         if not isinstance(parsed, dict):
             raise ValueError("MCP import JSON must be an object.")
 
-        entries = parsed.get("mcpServers") if "mcpServers" in parsed else parsed
+        if "mcpServers" in parsed:
+            entries = parsed.get("mcpServers")
+        elif "servers" in parsed:
+            entries = parsed.get("servers")
+        else:
+            entries = parsed
         if not isinstance(entries, dict):
-            raise ValueError("Expected 'mcpServers' object in MCP import JSON.")
+            raise ValueError("Expected 'mcpServers' or 'servers' object in MCP import JSON.")
 
         imported: list[str] = []
         with self._lock:
@@ -1027,6 +1042,9 @@ def discover_local_mcp_configs(
         sources.append(
             ("Claude Desktop", Path(appdata) / "Claude" / "claude_desktop_config.json")
         )
+        sources.append(
+            ("VSCode", Path(appdata) / "Code" / "User" / "mcp.json")
+        )
     if sys.platform == "darwin":
         sources.append(
             (
@@ -1038,10 +1056,30 @@ def discover_local_mcp_configs(
                 / "claude_desktop_config.json",
             )
         )
+        sources.append(
+            (
+                "VSCode",
+                Path.home()
+                / "Library"
+                / "Application Support"
+                / "Code"
+                / "User"
+                / "mcp.json",
+            )
+        )
+    elif sys.platform.startswith("linux"):
+        sources.append(
+            (
+                "VSCode",
+                Path.home() / ".config" / "Code" / "User" / "mcp.json",
+            )
+        )
     sources.extend(
         [
             ("Cursor", Path.home() / ".cursor" / "mcp.json"),
             ("Windsurf", Path.home() / ".codeium" / "windsurf" / "mcp_config.json"),
+            ("Claude Code", Path.home() / ".claude.json"),
+            ("Gemini CLI", Path.home() / ".gemini" / "settings.json"),
         ]
     )
     if extra_sources:
@@ -1059,7 +1097,12 @@ def discover_local_mcp_configs(
         if not isinstance(parsed, dict):
             continue
 
-        entries = parsed.get("mcpServers") if "mcpServers" in parsed else parsed
+        if "mcpServers" in parsed:
+            entries = parsed.get("mcpServers")
+        elif "servers" in parsed:
+            entries = parsed.get("servers")
+        else:
+            entries = parsed
         if not isinstance(entries, dict):
             continue
 

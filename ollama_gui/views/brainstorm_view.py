@@ -2016,6 +2016,8 @@ class BrainstormView(ctk.CTkFrame):
         ctx_str = format_ctx_short(num_ctx)
         color = self.GREEN if pct < 55 else (self.AMBER if pct <= 80 else self.RED)
         self._ctx_meter_lbl.configure(text=f"~{tokens_str} / {ctx_str} · {pct}%", text_color=color)
+        if hasattr(self._app, "update_context_status"):
+            self._app.update_context_status(f"📊 Ctx: {tokens_str} / {ctx_str} ({pct}%)", color)
 
     def _compact_now(self) -> None:
         if self._generating or self._compacting:

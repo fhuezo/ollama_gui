@@ -138,8 +138,11 @@ class TestMCPConfigAndPresets(unittest.TestCase):
         self.assertEqual(cfg.url, "http://127.0.0.1:8188/mcp")
 
     def test_presets_sanity(self) -> None:
-        expected = {"filesystem", "git", "fetch", "playwright", "context7", "godot", "comfyui"}
+        expected = {"filesystem", "git", "fetch", "playwright", "context7", "godot", "comfyui", "blender"}
         self.assertTrue(expected.issubset(set(MCP_PRESETS.keys())))
+        self.assertEqual(MCP_PRESETS["blender"]["transport"], "stdio")
+        self.assertEqual(MCP_PRESETS["blender"]["command"], "uvx")
+        self.assertEqual(MCP_PRESETS["blender"]["args"], ["blender-mcp"])
         for name, preset in MCP_PRESETS.items():
             cfg = MCPServerConfig.from_dict(name, preset)
             self.assertIn(cfg.transport, ("stdio", "http"))
@@ -541,6 +544,66 @@ class TestDiscoverLocalMCPConfigs(unittest.TestCase):
             self.assertEqual(by_name["git"]["source"], "CustomFlat")
             self.assertEqual(by_name["git"]["config"].transport, "stdio")
             self.assertEqual(by_name["git"]["config"].args, ["mcp-server-git"])
+
+    def test_discovers_vscode_servers_key_claude_code_and_gemini_cli(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            fake_home = tmp / "home"
+            fake_appdata = tmp / "appdata"
+
+            vscode_path = fake_appdata / "Code" / "User" / "mcp.json"
+            vscode_path.parent.mkdir(parents=True)
+            vscode_path.write_text(
+                json.dumps(
+                    {
+                        "servers": {
+                            "blender": {"command": "uvx", "args": ["blender-mcp"]},
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            claude_code_path = fake_home / ".claude.json"
+            claude_code_path.parent.mkdir(parents=True)
+            claude_code_path.write_text(
+                json.dumps(
+                    {
+                        "mcpServers": {
+                            "cc-git": {"command": "uvx", "args": ["mcp-server-git"]},
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            gemini_cli_path = fake_home / ".gemini" / "settings.json"
+            gemini_cli_path.parent.mkdir(parents=True)
+            gemini_cli_path.write_text(
+                json.dumps(
+                    {
+                        "mcpServers": {
+                            "gem-http": {"url": "http://127.0.0.1:8188/mcp"},
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            with (
+                patch("ollama_gui.services.mcp_manager.Path.home", return_value=fake_home),
+                patch.dict("os.environ", {"APPDATA": str(fake_appdata)}, clear=False),
+            ):
+                results = discover_local_mcp_configs()
+
+            by_name = {item["name"]: item for item in results}
+            self.assertEqual(set(by_name.keys()), {"blender", "cc-git", "gem-http"})
+            self.assertEqual(by_name["blender"]["source"], "VSCode")
+            self.assertEqual(by_name["blender"]["config"].command, "uvx")
+            self.assertEqual(by_name["blender"]["config"].args, ["blender-mcp"])
+            self.assertEqual(by_name["cc-git"]["source"], "Claude Code")
+            self.assertEqual(by_name["gem-http"]["source"], "Gemini CLI")
+            self.assertEqual(by_name["gem-http"]["config"].transport, "http")
 
 
 if __name__ == "__main__":

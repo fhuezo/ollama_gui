@@ -279,7 +279,42 @@ class TestWebTools(unittest.TestCase):
     def setUp(self) -> None:
         self.registry = BrainstormToolRegistry(lambda: "")
 
-    def test_web_search_parses_duckduckgo_html(self) -> None:
+    def test_web_search_bing_rss_primary(self) -> None:
+        bing_rss = """<?xml version="1.0" encoding="utf-8"?>
+        <rss version="2.0">
+          <channel>
+            <item>
+              <title>Example &amp;amp; &lt;b&gt;Docs&lt;/b&gt;</title>
+              <link>https://example.com/docs</link>
+              <description>&lt;p&gt;Helpful &amp;quot;documentation&amp;quot; snippet.&lt;/p&gt;</description>
+            </item>
+          </channel>
+        </rss>
+        """
+        bing_resp = MagicMock()
+        bing_resp.status_code = 200
+        bing_resp.text = bing_rss
+        bing_resp.raise_for_status = MagicMock()
+
+        with (
+            patch("ollama_gui.services.brainstorm_tools.requests.get", return_value=bing_resp) as mock_get,
+            patch("ollama_gui.services.brainstorm_tools.requests.post") as mock_post,
+        ):
+            res = self.registry.execute("web_search", {"query": "example docs", "max_results": 3})
+
+        self.assertTrue(res.ok)
+        self.assertEqual(res.summary, "1 web result(s) via Bing")
+        self.assertIn("[Example & Docs](https://example.com/docs)", res.output)
+        self.assertIn('Helpful "documentation" snippet.', res.output)
+        mock_get.assert_called_once()
+        mock_post.assert_not_called()
+        bing_resp.close.assert_called_once()
+
+    def test_web_search_ddg_fallback_when_bing_fails(self) -> None:
+        bing_resp = MagicMock()
+        bing_resp.status_code = 503
+        bing_resp.raise_for_status.side_effect = RuntimeError("503 Service Unavailable")
+
         ddg_html = """
         <html><body>
           <div class="result">
@@ -288,16 +323,95 @@ class TestWebTools(unittest.TestCase):
           </div>
         </body></html>
         """
-        fake_resp = MagicMock()
-        fake_resp.text = ddg_html
-        fake_resp.raise_for_status = MagicMock()
+        ddg_resp = MagicMock()
+        ddg_resp.status_code = 200
+        ddg_resp.text = ddg_html
+        ddg_resp.raise_for_status = MagicMock()
 
-        with patch("ollama_gui.services.brainstorm_tools.requests.post", return_value=fake_resp):
+        with (
+            patch("ollama_gui.services.brainstorm_tools.requests.get", return_value=bing_resp),
+            patch("ollama_gui.services.brainstorm_tools.requests.post", return_value=ddg_resp),
+        ):
             res = self.registry.execute("web_search", {"query": "example docs", "max_results": 3})
 
         self.assertTrue(res.ok)
+        self.assertEqual(res.summary, "1 web result(s) via DuckDuckGo")
         self.assertIn("[Example Docs](https://example.com/docs)", res.output)
         self.assertIn("Helpful documentation snippet.", res.output)
+        bing_resp.close.assert_called_once()
+        ddg_resp.close.assert_called_once()
+
+    def test_web_search_ddg_202_skipped_and_wikipedia_fallback(self) -> None:
+        ddg_202 = MagicMock()
+        ddg_202.status_code = 202
+        ddg_202.text = (
+            '<div class="result"><a class="result__a" href="https://bad.example">Challenge</a></div>'
+        )
+        ddg_202.raise_for_status = MagicMock()
+
+        wiki_resp = MagicMock()
+        wiki_resp.status_code = 200
+        wiki_resp.raise_for_status = MagicMock()
+        wiki_resp.json.return_value = [
+            "banana",
+            ["Banana", "Banana split"],
+            ["Edible fruit produced by Musa.", "Ice cream dessert."],
+            ["https://en.wikipedia.org/wiki/Banana", "https://en.wikipedia.org/wiki/Banana_split"],
+        ]
+
+        with (
+            patch(
+                "ollama_gui.services.brainstorm_tools.requests.get",
+                side_effect=[RuntimeError("Bing timeout"), wiki_resp],
+            ),
+            patch("ollama_gui.services.brainstorm_tools.requests.post", return_value=ddg_202),
+        ):
+            res = self.registry.execute("web_search", {"query": "banana", "max_results": 2})
+
+        self.assertTrue(res.ok)
+        self.assertEqual(res.summary, "2 web result(s) via Wikipedia")
+        self.assertIn("[Banana](https://en.wikipedia.org/wiki/Banana)", res.output)
+        self.assertIn("Edible fruit produced by Musa.", res.output)
+        self.assertNotIn("bad.example", res.output)
+        ddg_202.close.assert_called_once()
+        wiki_resp.close.assert_called_once()
+
+    def test_web_search_all_providers_fail_vs_zero_results(self) -> None:
+        ddg_202 = MagicMock()
+        ddg_202.status_code = 202
+        ddg_202.raise_for_status = MagicMock()
+
+        with (
+            patch(
+                "ollama_gui.services.brainstorm_tools.requests.get",
+                side_effect=[RuntimeError("Bing down"), RuntimeError("Wiki down")],
+            ),
+            patch("ollama_gui.services.brainstorm_tools.requests.post", return_value=ddg_202),
+        ):
+            fail_res = self.registry.execute("web_search", {"query": "banana"})
+
+        self.assertFalse(fail_res.ok)
+        self.assertEqual(fail_res.summary, "Search failed")
+        self.assertIn("Bing RSS", fail_res.output)
+        self.assertIn("HTTP 202", fail_res.output)
+        self.assertIn("Wiki down", fail_res.output)
+
+        empty_bing = MagicMock(status_code=200, text="<rss><channel></channel></rss>")
+        empty_ddg = MagicMock(status_code=200, text="<html><body></body></html>")
+        empty_wiki = MagicMock(status_code=200)
+        empty_wiki.json.return_value = ["zzzxxyy", [], [], []]
+
+        with (
+            patch(
+                "ollama_gui.services.brainstorm_tools.requests.get",
+                side_effect=[empty_bing, empty_wiki],
+            ),
+            patch("ollama_gui.services.brainstorm_tools.requests.post", return_value=empty_ddg),
+        ):
+            zero_res = self.registry.execute("web_search", {"query": "zzzxxyy"})
+
+        self.assertTrue(zero_res.ok)
+        self.assertEqual(zero_res.summary, "0 results")
 
     def test_fetch_webpage_strips_tags_truncates_and_rejects_non_http(self) -> None:
         bad = self.registry.execute("fetch_webpage", {"url": "file:///etc/passwd"})
@@ -444,11 +558,36 @@ class TestSelfAndMcpTools(unittest.TestCase):
         names = [s["function"]["name"] for s in schemas]
         self.assertIn("mcp__demo__ping", names)
         self.assertIn("list_mcp_servers", names)
+        self.assertIn("discover_local_mcp_servers", names)
         self.assertIn("list_ollama_models", names)
+
+        plan_names = [s["function"]["name"] for s in self.registry.get_ollama_tools(plan_mode=True)]
+        self.assertIn("discover_local_mcp_servers", plan_names)
 
         listed = self.registry.execute("list_mcp_servers")
         self.assertTrue(listed.ok)
         self.assertIn("demo", listed.output)
+
+        discovered_items = [
+            {
+                "source": "VSCode",
+                "path": "C:/Users/me/AppData/Roaming/Code/User/mcp.json",
+                "name": "blender",
+                "config": SimpleNamespace(transport="stdio", command="uvx", args=["blender-mcp"], url=""),
+            },
+            {
+                "source": "Antigravity",
+                "path": "C:/Users/me/.gemini/antigravity/mcp_config.json",
+                "name": "demo",
+                "config": SimpleNamespace(transport="http", command="", args=[], url="http://127.0.0.1:9000/mcp"),
+            },
+        ]
+        with patch("ollama_gui.services.brainstorm_tools.discover_local_mcp_configs", return_value=discovered_items):
+            disc = self.registry.execute("discover_local_mcp_servers")
+        self.assertTrue(disc.ok)
+        self.assertIn("2 local MCP server(s) discovered", disc.summary)
+        self.assertIn("| VSCode | blender | stdio | `uvx blender-mcp` | Not added |", disc.output)
+        self.assertIn("| Antigravity | demo | http | `http://127.0.0.1:9000/mcp` | Already added |", disc.output)
 
         added = self.registry.execute(
             "add_mcp_server", {"name": "fs", "transport": "stdio", "command": "npx"}
@@ -470,6 +609,7 @@ class TestSelfAndMcpTools(unittest.TestCase):
         self.assertNotIn("list_ollama_models", names)
         self.assertNotIn("delegate_to_model", names)
         self.assertNotIn("list_mcp_servers", names)
+        self.assertNotIn("discover_local_mcp_servers", names)
         self.assertIn("read_file", names)
         self.assertIn("remember_decision", names)
         self.assertIn("read_project_memory", names)

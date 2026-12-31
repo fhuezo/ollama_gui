@@ -18,7 +18,7 @@ from ollama_gui.services.model_manager import ModelManager
 from ollama_gui.services.ollama_client import OllamaClient
 from ollama_gui.services.status_monitor import StatusMonitor
 from ollama_gui.utils import config, theme
-from ollama_gui.utils.formatting import format_ctx_short
+from ollama_gui.utils.formatting import format_bytes, format_ctx_short
 from ollama_gui.utils.threading_utils import run_in_thread
 from ollama_gui.utils.tray import SystemTrayManager
 from ollama_gui.views.automations_view import AutomationsView
@@ -123,6 +123,14 @@ class OllamaGUI(ctk.CTk):
 
         self._status_badge = StatusBadge(self._status_bar)
         self._status_badge.pack(side="left", padx=12)
+
+        self._status_context = ctk.CTkLabel(
+            self._status_bar,
+            text="",
+            font=ctk.CTkFont(size=11),
+            text_color=self.TEXT_DIM,
+        )
+        self._status_context.pack(side="left", padx=(14, 6))
 
         self._status_info = ctk.CTkLabel(
             self._status_bar,
@@ -258,6 +266,15 @@ class OllamaGUI(ctk.CTk):
         except (RuntimeError, tk.TclError):
             pass
 
+    def update_context_status(self, text: str, color: str | tuple[str, str] | None = None) -> None:
+        """Update the compact context window usage label in the bottom status bar."""
+        if not hasattr(self, "_status_context") or getattr(self, "_closing", False):
+            return
+        kwargs: dict[str, Any] = {"text": text}
+        if color is not None:
+            kwargs["text_color"] = color
+        self._status_context.configure(**kwargs)
+
     def _on_status_update(self, status: ServerStatus) -> None:
         """Called from StatusMonitor thread — marshal to main thread."""
         self._post_ui(lambda s=status: self._apply_status(s))
@@ -274,9 +291,13 @@ class OllamaGUI(ctk.CTk):
                 active_parts = []
                 for rm in status.running_models:
                     d_name = rm.nickname or rm.name.split("/")[-1].split(":")[0]
+                    meta_parts: list[str] = []
                     if rm.active_context_length:
-                        ctx_k = format_ctx_short(rm.active_context_length)
-                        active_parts.append(f"{d_name} ({ctx_k} ctx)")
+                        meta_parts.append(f"{format_ctx_short(rm.active_context_length)} ctx")
+                    if rm.vram_size and rm.vram_size > 0:
+                        meta_parts.append(f"{format_bytes(rm.vram_size)} VRAM")
+                    if meta_parts:
+                        active_parts.append(f"{d_name} ({' · '.join(meta_parts)})")
                     else:
                         active_parts.append(d_name)
                 active_str = " · ".join(active_parts)

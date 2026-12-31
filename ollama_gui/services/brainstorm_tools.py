@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import fnmatch
+import html
 import json
 import math
 import os
+import re
 import threading
 import uuid
+import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
 from pathlib import Path
@@ -22,6 +25,7 @@ from ollama_gui.services.brainstorm_memory import (
     load_project_memory,
 )
 from ollama_gui.services.context_offload import ScratchOffloader
+from ollama_gui.services.mcp_manager import discover_local_mcp_configs
 from ollama_gui.services.terminal_runner import compute_unified_diff, normalize_permission_mode
 from ollama_gui.services.voice_engine import KOKORO_VOICES, WHISPER_MODELS
 from ollama_gui.utils import config, hardware
@@ -537,38 +541,170 @@ class BrainstormToolRegistry:
     # Web Tools
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _close_response(resp: Any) -> None:
+        close_fn = getattr(resp, "close", None)
+        if callable(close_fn):
+            try:
+                close_fn()
+            except Exception:
+                pass
+
+    @staticmethod
+    def _clean_html_fragment(raw_text: str) -> str:
+        if not raw_text:
+            return ""
+        unescaped = html.unescape(raw_text)
+        stripped = re.sub(r"<[^>]+>", " ", unescaped)
+        return " ".join(html.unescape(stripped).split())
+
+    @staticmethod
+    def _format_search_results(items: list[dict[str, str]]) -> str:
+        lines: list[str] = []
+        for idx, item in enumerate(items, start=1):
+            lines.append(f"{idx}. **[{item['title']}]({item['url']})**")
+            if item.get("snippet"):
+                lines.append(f"   {item['snippet']}")
+        return "\n".join(lines)
+
     def web_search(self, query: str, max_results: int = 5) -> ToolResult:
-        """Search the web via DuckDuckGo's HTML endpoint."""
+        """Search the web via a resilient cascade: Bing RSS -> DuckDuckGo HTML -> Wikipedia."""
         clean_q = (query or "").strip()
         if not clean_q:
             return ToolResult(ok=False, summary="Empty query", output="Search query must not be empty.")
 
         limit = max(1, min(int(max_results), 20))
-        resp = requests.post(
-            "https://html.duckduckgo.com/html/",
-            data={"q": clean_q},
-            headers=_HTTP_HEADERS,
-            timeout=15,
-        )
-        resp.raise_for_status()
+        any_http_200 = False
+        errors: list[str] = []
 
-        parser = _DuckDuckGoParser()
-        parser.feed(resp.text)
-        parser.close()
+        # 1. Primary — Bing RSS
+        bing_resp = None
+        try:
+            bing_resp = requests.get(
+                "https://www.bing.com/search",
+                params={"q": clean_q, "format": "rss"},
+                headers=_HTTP_HEADERS,
+                timeout=12,
+            )
+            status_code = getattr(bing_resp, "status_code", 200)
+            if status_code != 200:
+                bing_resp.raise_for_status()
+                errors.append(f"Bing RSS: HTTP {status_code}")
+            else:
+                root = ET.fromstring(bing_resp.text)
+                items: list[dict[str, str]] = []
+                for item_el in root.findall(".//item"):
+                    title = self._clean_html_fragment(item_el.findtext("title") or "")
+                    link = (item_el.findtext("link") or "").strip()
+                    snippet = self._clean_html_fragment(item_el.findtext("description") or "")
+                    if title and link:
+                        items.append({"title": title, "url": link, "snippet": snippet})
+                        if len(items) >= limit:
+                            break
+                any_http_200 = True
+                if items:
+                    return ToolResult(
+                        ok=True,
+                        summary=f"{len(items)} web result(s) via Bing",
+                        output=self._format_search_results(items),
+                    )
+        except Exception as exc:
+            errors.append(f"Bing RSS: {exc}")
+        finally:
+            if bing_resp is not None:
+                self._close_response(bing_resp)
 
-        items = parser.results[:limit]
-        if not items:
-            return ToolResult(ok=True, summary="0 results", output=f"No web results for '{clean_q}'.")
+        # 2. Fallback 1 — DuckDuckGo HTML (skip HTTP 202 anti-bot challenge pages)
+        ddg_resp = None
+        try:
+            ddg_resp = requests.post(
+                "https://html.duckduckgo.com/html/",
+                data={"q": clean_q},
+                headers=_HTTP_HEADERS,
+                timeout=12,
+            )
+            status_code = getattr(ddg_resp, "status_code", 200)
+            if status_code != 200:
+                if status_code >= 400:
+                    ddg_resp.raise_for_status()
+                errors.append(f"DuckDuckGo: HTTP {status_code}")
+            else:
+                parser = _DuckDuckGoParser()
+                parser.feed(ddg_resp.text)
+                parser.close()
+                items = parser.results[:limit]
+                any_http_200 = True
+                if items:
+                    return ToolResult(
+                        ok=True,
+                        summary=f"{len(items)} web result(s) via DuckDuckGo",
+                        output=self._format_search_results(items),
+                    )
+        except Exception as exc:
+            errors.append(f"DuckDuckGo: {exc}")
+        finally:
+            if ddg_resp is not None:
+                self._close_response(ddg_resp)
 
-        lines: list[str] = []
-        for idx, item in enumerate(items, start=1):
-            lines.append(f"{idx}. **[{item['title']}]({item['url']})**")
-            if item["snippet"]:
-                lines.append(f"   {item['snippet']}")
+        # 3. Fallback 2 — Wikipedia OpenSearch API
+        wiki_resp = None
+        try:
+            wiki_resp = requests.get(
+                "https://en.wikipedia.org/w/api.php",
+                params={
+                    "action": "opensearch",
+                    "search": clean_q,
+                    "limit": limit,
+                    "format": "json",
+                },
+                headers={"User-Agent": "OllamaGUI/1.9.1 (local-desktop-client)"},
+                timeout=12,
+            )
+            status_code = getattr(wiki_resp, "status_code", 200)
+            if status_code != 200:
+                wiki_resp.raise_for_status()
+                errors.append(f"Wikipedia: HTTP {status_code}")
+            else:
+                payload = wiki_resp.json()
+                if not isinstance(payload, list) or len(payload) < 4:
+                    raise ValueError("Unexpected Wikipedia OpenSearch payload")
+                titles = payload[1] if isinstance(payload[1], list) else []
+                descriptions = payload[2] if isinstance(payload[2], list) else []
+                urls = payload[3] if isinstance(payload[3], list) else []
+                items = []
+                for idx, (title, url) in enumerate(zip(titles, urls)):
+                    clean_title = str(title or "").strip()
+                    clean_url = str(url or "").strip()
+                    desc = str(descriptions[idx] or "").strip() if idx < len(descriptions) else ""
+                    if clean_title and clean_url:
+                        items.append({"title": clean_title, "url": clean_url, "snippet": desc})
+                        if len(items) >= limit:
+                            break
+                any_http_200 = True
+                if items:
+                    return ToolResult(
+                        ok=True,
+                        summary=f"{len(items)} web result(s) via Wikipedia",
+                        output=self._format_search_results(items),
+                    )
+        except Exception as exc:
+            errors.append(f"Wikipedia: {exc}")
+        finally:
+            if wiki_resp is not None:
+                self._close_response(wiki_resp)
+
+        if any_http_200:
+            return ToolResult(
+                ok=True,
+                summary="0 results",
+                output=f"No web results for '{clean_q}'.",
+            )
+
+        err_detail = "\n".join(f"- {e}" for e in errors) if errors else "- Unknown error"
         return ToolResult(
-            ok=True,
-            summary=f"{len(items)} web result(s)",
-            output="\n".join(lines),
+            ok=False,
+            summary="Search failed",
+            output=f"All web search providers failed for '{clean_q}':\n{err_detail}",
         )
 
     def fetch_webpage(self, url: str, max_chars: int = 8000) -> ToolResult:
@@ -1215,6 +1351,43 @@ class BrainstormToolRegistry:
             output=f"Configured MCP server '{cfg.name}' ({cfg.transport}, enabled={cfg.enabled}).",
         )
 
+    def discover_local_mcp_servers(self) -> ToolResult:
+        """Discover MCP server configurations from other local AI tools on this machine."""
+        mgr = self._require_mcp()
+        discovered = discover_local_mcp_configs()
+        if not discovered:
+            return ToolResult(
+                ok=True,
+                summary="0 local MCP servers found",
+                output=(
+                    "No MCP server configurations found in local client configs "
+                    "(Antigravity, Claude Desktop, VSCode, Cursor, Windsurf, Claude Code, Gemini CLI)."
+                ),
+            )
+
+        existing_names = {srv.name for srv in mgr.list_servers()}
+        lines = [
+            "| Source | Name | Transport | Target | Status |",
+            "| --- | --- | --- | --- | --- |",
+        ]
+        for item in discovered:
+            cfg = item["config"]
+            if cfg.transport == "http":
+                target = cfg.url
+            else:
+                args_str = " ".join(cfg.args)
+                target = f"{cfg.command} {args_str}".strip()
+            status = "Already added" if item["name"] in existing_names else "Not added"
+            lines.append(
+                f"| {item['source']} | {item['name']} | {cfg.transport} | `{target}` | {status} |"
+            )
+
+        return ToolResult(
+            ok=True,
+            summary=f"{len(discovered)} local MCP server(s) discovered",
+            output="\n".join(lines),
+        )
+
     def toggle_mcp_server(self, name: str, enabled: bool) -> ToolResult:
         """Enable or disable a configured MCP server."""
         mgr = self._require_mcp()
@@ -1310,7 +1483,7 @@ class BrainstormToolRegistry:
                 [
                     _schema(
                         "web_search",
-                        "Search the web using DuckDuckGo and return top results.",
+                        "Search the web (Bing RSS primary with DuckDuckGo and Wikipedia fallbacks) and return top results.",
                         {
                             "query": {"type": "string", "description": "Search query."},
                             "max_results": {"type": "integer", "description": "Maximum results (default 5)."},
@@ -1489,6 +1662,11 @@ class BrainstormToolRegistry:
                 [
                     _schema("list_mcp_servers", "List configured MCP servers and their connection status.", {}),
                     _schema(
+                        "discover_local_mcp_servers",
+                        "Scan local AI tool configs (Antigravity, Claude Desktop, VSCode, Cursor, Windsurf, Claude Code, Gemini CLI) for existing MCP servers.",
+                        {},
+                    ),
+                    _schema(
                         "add_mcp_server",
                         "Add or update an MCP server configuration.",
                         {
@@ -1600,6 +1778,7 @@ class BrainstormToolRegistry:
                     "get_brainstorm_settings": self.get_brainstorm_settings,
                     "update_brainstorm_settings": self.update_brainstorm_settings,
                     "list_mcp_servers": self.list_mcp_servers,
+                    "discover_local_mcp_servers": self.discover_local_mcp_servers,
                     "add_mcp_server": self.add_mcp_server,
                     "toggle_mcp_server": self.toggle_mcp_server,
                 }
