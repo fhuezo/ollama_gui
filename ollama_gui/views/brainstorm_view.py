@@ -24,6 +24,15 @@ from typing import TYPE_CHECKING, Any
 import customtkinter as ctk
 
 from ollama_gui.models.data_models import ServerStatus
+from ollama_gui.services.agent_loop import (
+    ACT_DONT_ANNOUNCE_INSTRUCTION,
+    DEFAULT_MAX_AGENT_STEPS,
+    MAX_AUTO_NUDGES,
+    LoopGuard,
+    TaskChecklist,
+    TaskItem,
+    is_deferred_action_promise,
+)
 from ollama_gui.services.audio_chimes import play_chime
 from ollama_gui.services.brainstorm_memory import (
     apply_compaction,
@@ -624,6 +633,7 @@ class BrainstormView(ctk.CTkFrame):
             permission_mode_getter=lambda: self._permission_mode,
             tool_approval_cb=self._approve_tool_action,
             brainstorm_settings_cb=self._apply_live_brainstorm_settings,
+            on_tasks_updated=lambda items: self._post_ui(lambda it=list(items): self._update_task_strip(it)),
         )
 
         self._deps_ok, self._missing_deps = self._voice.check_dependencies()
@@ -793,7 +803,7 @@ class BrainstormView(ctk.CTkFrame):
         self._main = ctk.CTkFrame(self, fg_color=self.BG, corner_radius=0)
         self._main.grid(row=0, column=1, sticky="nsew")
         self._main.grid_columnconfigure(0, weight=1)
-        self._main.grid_rowconfigure(4, weight=1)
+        self._main.grid_rowconfigure(5, weight=1)
 
         # Hidden/moved state vars bound by BrainstormSettingsDialog & runtime helpers
         self._tools_var = ctk.BooleanVar(value=bool(config.get("brainstorm_tools_enabled")))
@@ -1401,7 +1411,42 @@ class BrainstormView(ctk.CTkFrame):
             command=self._close_search_bar,
         ).pack(side="left", padx=(0, 8))
 
-        # Row 4: Transcript Box
+        # Row 4: Compact Live Task Checklist Strip (hidden when empty)
+        self._task_strip_frame = ctk.CTkFrame(
+            self._main,
+            fg_color=self.CARD_BG,
+            corner_radius=8,
+            border_width=1,
+            border_color=theme.BORDER,
+        )
+        self._task_strip_frame.grid_columnconfigure(0, weight=1)
+
+        self._task_strip_lbl = ctk.CTkLabel(
+            self._task_strip_frame,
+            text="",
+            font=ctk.CTkFont(size=11, weight="bold"),
+            text_color=theme.BLUE,
+            anchor="w",
+        )
+        self._task_strip_lbl.grid(row=0, column=0, sticky="ew", padx=(10, 6), pady=4)
+        self._task_strip_tooltip = ToolTip(self._task_strip_lbl, "Live Task Checklist")
+
+        self._task_strip_clear_btn = ctk.CTkButton(
+            self._task_strip_frame,
+            text="✕",
+            width=22,
+            height=20,
+            corner_radius=5,
+            fg_color=theme.SURFACE,
+            hover_color=theme.SURFACE_HOVER,
+            text_color=self.TEXT_DIM,
+            font=ctk.CTkFont(size=10),
+            command=self._clear_task_checklist,
+        )
+        self._task_strip_clear_btn.grid(row=0, column=1, padx=(0, 6), pady=4)
+        ToolTip(self._task_strip_clear_btn, "Clear Task Checklist")
+
+        # Row 5: Transcript Box
         self._transcript = ctk.CTkTextbox(
             self._main,
             fg_color=self.CARD_BG,
@@ -1413,11 +1458,11 @@ class BrainstormView(ctk.CTkFrame):
             wrap="word",
             state="disabled",
         )
-        self._transcript.grid(row=4, column=0, sticky="nsew", padx=14, pady=(0, 6))
+        self._transcript.grid(row=5, column=0, sticky="nsew", padx=14, pady=(0, 6))
 
-        # Row 5: Hybrid Text & Image Composer
+        # Row 6: Hybrid Text & Image Composer
         input_row = ctk.CTkFrame(self._main, fg_color="transparent")
-        input_row.grid(row=5, column=0, sticky="ew", padx=14, pady=(0, 12))
+        input_row.grid(row=6, column=0, sticky="ew", padx=14, pady=(0, 12))
         input_row.grid_columnconfigure(0, weight=1)
 
         # Attachment chip strip (shown above input when _pending_images or _pending_files is non-empty)
@@ -2202,6 +2247,7 @@ class BrainstormView(ctk.CTkFrame):
             return
         self._interrupt_all()
         self._plan_state = None
+        self._clear_task_checklist()
         if hasattr(self, "_artifact_drawer"):
             self._artifact_drawer.clear()
         self._active_thread = t
@@ -2400,6 +2446,33 @@ class BrainstormView(ctk.CTkFrame):
             self._post_ui(_apply)
 
         run_in_thread(_work, on_success=_done, on_error=_err)
+
+    def _update_task_strip(self, items: list[TaskItem]) -> None:
+        """Render or hide the compact live task checklist strip in the Brainstorm studio."""
+        if not self.winfo_exists() or not hasattr(self, "_task_strip_frame"):
+            return
+        if not items:
+            if self._task_strip_frame.winfo_manager() != "":
+                self._task_strip_frame.grid_forget()
+            return
+        checklist = TaskChecklist()
+        checklist.items = list(items)
+        summary = checklist.summary_line()
+        done_cnt = sum(1 for item in items if item.status == "done")
+        color = theme.GREEN if done_cnt == len(items) else theme.BLUE
+        self._task_strip_lbl.configure(text=f"📋 {summary}", text_color=color)
+        if hasattr(self, "_task_strip_tooltip"):
+            self._task_strip_tooltip.text = f"Task Checklist\n\n{checklist.format_markdown()}"
+        if self._task_strip_frame.winfo_manager() == "":
+            self._task_strip_frame.grid(row=4, column=0, sticky="ew", padx=14, pady=(0, 6))
+
+    def _clear_task_checklist(self) -> None:
+        """Reset the active task checklist and hide the compact strip."""
+        tools_reg = getattr(self, "_tools", None)
+        checklist = getattr(tools_reg, "_task_checklist", None)
+        if checklist is not None:
+            checklist.clear()
+        self._update_task_strip([])
 
     def _open_search_bar(self) -> str:
         if hasattr(self, "_search_bar"):
@@ -4033,6 +4106,7 @@ class BrainstormView(ctk.CTkFrame):
                 "call connected MCP tools, and inspect or manage Ollama GUI. Use tools when needed "
                 "instead of guessing file contents, and keep spoken replies concise after tool calls."
             )
+            sys_parts.append(f"\n{ACT_DONT_ANNOUNCE_INSTRUCTION}")
         proj_path = getattr(self, "_active_project_path", "")
         skills_mgr = getattr(self, "_skills", None)
         if skills_mgr is not None and hasattr(skills_mgr, "build_system_prompt_extras"):
@@ -4648,14 +4722,20 @@ class BrainstormView(ctk.CTkFrame):
                 "meta": None,
                 "aborted": False,
             }
-            max_steps = 8
+            max_steps = DEFAULT_MAX_AGENT_STEPS
+            loop_guard = LoopGuard()
+            nudge_count = 0
+            needs_wrapup = False
+            wrapup_reason = ""
+
             for step in range(max_steps):
                 if turn_stop.is_set() or turn_id != self._turn_id:
                     last_result["aborted"] = True
                     break
                 if step > 0:
                     self._post_ui(
-                        lambda tid=turn_id: tid == self._turn_id and self._set_state_ui("Thinking...", self.BLUE)
+                        lambda s=step + 1, tid=turn_id: tid == self._turn_id
+                        and self._set_state_ui(f"Step {s} · Thinking...", self.BLUE)
                     )
                 send_messages = (
                     tools_reg._offloader.prune_old_tool_messages(loop_messages, keep_recent_tool_msgs=3)
@@ -4674,16 +4754,51 @@ class BrainstormView(ctk.CTkFrame):
                 )
                 last_result = res
                 tool_calls = res.get("tool_calls") or []
-                if (
-                    res.get("aborted")
-                    or turn_stop.is_set()
-                    or turn_id != self._turn_id
-                    or not tool_calls
-                ):
+                if res.get("aborted") or turn_stop.is_set() or turn_id != self._turn_id:
+                    break
+
+                if not tool_calls:
+                    reply_text = str(res.get("content") or "")
+                    checklist = getattr(tools_reg, "_task_checklist", None)
+                    has_in_prog = bool(checklist is not None and checklist.has_in_progress())
+                    should_nudge = (
+                        nudge_count < MAX_AUTO_NUDGES
+                        and step < max_steps - 1
+                        and (
+                            is_deferred_action_promise(reply_text)
+                            or (
+                                has_in_prog
+                                and len(reply_text.strip()) < 400
+                                and not reply_text.rstrip().endswith("?")
+                            )
+                        )
+                    )
+                    if should_nudge:
+                        nudge_count += 1
+                        loop_messages.append({"role": "assistant", "content": reply_text})
+                        loop_messages.append(
+                            {
+                                "role": "user",
+                                "content": (
+                                    "[System note: You announced an action or still have an in_progress task "
+                                    "without calling a tool. Invoke the required tool now in this turn, or "
+                                    "update your tasks and explain why you need user input.]"
+                                ),
+                            }
+                        )
+                        self._post_ui(
+                            lambda tid=turn_id: tid == self._turn_id
+                            and (
+                                self._append_text("↪ Continuing announced action...\n", "dim"),
+                                self._mark_assistant_segment_start(),
+                            )
+                        )
+                        continue
                     break
 
                 if speak_enabled and not turn_stop.is_set():
                     for sent in splitter.flush():
+                        self._sync_queued_sentences.append(sent)
                         self._voice.enqueue_sentence(sent)
 
                 loop_messages.append(
@@ -4693,6 +4808,9 @@ class BrainstormView(ctk.CTkFrame):
                         "tool_calls": tool_calls,
                     }
                 )
+
+                step_call_records: list[dict[str, Any]] = []
+                step_results: list[tuple[bool, str]] = []
 
                 for tc in tool_calls:
                     if turn_stop.is_set() or turn_id != self._turn_id:
@@ -4711,8 +4829,8 @@ class BrainstormView(ctk.CTkFrame):
                         t_args = {}
 
                     self._post_ui(
-                        lambda n=t_name, tid=turn_id: tid == self._turn_id
-                        and self._set_state_ui(f"Tool: {truncate(n, 14)}", self.AMBER)
+                        lambda s=step + 1, n=t_name, tid=turn_id: tid == self._turn_id
+                        and self._set_state_ui(f"⏳ Step {s} · {truncate(n, 14)}", self.AMBER)
                     )
 
                     chimes_on = bool(getattr(self, "_chimes_enabled", False))
@@ -4720,6 +4838,8 @@ class BrainstormView(ctk.CTkFrame):
                     play_chime("tool_start", out_dev, chimes_on)
                     tool_res = tools_reg.execute(t_name, t_args)
                     play_chime("tool_done", out_dev, chimes_on)
+                    step_call_records.append({"name": t_name, "args": t_args})
+                    step_results.append((bool(tool_res.ok), str(tool_res.summary)))
                     log_line = format_tool_log_line(t_name, t_args, tool_res.summary)
                     diff_text = getattr(tool_res, "diff", "")
                     if isinstance(diff_text, str) and diff_text.strip():
@@ -4744,12 +4864,58 @@ class BrainstormView(ctk.CTkFrame):
                     )
                     loop_messages.append({"role": "tool", "tool_name": t_name, "content": tool_res.output})
 
+                guard_msg = loop_guard.record_step(step_call_records, step_results)
+                if guard_msg == "abort_stuck":
+                    needs_wrapup = True
+                    wrapup_reason = (
+                        "Multiple repeated or failing tool calls detected. Stop retrying, "
+                        "summarize what worked and what failed, and ask the user how to proceed."
+                    )
+                    break
+                elif guard_msg:
+                    loop_messages.append({"role": "user", "content": f"[System note: {guard_msg}]"})
+
+                if step == max_steps - 1:
+                    needs_wrapup = True
+                    wrapup_reason = (
+                        f"Reached the {max_steps}-step execution limit. "
+                        "Summarize everything you completed and list any remaining steps clearly."
+                    )
+
                 try:
                     refreshed = tools_reg.get_ollama_tools(plan_mode=plan_mode_active)
                 except TypeError:
                     refreshed = tools_reg.get_ollama_tools()
                 if isinstance(refreshed, list) and refreshed:
                     ollama_tools = refreshed
+
+            if (
+                needs_wrapup
+                and not last_result.get("aborted")
+                and not turn_stop.is_set()
+                and turn_id == self._turn_id
+            ):
+                loop_messages.append({"role": "user", "content": f"[System note: {wrapup_reason}]"})
+                self._post_ui(
+                    lambda tid=turn_id: tid == self._turn_id
+                    and self._set_state_ui("Wrapping up...", self.BLUE)
+                )
+                send_wrapup = (
+                    tools_reg._offloader.prune_old_tool_messages(loop_messages, keep_recent_tool_msgs=3)
+                    if hasattr(tools_reg, "_offloader")
+                    else loop_messages
+                )
+                wrap_res = self._client.chat(
+                    model=model,
+                    messages=send_wrapup,
+                    options=options or None,
+                    think=think_val,
+                    keep_alive=keep_alive,
+                    tools=None,
+                    callback=_on_chunk,
+                    stop_event=turn_stop,
+                )
+                last_result = wrap_res
 
             return last_result
 
@@ -5114,6 +5280,7 @@ class BrainstormView(ctk.CTkFrame):
         self._interrupted_remaining = ""
         self._hide_continue_btn()
         self._plan_state = None
+        self._clear_task_checklist()
         if hasattr(self, "_artifact_drawer"):
             self._artifact_drawer.clear()
         if self._active_thread:

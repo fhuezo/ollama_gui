@@ -204,6 +204,7 @@ class TerminalRunner:
         max_chars: int = 12000,
     ) -> CommandResult:
         """Execute *command* in *cwd* subject to policy, timeout, and *stop_event*."""
+        timeout_sec = max(1, min(int(timeout_sec), 300))
         if not command or not command.strip():
             return CommandResult(
                 ok=False,

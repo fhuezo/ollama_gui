@@ -19,6 +19,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 
 import requests
 
+from ollama_gui.services.agent_loop import TaskChecklist, TaskItem
 from ollama_gui.services.brainstorm_guide import GUIDE_TOPICS, get_guide_section
 from ollama_gui.services.brainstorm_memory import (
     append_project_memory,
@@ -336,6 +337,7 @@ class BrainstormToolRegistry:
         tool_approval_cb: Callable[[str, str], bool] | None = None,
         scratch_offloader: ScratchOffloader | None = None,
         brainstorm_settings_cb: Callable[[dict[str, Any]], None] | None = None,
+        on_tasks_updated: Callable[[list[TaskItem]], None] | None = None,
     ) -> None:
         self._project_root_getter = project_root_getter
         self._app = app
@@ -347,6 +349,8 @@ class BrainstormToolRegistry:
         self._tool_approval_cb = tool_approval_cb
         self._offloader = scratch_offloader or ScratchOffloader()
         self._brainstorm_settings_cb = brainstorm_settings_cb
+        self._on_tasks_updated = on_tasks_updated
+        self._task_checklist = TaskChecklist()
         self.undo_manager = UndoManager()
 
     # ------------------------------------------------------------------
@@ -567,10 +571,11 @@ class BrainstormToolRegistry:
             )
         cwd = (self._project_root_getter() or "").strip() or os.getcwd()
         stop_ev = self._stop_event_getter() if self._stop_event_getter is not None else None
+        timeout = max(1, min(int(timeout_sec), 300))
         res = self._terminal_runner.run(
             command,
             cwd=cwd,
-            timeout_sec=int(timeout_sec),
+            timeout_sec=timeout,
             stop_event=stop_ev,
         )
         if res.timed_out:
@@ -586,6 +591,26 @@ class BrainstormToolRegistry:
         if res.stderr:
             parts.append(f"STDERR:\n{res.stderr}")
         return ToolResult(ok=bool(res.ok), summary=summary, output="\n\n".join(parts))
+
+    def update_tasks(self, steps: list[dict[str, Any]]) -> ToolResult:
+        """Update the live multi-step task checklist shown to the user."""
+        if not isinstance(steps, list):
+            return ToolResult(
+                ok=False,
+                summary="Invalid steps",
+                output="'steps' must be a list of task objects.",
+            )
+        items = self._task_checklist.update(steps)
+        if self._on_tasks_updated is not None:
+            try:
+                self._on_tasks_updated(list(items))
+            except Exception:
+                pass
+        return ToolResult(
+            ok=True,
+            summary=self._task_checklist.summary_line(),
+            output=self._task_checklist.format_markdown(),
+        )
 
     # ------------------------------------------------------------------
     # Web Tools
@@ -906,7 +931,7 @@ class BrainstormToolRegistry:
                     "limit": limit,
                     "format": "json",
                 },
-                headers={"User-Agent": "OllamaGUI/1.9.6 (local-desktop-client)"},
+                headers={"User-Agent": "OllamaGUI/1.9.7 (local-desktop-client)"},
                 timeout=12,
             )
             status_code = getattr(wiki_resp, "status_code", 200)
@@ -1836,6 +1861,29 @@ class BrainstormToolRegistry:
                         },
                     },
                 ),
+                _schema(
+                    "update_tasks",
+                    "Update the live multi-step task checklist shown to the user.",
+                    {
+                        "steps": {
+                            "type": "array",
+                            "description": "Ordered list of tasks with title and status.",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "title": {"type": "string", "description": "Short task title."},
+                                    "status": {
+                                        "type": "string",
+                                        "enum": ["pending", "in_progress", "done", "skipped"],
+                                        "description": "Task status.",
+                                    },
+                                },
+                                "required": ["title", "status"],
+                            },
+                        },
+                    },
+                    required=["steps"],
+                ),
             ]
         )
 
@@ -1918,7 +1966,10 @@ class BrainstormToolRegistry:
                     "Execute a shell command in the active project directory (subject to terminal safety policy).",
                     {
                         "command": {"type": "string", "description": "Shell command to execute."},
-                        "timeout_sec": {"type": "integer", "description": "Timeout in seconds (default 60)."},
+                        "timeout_sec": {
+                            "type": "integer",
+                            "description": "Timeout in seconds (default 60, max 300 for builds/installs/clones).",
+                        },
                     },
                     required=["command"],
                 )
@@ -2042,6 +2093,7 @@ class BrainstormToolRegistry:
                     "read_scratch": self.read_scratch,
                     "search_scratch": self.search_scratch,
                     "get_brainstorm_guide": self.get_brainstorm_guide,
+                    "update_tasks": self.update_tasks,
                     "get_brainstorm_settings": self.get_brainstorm_settings,
                     "update_brainstorm_settings": self.update_brainstorm_settings,
                     "list_mcp_servers": self.list_mcp_servers,
