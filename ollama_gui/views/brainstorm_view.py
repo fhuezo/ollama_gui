@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import io
 import json
+import math
 import os
 import re
 import shutil
@@ -243,6 +244,101 @@ def format_tool_log_line(t_name: str, t_args: dict[str, Any] | None, summary: st
     return f"🔧 {t_name} → {summary}\n"
 
 
+_EFFORT_LABEL_MAP: dict[str, str] = {
+    "off": "Off",
+    "on": "On",
+    "low": "Low",
+    "medium": "Medium",
+    "high": "High",
+    "xhigh": "XHigh",
+}
+
+
+def build_effort_options(thinking_levels: list[str] | None) -> list[str]:
+    """Build deduplicated effort dropdown choices for a model's advertised thinking levels."""
+    cleaned = [
+        _EFFORT_LABEL_MAP.get(str(lv).strip().lower(), str(lv).strip().capitalize())
+        for lv in (thinking_levels or [])
+        if str(lv).strip()
+    ]
+    if cleaned:
+        seen: set[str] = {"Auto"}
+        opts = ["Auto"]
+        for item in cleaned:
+            if item not in seen:
+                seen.add(item)
+                opts.append(item)
+        return opts
+    return ["Auto", "Off", "On", "Low", "Medium", "High", "XHigh"]
+
+
+def snap_effort_choice(current: str, available_options: list[str]) -> str:
+    """Snap a selected effort label to the closest supported choice in *available_options*."""
+    if current in available_options:
+        return current
+    if current == "Off" and "Low" in available_options:
+        return "Low"
+    if current in ("Low", "Medium", "High", "XHigh") and "On" in available_options:
+        return "On"
+    return "Auto"
+
+
+def resolve_think_param_for_model(
+    effort_choice: str,
+    thinking_levels: list[str] | None = None,
+    saved_model_think: Any = None,
+) -> bool | str | None:
+    """Map an effort choice + model thinking_levels + saved config into Ollama's `think` value."""
+    choice = (effort_choice or "Auto").strip()
+    if choice == "Auto":
+        if saved_model_think is None or saved_model_think == "":
+            return None
+        if isinstance(saved_model_think, bool):
+            return saved_model_think
+        low_s = str(saved_model_think).strip().lower()
+        if not low_s:
+            return None
+        if low_s == "on":
+            return True
+        if low_s == "off":
+            return False
+        return low_s
+
+    low_c = choice.lower()
+    levels = [str(x).strip().lower() for x in (thinking_levels or []) if str(x).strip()]
+    if levels:
+        if low_c in levels:
+            if low_c == "on":
+                return True
+            if low_c == "off":
+                return False
+            return low_c
+        if set(levels) == {"off", "on"}:
+            return False if low_c == "off" else True
+        if low_c == "off" and "low" in levels:
+            return "low"
+
+    if low_c == "on":
+        return True
+    if low_c == "off":
+        return False
+    return low_c
+
+
+def parse_temp_selection(label: str) -> float | None:
+    """Parse a temperature label like '🌡 0.4' or '0.6' into a clamped [0.0, 2.0] float, or None."""
+    clean = str(label or "").replace("🌡", "").strip()
+    if not clean or clean.lower() == "auto":
+        return None
+    try:
+        val = float(clean)
+    except ValueError:
+        return None
+    if not math.isfinite(val):
+        return None
+    return max(0.0, min(2.0, val))
+
+
 class _FilePreviewDialog(ctk.CTkToplevel):
     """Read-only modal file viewer for inspecting project files inside Brainstorm."""
 
@@ -390,7 +486,8 @@ class BrainstormView(ctk.CTkFrame):
     AMBER = theme.AMBER
     RED = theme.RED
 
-    EFFORT_VALUES = ["Off", "Auto", "Low", "Medium", "High"]
+    EFFORT_VALUES = ["Auto", "Off", "On", "Low", "Medium", "High", "XHigh"]
+    TEMP_VALUES = ["🌡 Auto", "🌡 0.2", "🌡 0.4", "🌡 0.6", "🌡 0.8", "🌡 1.0"]
     SPEED_VALUES = ["0.9x", "1.0x", "1.1x", "1.2x", "1.3x", "1.4x"]
     HOTKEY_VALUES = ["Ctrl+Alt+Space", "Ctrl+Shift+Space", "Alt+F9", "Ctrl+Alt+B", "Disabled"]
     MAX_CONTEXT_CHARS = 24000
@@ -415,6 +512,10 @@ class BrainstormView(ctk.CTkFrame):
         self._hk_status: str = ""
         self._mute_hk_status: str = ""
         self._planner_values: list[str] = ["Same as Active"]
+        self._effort_values: list[str] = list(self.EFFORT_VALUES)
+        self._model_thinking_cache: dict[str, tuple[list[str], Any]] = {}
+        self._active_model_thinking_levels: list[str] = []
+        self._active_model_default_think: Any = None
 
         self._generating = False
         self._transcribing = False
@@ -701,10 +802,16 @@ class BrainstormView(ctk.CTkFrame):
         self._barge_in_var = ctk.BooleanVar(value=bool(config.get("brainstorm_barge_in")))
         self._chimes_var = ctk.BooleanVar(value=self._chimes_enabled)
 
-        saved_eff = str(config.get("brainstorm_effort") or "Off")
+        saved_eff = str(config.get("brainstorm_effort") or "Auto")
         if saved_eff not in self.EFFORT_VALUES:
-            saved_eff = "Off"
+            saved_eff = "Auto"
         self._effort_var = ctk.StringVar(value=saved_eff)
+        saved_temp = str(config.get("brainstorm_temperature") or "").strip()
+        parsed_temp = parse_temp_selection(saved_temp)
+        temp_label = f"🌡 {parsed_temp:.1f}" if parsed_temp is not None else "🌡 Auto"
+        if temp_label not in self.TEMP_VALUES:
+            temp_label = "🌡 Auto"
+        self._temp_var = ctk.StringVar(value=temp_label)
         self._planner_var = ctk.StringVar(value="Same as Active")
 
         saved_stt = str(config.get("brainstorm_whisper_model") or "small.en")
@@ -744,22 +851,22 @@ class BrainstormView(ctk.CTkFrame):
 
         # Row 0: Clean Top Header Bar
         top = ctk.CTkFrame(self._main, fg_color="transparent")
-        top.grid(row=0, column=0, sticky="ew", padx=14, pady=(12, 6))
-        top.grid_columnconfigure(3, weight=1)
+        top.grid(row=0, column=0, sticky="ew", padx=8, pady=(12, 6))
+        top.grid_columnconfigure(5, weight=1)
 
         self._nav_toggle_btn = ctk.CTkButton(
             top,
             text="◧",
-            width=28,
-            height=30,
+            width=26,
+            height=28,
             corner_radius=6,
             fg_color=theme.SURFACE,
             hover_color=theme.SURFACE_HOVER,
             text_color=self.TEXT,
-            font=ctk.CTkFont(size=14),
+            font=ctk.CTkFont(size=13),
             command=self._toggle_nav_panel,
         )
-        self._nav_toggle_btn.grid(row=0, column=0, padx=(0, 6), sticky="w")
+        self._nav_toggle_btn.grid(row=0, column=0, padx=(0, 4), sticky="w")
         ToolTip(
             self._nav_toggle_btn,
             "Toggle Navigator Panel\n\n"
@@ -770,7 +877,7 @@ class BrainstormView(ctk.CTkFrame):
         ctk.CTkLabel(
             top,
             text="🧠 Brainstorm",
-            font=ctk.CTkFont(size=18, weight="bold"),
+            font=ctk.CTkFont(size=14, weight="bold"),
             text_color=self.TEXT,
         ).grid(row=0, column=1, sticky="w")
 
@@ -779,22 +886,70 @@ class BrainstormView(ctk.CTkFrame):
             top,
             variable=self._model_var,
             values=["Loading..."],
-            width=165,
-            height=30,
+            width=114,
+            height=28,
             corner_radius=8,
             fg_color=self.CARD_BG,
             button_color=theme.SURFACE,
             button_hover_color=theme.SURFACE_HOVER,
             text_color=self.TEXT,
-            font=ctk.CTkFont(size=11),
+            font=ctk.CTkFont(size=10),
+            dynamic_resizing=False,
             command=self._on_model_changed,
         )
-        self._model_dropdown.grid(row=0, column=2, padx=(8, 6), sticky="w")
+        self._model_dropdown.grid(row=0, column=2, padx=(4, 3), sticky="w")
         ToolTip(
             self._model_dropdown,
             "Brainstorm Model\n\n"
             "Select which local Ollama model powers this session.\n"
             "Auto-prefers your saved brainstorm model, running model, or gemma-4.",
+        )
+
+        self._effort_dropdown = ctk.CTkOptionMenu(
+            top,
+            variable=self._effort_var,
+            values=self._effort_values,
+            width=78,
+            height=28,
+            corner_radius=8,
+            fg_color=self.CARD_BG,
+            button_color=theme.SURFACE,
+            button_hover_color=theme.SURFACE_HOVER,
+            text_color=self.TEXT,
+            font=ctk.CTkFont(size=10),
+            dynamic_resizing=False,
+            command=self._on_effort_changed,
+        )
+        self._effort_dropdown.grid(row=0, column=3, padx=(0, 3), sticky="w")
+        self._effort_tooltip = ToolTip(
+            self._effort_dropdown,
+            "Reasoning Effort\n\n"
+            "Options adapt automatically to the selected model's\n"
+            "supported thinking levels. 'Auto' inherits model config.",
+        )
+
+        self._temp_dropdown = ctk.CTkOptionMenu(
+            top,
+            variable=self._temp_var,
+            values=self.TEMP_VALUES,
+            width=74,
+            height=28,
+            corner_radius=8,
+            fg_color=self.CARD_BG,
+            button_color=theme.SURFACE,
+            button_hover_color=theme.SURFACE_HOVER,
+            text_color=self.TEXT,
+            font=ctk.CTkFont(size=10),
+            dynamic_resizing=False,
+            command=self._on_temp_changed,
+        )
+        self._temp_dropdown.grid(row=0, column=4, padx=(0, 3), sticky="w")
+        ToolTip(
+            self._temp_dropdown,
+            "Sampling Temperature\n\n"
+            "• Auto: Inherit per-model config or Ollama default.\n"
+            "• 0.2–0.6: Improves deterministic tool calling.\n"
+            "• 0.8–1.0: More creative, varied responses.",
         )
 
         self._active_ctx_badge = ctk.CTkLabel(
@@ -804,7 +959,7 @@ class BrainstormView(ctk.CTkFrame):
             text_color=self.BLUE,
             anchor="w",
         )
-        self._active_ctx_badge.grid(row=0, column=3, padx=2, sticky="w")
+        self._active_ctx_badge.grid(row=0, column=5, padx=2, sticky="w")
         ToolTip(
             self._active_ctx_badge,
             "Model Warm Status & Context Window\n\n"
@@ -813,21 +968,21 @@ class BrainstormView(ctk.CTkFrame):
         )
 
         actions = ctk.CTkFrame(top, fg_color="transparent")
-        actions.grid(row=0, column=4, sticky="e")
+        actions.grid(row=0, column=6, sticky="e")
 
         self._settings_btn = ctk.CTkButton(
             actions,
             text="⚙ Settings",
-            width=86,
+            width=72,
             height=28,
             corner_radius=7,
             fg_color=theme.SURFACE,
             hover_color=theme.SURFACE_HOVER,
             text_color=self.TEXT,
-            font=ctk.CTkFont(size=11, weight="bold"),
+            font=ctk.CTkFont(size=10, weight="bold"),
             command=self._open_studio_settings,
         )
-        self._settings_btn.pack(side="left", padx=(0, 4))
+        self._settings_btn.pack(side="left", padx=(0, 2))
         ToolTip(
             self._settings_btn,
             "Studio Settings\n\n"
@@ -838,16 +993,16 @@ class BrainstormView(ctk.CTkFrame):
         self._panel_btn = ctk.CTkButton(
             actions,
             text="◨ Inspector",
-            width=86,
+            width=74,
             height=28,
             corner_radius=7,
             fg_color=theme.SURFACE,
             hover_color=theme.SURFACE_HOVER,
             text_color=self.TEXT,
-            font=ctk.CTkFont(size=11, weight="bold"),
+            font=ctk.CTkFont(size=10, weight="bold"),
             command=self._toggle_artifact_drawer,
         )
-        self._panel_btn.pack(side="left", padx=(0, 4))
+        self._panel_btn.pack(side="left", padx=(0, 2))
         ToolTip(
             self._panel_btn,
             "Toggle Inspector Panel\n\n"
@@ -857,13 +1012,13 @@ class BrainstormView(ctk.CTkFrame):
         self._search_btn = ctk.CTkButton(
             actions,
             text="🔍",
-            width=28,
+            width=26,
             height=28,
             corner_radius=7,
             fg_color=theme.SURFACE,
             hover_color=theme.SURFACE_HOVER,
             text_color=self.TEXT,
-            font=ctk.CTkFont(size=11),
+            font=ctk.CTkFont(size=10),
             command=self._toggle_search_bar,
         )
         self._search_btn.pack(side="left")
@@ -2555,7 +2710,9 @@ class BrainstormView(ctk.CTkFrame):
             "mute_hotkey_status": self._mute_hk_status,
             "tools": bool(self._tools_var.get()),
             "effort": self._effort_var.get(),
-            "effort_values": list(self.EFFORT_VALUES),
+            "effort_values": list(self._effort_values),
+            "temperature": self._temp_var.get(),
+            "temperature_values": list(self.TEMP_VALUES),
             "planner": self._planner_var.get(),
             "planner_values": list(self._planner_values),
             "web_search_provider": str(config.get("web_search_provider") or "Auto (Free)"),
@@ -2583,7 +2740,8 @@ class BrainstormView(ctk.CTkFrame):
             "on_hotkey": lambda val: (self._hotkey_var.set(val), self._on_hotkey_changed(val)),
             "on_mute_hotkey": lambda val: (self._mute_hotkey_var.set(val), self._on_mute_hotkey_changed(val)),
             "on_tools": lambda val: (self._tools_var.set(bool(val)), self._on_tools_toggled()),
-            "on_effort": lambda val: (self._effort_var.set(val), config.save({"brainstorm_effort": val})),
+            "on_effort": self._on_effort_changed,
+            "on_temperature": self._on_temp_changed,
             "on_planner": lambda val: (self._planner_var.set(val), self._on_planner_changed(val)),
             "on_web_search_provider": lambda val: config.save(
                 {"web_search_provider": str(val or "Auto (Free)").strip() or "Auto (Free)"}
@@ -2620,6 +2778,7 @@ class BrainstormView(ctk.CTkFrame):
             self._active_model_name = ""
             self._model_dropdown.configure(values=["No models"])
             self._model_var.set("No models")
+            self._refresh_model_thinking_levels("")
             return
 
         current_model = self._display_to_model.get(self._model_var.get(), "")
@@ -2672,6 +2831,64 @@ class BrainstormView(ctk.CTkFrame):
         last_status = getattr(self._app.monitor, "last_status", None)
         if last_status:
             self.on_status_update(last_status)
+        self._refresh_model_thinking_levels(self._active_model_name)
+
+    def _on_effort_changed(self, val: str) -> None:
+        clean = str(val or "Auto").strip() or "Auto"
+        if hasattr(self, "_effort_var") and self._effort_var.get() != clean:
+            self._effort_var.set(clean)
+        config.save({"brainstorm_effort": clean})
+
+    def _on_temp_changed(self, val: str) -> None:
+        parsed = parse_temp_selection(val)
+        label = f"🌡 {parsed:.1f}" if parsed is not None else "🌡 Auto"
+        if label not in self.TEMP_VALUES:
+            label = "🌡 Auto"
+        if hasattr(self, "_temp_var") and self._temp_var.get() != label:
+            self._temp_var.set(label)
+        config.save({"brainstorm_temperature": "" if parsed is None else f"{parsed:.1f}"})
+
+    def _refresh_model_thinking_levels(self, model_name: str) -> None:
+        """Fetch and apply per-model thinking_levels asynchronously via run_in_thread()."""
+        if not model_name:
+            self._apply_model_thinking_levels("", [], None)
+            return
+        if model_name in self._model_thinking_cache:
+            levels, default_think = self._model_thinking_cache[model_name]
+            self._apply_model_thinking_levels(model_name, levels, default_think)
+            return
+
+        def _fetch(m: str = model_name):
+            return self._manager.get_model_details(m)
+
+        def _on_ok(details: Any, m: str = model_name) -> None:
+            levels = list(getattr(details, "thinking_levels", None) or [])
+            default_think = getattr(details, "default_thinking", None)
+            self._model_thinking_cache[m] = (levels, default_think)
+            self._post_ui(lambda: self._apply_model_thinking_levels(m, levels, default_think))
+
+        def _on_err(_exc: Exception, m: str = model_name) -> None:
+            self._model_thinking_cache[m] = ([], None)
+            self._post_ui(lambda: self._apply_model_thinking_levels(m, [], None))
+
+        run_in_thread(_fetch, on_success=_on_ok, on_error=_on_err)
+
+    def _apply_model_thinking_levels(
+        self, model_name: str, levels: list[str], default_think: Any
+    ) -> None:
+        """Update effort dropdown choices to match *model_name* without clobbering saved config."""
+        if not self.winfo_exists():
+            return
+        if model_name != getattr(self, "_active_model_name", ""):
+            return
+        self._active_model_thinking_levels = list(levels)
+        self._active_model_default_think = default_think
+        opts = build_effort_options(levels)
+        self._effort_values = opts
+        if hasattr(self, "_effort_dropdown") and self._effort_dropdown.winfo_exists():
+            self._effort_dropdown.configure(values=opts)
+        snapped = snap_effort_choice(self._effort_var.get(), opts)
+        self._effort_var.set(snapped)
 
     def _on_planner_changed(self, display_val: str) -> None:
         if display_val == "Same as Active":
@@ -2691,6 +2908,7 @@ class BrainstormView(ctk.CTkFrame):
         last_status = getattr(self._app.monitor, "last_status", None)
         if last_status:
             self.on_status_update(last_status)
+        self._refresh_model_thinking_levels(model_name)
 
     def on_status_update(self, status: ServerStatus) -> None:
         model_name = self._display_to_model.get(self._model_var.get(), "")
@@ -3064,13 +3282,18 @@ class BrainstormView(ctk.CTkFrame):
         self._last_stt_sec = 0.0
         self._start_turn(text)
 
-    def _resolve_think_param(self) -> str | bool | None:
-        eff = self._effort_var.get()
-        if eff == "Auto":
-            return None
-        if eff == "Off":
-            return False
-        return eff.lower()
+    def _resolve_think_param(self, model_name: str | None = None) -> bool | str | None:
+        m = (
+            model_name
+            or getattr(self, "_active_model_name", "")
+            or self._display_to_model.get(self._model_var.get(), "")
+        )
+        saved_think = config.get_model_config(m).get("think") if m else None
+        return resolve_think_param_for_model(
+            self._effort_var.get(),
+            getattr(self, "_active_model_thinking_levels", []),
+            saved_think,
+        )
 
     def _on_tools_toggled(self) -> None:
         config.save({"brainstorm_tools_enabled": bool(self._tools_var.get())})
@@ -4322,8 +4545,10 @@ class BrainstormView(ctk.CTkFrame):
         for k in ("temperature", "top_p", "top_k", "min_p", "repeat_penalty"):
             if k in saved_cfg:
                 options[k] = saved_cfg[k]
+        if (temp_override := parse_temp_selection(self._temp_var.get())) is not None:
+            options["temperature"] = temp_override
 
-        think_val = self._resolve_think_param()
+        think_val = self._resolve_think_param(model)
         keep_alive = saved_cfg.get("keep_alive")
 
         def _on_chunk(content: str, thinking: str, done: bool, meta: dict[str, Any] | None) -> None:

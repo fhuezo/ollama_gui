@@ -46,6 +46,7 @@ _DEFAULTS: dict[str, Any] = {
     "brainstorm_output_device": "",
     "brainstorm_project_dir": "",
     "brainstorm_effort": "Off",
+    "brainstorm_temperature": "",
     "brainstorm_workspace_roots": [],
     "brainstorm_pinned_projects": [],
     "brainstorm_active_project": "",
@@ -135,6 +136,13 @@ def load() -> dict[str, Any]:
             _config["web_search_provider"] = "Auto (Free)"
         if not isinstance(_config.get("web_search_api_key"), str):
             _config["web_search_api_key"] = ""
+        raw_temp = _config.get("brainstorm_temperature")
+        if isinstance(raw_temp, str):
+            _config["brainstorm_temperature"] = raw_temp.strip()
+        elif isinstance(raw_temp, (int, float)) and not isinstance(raw_temp, bool):
+            _config["brainstorm_temperature"] = str(raw_temp)
+        else:
+            _config["brainstorm_temperature"] = ""
         return _config.copy()
 
 

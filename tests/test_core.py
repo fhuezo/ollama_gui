@@ -121,15 +121,28 @@ class TestConfig(unittest.TestCase):
         self.assertEqual(config.get("brainstorm_speed"), 1.2)
         self.assertEqual(config.get("web_search_provider"), "Auto (Free)")
         self.assertEqual(config.get("web_search_api_key"), "")
+        self.assertEqual(config.get("brainstorm_temperature"), "")
 
         config._CONFIG_FILE.write_text(
-            json.dumps({"web_search_provider": 123, "web_search_api_key": None}),
+            json.dumps({
+                "web_search_provider": 123,
+                "web_search_api_key": None,
+                "brainstorm_temperature": 0.4,
+            }),
             encoding="utf-8",
         )
         config._config = None
         loaded = config.load()
         self.assertEqual(loaded["web_search_provider"], "Auto (Free)")
         self.assertEqual(loaded["web_search_api_key"], "")
+        self.assertEqual(loaded["brainstorm_temperature"], "0.4")
+
+        config._CONFIG_FILE.write_text(
+            json.dumps({"brainstorm_temperature": ["bad"]}),
+            encoding="utf-8",
+        )
+        config._config = None
+        self.assertEqual(config.load()["brainstorm_temperature"], "")
 
     def test_minimize_to_tray_default_and_manager(self) -> None:
         from ollama_gui.utils.tray import SystemTrayManager

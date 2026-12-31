@@ -505,12 +505,27 @@ class BrainstormSettingsDialog(ctk.CTkToplevel):
             state_key="effort",
             values_key="effort_values",
             callback_key="on_effort",
-            default_values=["Off", "Auto", "Low", "Medium", "High"],
-            tooltip="Thinking depth before responding. 'Off' gives lowest voice latency.",
+            default_values=["Auto", "Off", "On", "Low", "Medium", "High", "XHigh"],
+            tooltip="Thinking depth before responding. Options adapt to the active model.",
         )
         self._add_option_row(
             model_card,
             row=3,
+            label="Temperature",
+            state_key="temperature",
+            values_key="temperature_values",
+            callback_key="on_temperature",
+            default_values=["🌡 Auto", "🌡 0.2", "🌡 0.4", "🌡 0.6", "🌡 0.8", "🌡 1.0"],
+            tooltip=(
+                "Sampling Temperature\n\n"
+                "• Auto: Inherit per-model config or Ollama default.\n"
+                "• 0.2–0.6: Improves deterministic tool calling.\n"
+                "• 0.8–1.0: More creative, varied responses."
+            ),
+        )
+        self._add_option_row(
+            model_card,
+            row=4,
             label="Dual-Model Planner",
             state_key="planner",
             values_key="planner_values",

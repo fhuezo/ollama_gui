@@ -38,7 +38,9 @@ def _sample_state(*, kokoro_ready: bool = True) -> dict[str, Any]:
         "vad_prob": 0.45,
         "tools": True,
         "effort": "Off",
-        "effort_values": ["Off", "Auto", "Low", "Medium", "High"],
+        "effort_values": ["Auto", "Off", "On", "Low", "Medium", "High", "XHigh"],
+        "temperature": "🌡 Auto",
+        "temperature_values": ["🌡 Auto", "🌡 0.2", "🌡 0.4", "🌡 0.6", "🌡 0.8", "🌡 1.0"],
         "planner": "Same as Active",
         "planner_values": ["Same as Active", "qwen3:32b", "gemma3:27b"],
         "web_search_provider": "Auto (Free)",
@@ -99,6 +101,7 @@ class TestBrainstormSettingsDialog(unittest.TestCase):
                 "on_mute_hotkey",
                 "on_tools",
                 "on_effort",
+                "on_temperature",
                 "on_planner",
             )
         }
@@ -124,7 +127,8 @@ class TestBrainstormSettingsDialog(unittest.TestCase):
             ("pause", "on_pause", "1.2s"),
             ("hotkey", "on_hotkey", "Ctrl+Shift+Space"),
             ("mute_hotkey", "on_mute_hotkey", "Ctrl+Shift+M"),
-            ("effort", "on_effort", "High"),
+            ("effort", "on_effort", "XHigh"),
+            ("temperature", "on_temperature", "🌡 0.4"),
             ("planner", "on_planner", "qwen3:32b"),
         ]
         for state_key, _, new_val in menu_expectations:

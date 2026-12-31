@@ -30,7 +30,7 @@ class ChatView(ctk.CTkFrame):
     GREEN = theme.GREEN
     AMBER = theme.AMBER
 
-    EFFORT_VALUES = ["Auto", "Off", "On", "Low", "Medium", "High"]
+    EFFORT_VALUES = ["Auto", "Off", "On", "Low", "Medium", "High", "XHigh"]
     CTX_VALUES = ["Active / Saved", "2048", "4096", "8192", "16384", "32768", "65536", "131072"]
 
     def __init__(self, master, app: "OllamaGUI", **kwargs) -> None:
@@ -483,8 +483,13 @@ class ChatView(ctk.CTkFrame):
             think = saved_cfg.get("think")
             if isinstance(think, bool):
                 self._effort_var.set("On" if think else "Off")
-            elif isinstance(think, str) and think.capitalize() in self.EFFORT_VALUES:
-                self._effort_var.set(think.capitalize())
+            elif isinstance(think, str) and (
+                matched_eff := next(
+                    (v for v in self.EFFORT_VALUES if v.lower() == think.strip().lower()),
+                    None,
+                )
+            ):
+                self._effort_var.set(matched_eff)
             else:
                 self._effort_var.set("Auto")
 

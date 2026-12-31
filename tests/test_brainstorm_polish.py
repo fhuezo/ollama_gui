@@ -579,5 +579,206 @@ class TestBrainstormAttachments(unittest.TestCase):
                 config._config = orig_cache
 
 
+class TestBrainstormModelAwareEffortAndTemp(unittest.TestCase):
+    """Tests for v1.9.5 model-aware reasoning effort and temperature helpers & sync."""
+
+    def test_build_effort_options(self) -> None:
+        from ollama_gui.views.brainstorm_view import build_effort_options
+
+        self.assertEqual(
+            build_effort_options(["low", "medium", "high", "xhigh"]),
+            ["Auto", "Low", "Medium", "High", "XHigh"],
+        )
+        self.assertEqual(
+            build_effort_options(["off", "on"]),
+            ["Auto", "Off", "On"],
+        )
+        self.assertEqual(
+            build_effort_options(["off", "ON", "off", "auto"]),
+            ["Auto", "Off", "On"],
+        )
+        self.assertEqual(
+            build_effort_options([]),
+            ["Auto", "Off", "On", "Low", "Medium", "High", "XHigh"],
+        )
+        self.assertEqual(
+            build_effort_options(None),
+            ["Auto", "Off", "On", "Low", "Medium", "High", "XHigh"],
+        )
+
+    def test_snap_effort_choice(self) -> None:
+        from ollama_gui.views.brainstorm_view import snap_effort_choice
+
+        muse_opts = ["Auto", "Low", "Medium", "High", "XHigh"]
+        qwen_opts = ["Auto", "Off", "On"]
+
+        self.assertEqual(snap_effort_choice("Off", muse_opts), "Low")
+        self.assertEqual(snap_effort_choice("XHigh", muse_opts), "XHigh")
+        self.assertEqual(snap_effort_choice("Auto", muse_opts), "Auto")
+        self.assertEqual(snap_effort_choice("Medium", qwen_opts), "On")
+        self.assertEqual(snap_effort_choice("XHigh", qwen_opts), "On")
+        self.assertEqual(snap_effort_choice("Unknown", qwen_opts), "Auto")
+
+    def test_resolve_think_param_for_model(self) -> None:
+        from ollama_gui.views.brainstorm_view import resolve_think_param_for_model
+
+        muse_levels = ["low", "medium", "high", "xhigh"]
+        self.assertEqual(resolve_think_param_for_model("Off", muse_levels), "low")
+        self.assertEqual(resolve_think_param_for_model("XHigh", muse_levels), "xhigh")
+        self.assertEqual(resolve_think_param_for_model("Low", muse_levels), "low")
+
+        qwen_levels = ["off", "on"]
+        self.assertIs(resolve_think_param_for_model("Off", qwen_levels), False)
+        self.assertIs(resolve_think_param_for_model("On", qwen_levels), True)
+        self.assertIs(resolve_think_param_for_model("Medium", qwen_levels), True)
+
+        # Auto inherits saved_model_think
+        self.assertIsNone(resolve_think_param_for_model("Auto", muse_levels, None))
+        self.assertIsNone(resolve_think_param_for_model("Auto", muse_levels, ""))
+        self.assertIs(resolve_think_param_for_model("Auto", muse_levels, True), True)
+        self.assertIs(resolve_think_param_for_model("Auto", muse_levels, False), False)
+        self.assertIs(resolve_think_param_for_model("Auto", qwen_levels, "on"), True)
+        self.assertIs(resolve_think_param_for_model("Auto", qwen_levels, "off"), False)
+        self.assertEqual(resolve_think_param_for_model("Auto", muse_levels, "high"), "high")
+
+    def test_parse_temp_selection(self) -> None:
+        from ollama_gui.views.brainstorm_view import parse_temp_selection
+
+        self.assertIsNone(parse_temp_selection("🌡 Auto"))
+        self.assertIsNone(parse_temp_selection("auto"))
+        self.assertIsNone(parse_temp_selection(""))
+        self.assertIsNone(parse_temp_selection("not-a-number"))
+        self.assertAlmostEqual(parse_temp_selection("🌡 0.4") or 0.0, 0.4)
+        self.assertAlmostEqual(parse_temp_selection("0.6") or 0.0, 0.6)
+        self.assertEqual(parse_temp_selection("-1.5"), 0.0)
+        self.assertEqual(parse_temp_selection("9.9"), 2.0)
+
+    def test_brainstorm_view_top_bar_effort_temp_sync_and_turn_options(self) -> None:
+        from ollama_gui.models.data_models import LocalModel, ModelDetails
+        from ollama_gui.services.brainstorm_store import BrainstormStore
+        from ollama_gui.views.brainstorm_view import BrainstormView
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = Path(tmpdir)
+            orig_dir, orig_file, orig_cache = config._CONFIG_DIR, config._CONFIG_FILE, config._config
+            config._CONFIG_DIR = tmp_path
+            config._CONFIG_FILE = tmp_path / "config.json"
+            config._config = None
+            config.save({"brainstorm_effort": "Off", "brainstorm_temperature": "0.4"})
+
+            root = ctk.CTk()
+            root.withdraw()
+            view = None
+            try:
+                fake_app = MagicMock()
+                fake_app.mcp_manager = MagicMock()
+                fake_app.mcp_manager.list_servers.return_value = []
+                muse_model = LocalModel(
+                    name="muse-glimmer:latest",
+                    size=1000,
+                    size_display="1.0 KB",
+                    digest="sha256:muse",
+                    modified_at="2026-01-01T00:00:00Z",
+                )
+                qwen_model = LocalModel(
+                    name="qwen4:latest",
+                    size=1000,
+                    size_display="1.0 KB",
+                    digest="sha256:qwen4",
+                    modified_at="2026-01-01T00:00:00Z",
+                )
+                fake_app.model_manager.refresh_models.return_value = [muse_model, qwen_model]
+
+                def _fake_details(name: str) -> ModelDetails:
+                    if name == "muse-glimmer:latest":
+                        return ModelDetails(
+                            name=name,
+                            family="qwen3",
+                            parameter_size="35B",
+                            quantization="Q4_K_M",
+                            thinking_levels=["low", "medium", "high", "xhigh"],
+                        )
+                    return ModelDetails(
+                        name=name,
+                        family="qwen3",
+                        parameter_size="35B",
+                        quantization="Q4_K_M",
+                        thinking_levels=["off", "on"],
+                    )
+
+                fake_app.model_manager.get_model_details.side_effect = _fake_details
+                store = BrainstormStore(store_file=tmp_path / "threads.json")
+
+                with (
+                    patch("ollama_gui.views.brainstorm_view.BrainstormStore", return_value=store),
+                    patch("ollama_gui.views.brainstorm_view.GlobalHotkeyManager") as mock_hk,
+                    patch.object(BrainstormView, "_refresh_audio_devices"),
+                    patch(
+                        "ollama_gui.views.brainstorm_view.run_in_thread",
+                        side_effect=lambda fn, on_success=None, on_error=None: (
+                            on_success(fn()) if on_success else fn()
+                        ),
+                    ),
+                ):
+                    mock_hk.return_value.start.return_value = (False, "disabled")
+                    view = BrainstormView(root, app=fake_app)
+                    root.update()
+
+                    self.assertEqual(view._temp_var.get(), "🌡 0.4")
+
+                    # Refresh models -> picks muse-glimmer:latest, snaps Off -> Low without clobbering saved config
+                    view.refresh_models()
+                    root.update()
+                    self.assertEqual(view._active_model_name, "muse-glimmer:latest")
+                    self.assertEqual(view._effort_values, ["Auto", "Low", "Medium", "High", "XHigh"])
+                    self.assertEqual(view._effort_var.get(), "Low")
+                    self.assertEqual(config.get("brainstorm_effort"), "Off")
+                    self.assertEqual(view._resolve_think_param(), "low")
+
+                    # Switch to qwen4 -> snaps Low -> On
+                    view._on_model_changed("qwen4:latest")
+                    root.update()
+                    self.assertEqual(view._effort_values, ["Auto", "Off", "On"])
+                    self.assertEqual(view._effort_var.get(), "On")
+                    self.assertIs(view._resolve_think_param(), True)
+
+                    # Switch back to muse-glimmer from cache & choose XHigh + temp 0.2
+                    view._on_model_changed("muse-glimmer:latest")
+                    root.update()
+                    self.assertEqual(fake_app.model_manager.get_model_details.call_count, 2)
+                    view._on_effort_changed("XHigh")
+                    view._on_temp_changed("🌡 0.2")
+                    self.assertEqual(config.get("brainstorm_effort"), "XHigh")
+                    self.assertEqual(config.get("brainstorm_temperature"), "0.2")
+
+                    # Start turn passes temperature override and model-resolved think
+                    thread = store.create_thread(project_path="", model="muse-glimmer:latest")
+                    view._active_thread = thread
+                    fake_app.client.chat.return_value = {
+                        "content": "Done",
+                        "thinking": "",
+                        "tool_calls": [],
+                        "meta": {},
+                    }
+                    view._start_turn("Test prompt")
+                    root.update()
+                    chat_kwargs = fake_app.client.chat.call_args.kwargs
+                    self.assertEqual(chat_kwargs["think"], "xhigh")
+                    self.assertEqual(chat_kwargs["options"]["temperature"], 0.2)
+            finally:
+                if view is not None:
+                    try:
+                        view.shutdown()
+                    except Exception:
+                        pass
+                try:
+                    root.destroy()
+                except Exception:
+                    pass
+                config._CONFIG_DIR = orig_dir
+                config._CONFIG_FILE = orig_file
+                config._config = orig_cache
+
+
 if __name__ == "__main__":
     unittest.main()
