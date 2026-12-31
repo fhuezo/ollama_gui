@@ -123,6 +123,12 @@ class OllamaClient:
     def _timeout(self) -> tuple[int, int]:
         return (self._connect_timeout, self._read_timeout)
 
+    def _merge_runtime_options(self, options: dict[str, Any] | None = None) -> dict[str, Any]:
+        merged = dict(options) if options else {}
+        if "use_mmap" not in merged and bool(config.get("disable_mmap")):
+            merged["use_mmap"] = False
+        return merged
+
     # ------------------------------------------------------------------
     # Health / meta
     # ------------------------------------------------------------------
@@ -388,8 +394,9 @@ class OllamaClient:
             "messages": messages,
             "stream": True,
         }
-        if options:
-            payload["options"] = options
+        merged_opts = self._merge_runtime_options(options)
+        if merged_opts:
+            payload["options"] = merged_opts
         if think is not None:
             payload["think"] = think
         if keep_alive is not None:
@@ -526,8 +533,9 @@ class OllamaClient:
         }
         if system:
             payload["system"] = system
-        if options:
-            payload["options"] = options
+        merged_opts = self._merge_runtime_options(options)
+        if merged_opts:
+            payload["options"] = merged_opts
         if think is not None:
             payload["think"] = think
         if keep_alive is not None:
@@ -589,7 +597,7 @@ class OllamaClient:
             "keep_alive": keep_alive,
             "stream": False,
         }
-        merged_opts = dict(options) if options else {}
+        merged_opts = self._merge_runtime_options(options)
         if num_ctx is not None and num_ctx > 0:
             merged_opts["num_ctx"] = num_ctx
         if merged_opts:

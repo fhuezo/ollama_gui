@@ -260,9 +260,40 @@ class SettingsView(ctk.CTkFrame):
                 border_color=theme.BORDER_STRONG,
             ).pack(side="left", padx=(0, 16))
 
+        # --- Memory Mapping (Windows RAM Saver) ---
+        card8 = self._card(row=7)
+        ctk.CTkLabel(
+            card8,
+            text="Memory Mapping (Windows RAM Saver)",
+            font=ctk.CTkFont(size=14, weight="bold"),
+            text_color=self.TEXT,
+        ).pack(anchor="w", padx=20, pady=(16, 4))
+        ctk.CTkLabel(
+            card8,
+            text=(
+                "Prevents Windows from holding a duplicate copy of the model file in system RAM "
+                "alongside GPU VRAM (sends use_mmap: false when loading or chatting). "
+                "Reload active models for changes to take effect."
+            ),
+            font=ctk.CTkFont(size=11),
+            text_color=self.TEXT_DIM,
+            wraplength=680,
+            justify="left",
+        ).pack(anchor="w", padx=20, pady=(0, 8))
+
+        self._disable_mmap_var = ctk.BooleanVar(value=bool(config.get("disable_mmap")))
+        ctk.CTkSwitch(
+            card8,
+            text="Disable mmap (save system RAM on Windows)",
+            variable=self._disable_mmap_var,
+            font=ctk.CTkFont(size=12),
+            text_color=self.TEXT,
+            progress_color=self.BLUE,
+        ).pack(anchor="w", padx=20, pady=(0, 16))
+
         # --- Save button ---
         save_row = ctk.CTkFrame(self._scroll, fg_color="transparent")
-        save_row.grid(row=7, column=0, sticky="w", padx=12, pady=(12, 16))
+        save_row.grid(row=8, column=0, sticky="w", padx=12, pady=(12, 16))
 
         ctk.CTkButton(
             save_row,
@@ -330,6 +361,7 @@ class SettingsView(ctk.CTkFrame):
             "startup_profile": startup_prof,
             "minimize_to_tray": bool(self._tray_var.get()),
             "local_permissions": normalize_permission_mode(self._local_perm_var.get()),
+            "disable_mmap": bool(self._disable_mmap_var.get()),
         }
         config.save(updates)
 

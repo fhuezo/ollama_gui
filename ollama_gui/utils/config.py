@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import secrets
+import sys
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
@@ -66,6 +67,7 @@ _DEFAULTS: dict[str, Any] = {
     "minimize_to_tray": True,
     "web_search_provider": "Auto (Free)",
     "web_search_api_key": "",
+    "disable_mmap": sys.platform == "win32",
 }
 
 _lock = threading.Lock()
@@ -143,6 +145,8 @@ def load() -> dict[str, Any]:
             _config["brainstorm_temperature"] = str(raw_temp)
         else:
             _config["brainstorm_temperature"] = ""
+        if not isinstance(_config.get("disable_mmap"), bool):
+            _config["disable_mmap"] = sys.platform == "win32"
         return _config.copy()
 
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sys
 import tempfile
 import threading
 import unittest
@@ -154,6 +155,23 @@ class TestConfig(unittest.TestCase):
         mgr = SystemTrayManager(on_open=lambda: None)
         self.assertFalse(mgr.is_running)
         mgr.stop()  # safe no-op when never started
+
+    def test_disable_mmap_default_persistence_and_normalization(self) -> None:
+        self.assertEqual(config.get("disable_mmap"), sys.platform == "win32")
+
+        config.save({"disable_mmap": False})
+        config._config = None
+        self.assertIs(config.get("disable_mmap"), False)
+
+        config.save({"disable_mmap": True})
+        config._config = None
+        self.assertIs(config.get("disable_mmap"), True)
+
+        for bad_val in ("yes", 1, None, ["bad"]):
+            config._CONFIG_FILE.write_text(json.dumps({"disable_mmap": bad_val}), encoding="utf-8")
+            config._config = None
+            loaded = config.load()
+            self.assertIs(loaded["disable_mmap"], sys.platform == "win32")
 
 
 class TestFormattingAndHardware(unittest.TestCase):
@@ -428,6 +446,80 @@ class TestOllamaClientAndManager(unittest.TestCase):
         with patch.object(client._session, "post", return_value=mock_resp2):
             res2 = client.chat("qwen3:8b", [{"role": "user", "content": "hi"}], stop_event=stop_ev)
         self.assertTrue(res2["aborted"])
+
+    def test_disable_mmap_runtime_option_injection(self) -> None:
+        client = OllamaClient("http://localhost:11434")
+
+        def _cfg_getter(disable_val: bool):
+            return lambda key: disable_val if key == "disable_mmap" else config._DEFAULTS.get(key)
+
+        # _merge_runtime_options directly
+        with patch("ollama_gui.services.ollama_client.config.get", side_effect=_cfg_getter(True)):
+            self.assertEqual(client._merge_runtime_options(), {"use_mmap": False})
+            self.assertEqual(
+                client._merge_runtime_options({"num_ctx": 8192}),
+                {"num_ctx": 8192, "use_mmap": False},
+            )
+            self.assertEqual(
+                client._merge_runtime_options({"use_mmap": True, "temperature": 0.2}),
+                {"use_mmap": True, "temperature": 0.2},
+            )
+
+        with patch("ollama_gui.services.ollama_client.config.get", side_effect=_cfg_getter(False)):
+            self.assertEqual(client._merge_runtime_options(), {})
+            self.assertEqual(client._merge_runtime_options({"num_ctx": 8192}), {"num_ctx": 8192})
+
+        # load_model / chat / generate / stop_model integration
+        mock_load_resp = MagicMock(status_code=200)
+        mock_load_resp.json.return_value = {"done": True}
+        mock_stream_resp = MagicMock(status_code=200)
+        mock_stream_resp.iter_lines.return_value = [
+            json.dumps({"message": {"content": "ok"}, "response": "ok", "done": True}).encode("utf-8")
+        ]
+
+        with patch("ollama_gui.services.ollama_client.config.get", side_effect=_cfg_getter(True)):
+            with patch.object(client._session, "post", return_value=mock_load_resp) as mock_post:
+                client.load_model("qwen3:8b", num_ctx=32768)
+                self.assertEqual(
+                    mock_post.call_args.kwargs["json"]["options"],
+                    {"use_mmap": False, "num_ctx": 32768},
+                )
+
+                mock_post.reset_mock()
+                client.load_model("qwen3:8b", num_ctx=32768, options={"use_mmap": True})
+                self.assertEqual(
+                    mock_post.call_args.kwargs["json"]["options"],
+                    {"use_mmap": True, "num_ctx": 32768},
+                )
+
+                mock_post.reset_mock()
+                client.stop_model("qwen3:8b")
+                self.assertNotIn("options", mock_post.call_args.kwargs["json"])
+
+            with patch.object(client._session, "post", return_value=mock_stream_resp) as mock_post:
+                client.chat("qwen3:8b", [{"role": "user", "content": "hi"}])
+                self.assertEqual(mock_post.call_args.kwargs["json"]["options"], {"use_mmap": False})
+
+                mock_post.reset_mock()
+                client.chat("qwen3:8b", [{"role": "user", "content": "hi"}], options={"use_mmap": True})
+                self.assertEqual(mock_post.call_args.kwargs["json"]["options"], {"use_mmap": True})
+
+                mock_post.reset_mock()
+                client.generate("qwen3:8b", "hi")
+                self.assertEqual(mock_post.call_args.kwargs["json"]["options"], {"use_mmap": False})
+
+        with patch("ollama_gui.services.ollama_client.config.get", side_effect=_cfg_getter(False)):
+            with patch.object(client._session, "post", return_value=mock_load_resp) as mock_post:
+                client.load_model("qwen3:8b", num_ctx=8192)
+                self.assertEqual(mock_post.call_args.kwargs["json"]["options"], {"num_ctx": 8192})
+
+            with patch.object(client._session, "post", return_value=mock_stream_resp) as mock_post:
+                client.chat("qwen3:8b", [{"role": "user", "content": "hi"}])
+                self.assertNotIn("options", mock_post.call_args.kwargs["json"])
+
+                mock_post.reset_mock()
+                client.generate("qwen3:8b", "hi")
+                self.assertNotIn("options", mock_post.call_args.kwargs["json"])
 
     def test_upload_blob_skips_if_exists(self) -> None:
         client = OllamaClient("http://localhost:11434")

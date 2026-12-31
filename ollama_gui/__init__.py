@@ -1,3 +1,3 @@
 """Ollama GUI — Desktop model manager for Ollama."""
 
-__version__ = "1.9.5"
+__version__ = "1.9.6"

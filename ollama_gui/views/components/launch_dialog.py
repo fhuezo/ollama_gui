@@ -11,6 +11,7 @@ from ollama_gui.utils import config, theme
 from ollama_gui.utils.formatting import estimate_vram_bytes, format_bytes, format_ctx_short
 from ollama_gui.utils.hardware import get_gpu_info
 from ollama_gui.utils.threading_utils import run_in_thread
+from ollama_gui.views.components.tooltip import ToolTip
 
 
 class LaunchDialog(ctk.CTkToplevel):
@@ -71,7 +72,7 @@ class LaunchDialog(ctk.CTkToplevel):
 
         self._saved_cfg = config.get_model_config(model_name)
         self._build()
-        theme.center_window(self, master, 560, 620)
+        theme.center_window(self, master, 560, 650)
         self._probe_gpu_async()
         self._probe_details_async()
 
@@ -311,6 +312,28 @@ class LaunchDialog(ctk.CTkToplevel):
             height=20,
         ).pack(anchor="w", pady=(10, 0))
 
+        # Disable mmap checkbox (Windows RAM Saver)
+        self._disable_mmap_var = ctk.BooleanVar(value=bool(config.get("disable_mmap")))
+        mmap_chk = ctk.CTkCheckBox(
+            eff_section,
+            text="Disable mmap (prevent duplicate RAM usage on Windows)",
+            variable=self._disable_mmap_var,
+            font=ctk.CTkFont(size=11),
+            text_color=self.TEXT_DIM,
+            fg_color=self.BLUE,
+            hover_color=theme.BLUE_HOVER,
+            border_color=theme.BORDER_STRONG,
+            corner_radius=4,
+            height=20,
+        )
+        mmap_chk.pack(anchor="w", pady=(6, 0))
+        ToolTip(
+            mmap_chk,
+            "On Windows, Ollama otherwise memory-maps the GGUF file and caches a duplicate copy "
+            "of the weights in system RAM alongside GPU VRAM. Disabling mmap saves system RAM "
+            "and speeds up model loading.",
+        )
+
         # Status / Feedback label
         self._status_label = ctk.CTkLabel(
             self,
@@ -448,8 +471,10 @@ class LaunchDialog(ctk.CTkToplevel):
             }
             config.update_model_config(self._model_name, partial)
 
-        # Pass saved sampling options if configured
-        extra_opts: dict[str, Any] = {}
+        # Pass saved sampling options if configured, plus explicit use_mmap toggle
+        extra_opts: dict[str, Any] = {
+            "use_mmap": not bool(self._disable_mmap_var.get()),
+        }
         for k in ("temperature", "top_p", "top_k", "min_p", "repeat_penalty", "num_predict"):
             if k in self._saved_cfg:
                 extra_opts[k] = self._saved_cfg[k]
@@ -468,7 +493,7 @@ class LaunchDialog(ctk.CTkToplevel):
                 name=self._model_name,
                 num_ctx=num_ctx,
                 keep_alive=keep_alive,
-                options=extra_opts or None,
+                options=extra_opts,
             )
 
         def _on_done(_):
