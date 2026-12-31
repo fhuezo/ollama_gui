@@ -43,6 +43,19 @@ except Exception:
     pass
 
 
+def format_active_model_memory(vram_size: int | None, ram_size: int | None) -> str:
+    """Format active model VRAM and system RAM spill for compact status display."""
+    has_vram = bool(vram_size and vram_size > 0)
+    has_ram = bool(ram_size and ram_size > 0)
+    if has_vram and has_ram:
+        return f"{format_bytes(vram_size)} VRAM + {format_bytes(ram_size)} RAM"
+    if has_vram:
+        return f"{format_bytes(vram_size)} VRAM"
+    if has_ram:
+        return f"{format_bytes(ram_size)} RAM"
+    return ""
+
+
 class OllamaGUI(ctk.CTk):
     """Main application window — sidebar + swappable content area + status bar."""
 
@@ -294,8 +307,9 @@ class OllamaGUI(ctk.CTk):
                     meta_parts: list[str] = []
                     if rm.active_context_length:
                         meta_parts.append(f"{format_ctx_short(rm.active_context_length)} ctx")
-                    if rm.vram_size and rm.vram_size > 0:
-                        meta_parts.append(f"{format_bytes(rm.vram_size)} VRAM")
+                    mem_str = format_active_model_memory(rm.vram_size, rm.ram_size)
+                    if mem_str:
+                        meta_parts.append(mem_str)
                     if meta_parts:
                         active_parts.append(f"{d_name} ({' · '.join(meta_parts)})")
                     else:

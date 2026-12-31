@@ -129,6 +129,7 @@ class RunningView(ctk.CTkFrame):
                 rm.active_context_length,
                 rm.max_context_length,
                 rm.vram_size,
+                rm.ram_size,
                 rm.processor,
                 format_time_until(rm.expires_at),
                 config.get_model_config(rm.name).get("think"),
@@ -197,9 +198,20 @@ class RunningView(ctk.CTkFrame):
             return
 
         total_vram = sum(m.vram_size or 0 for m in status.running_models)
-        vram_str = format_bytes(total_vram) if total_vram else "0 B"
+        total_ram = sum(m.ram_size or 0 for m in status.running_models)
         count = len(status.running_models)
-        self._stats_badge.configure(text=f"⚡ {count} active · {vram_str} VRAM in use")
+        if total_ram > 0:
+            if total_vram > 0:
+                self._stats_badge.configure(
+                    text=f"⚡ {count} active · {format_bytes(total_vram)} VRAM + {format_bytes(total_ram)} RAM"
+                )
+            else:
+                self._stats_badge.configure(
+                    text=f"⚡ {count} active · {format_bytes(total_ram)} RAM"
+                )
+        else:
+            vram_str = format_bytes(total_vram) if total_vram else "0 B"
+            self._stats_badge.configure(text=f"⚡ {count} active · {vram_str} VRAM in use")
 
         info_card = ctk.CTkFrame(self._scroll, fg_color=theme.SURFACE, corner_radius=8)
         info_card.pack(fill="x", padx=4, pady=(0, 10))
@@ -222,7 +234,7 @@ class RunningView(ctk.CTkFrame):
 
         table.grid_columnconfigure(0, weight=3, minsize=200)
         table.grid_columnconfigure(1, weight=3, minsize=190)
-        table.grid_columnconfigure(2, weight=1, minsize=95)
+        table.grid_columnconfigure(2, weight=1, minsize=130)
         table.grid_columnconfigure(3, weight=1, minsize=110)
         table.grid_columnconfigure(4, weight=1, minsize=85)
         table.grid_columnconfigure(5, weight=0, minsize=135)
@@ -230,7 +242,7 @@ class RunningView(ctk.CTkFrame):
         hdr_bg = ctk.CTkFrame(table, fg_color=theme.SURFACE, corner_radius=0, height=38)
         hdr_bg.grid(row=0, column=0, columnspan=6, sticky="nsew")
 
-        headers = ["Model / Nickname", "Active Context Window", "VRAM", "Processor", "Expires", "Actions"]
+        headers = ["Model / Nickname", "Active Context Window", "Memory", "Processor", "Expires", "Actions"]
         for col, text in enumerate(headers):
             ctk.CTkLabel(
                 table,
@@ -342,15 +354,51 @@ class RunningView(ctk.CTkFrame):
                 anchor="w",
             ).pack(anchor="w")
 
-        # Col 2: VRAM
-        vram = format_bytes(model.vram_size) if model.vram_size else "N/A"
-        ctk.CTkLabel(
-            table,
-            text=vram,
-            font=ctk.CTkFont(size=12, weight="bold"),
-            text_color=self.TEXT,
-            anchor="w",
-        ).grid(row=grid_row, column=2, padx=14, pady=12, sticky="w")
+        # Col 2: Memory (VRAM + optional RAM spill)
+        mem_col = ctk.CTkFrame(table, fg_color="transparent")
+        mem_col.grid(row=grid_row, column=2, padx=14, pady=12, sticky="w")
+
+        has_vram = bool(model.vram_size and model.vram_size > 0)
+        has_ram = bool(model.ram_size and model.ram_size > 0)
+        if has_vram and has_ram:
+            ctk.CTkLabel(
+                mem_col,
+                text=f"{format_bytes(model.vram_size)} VRAM",
+                font=ctk.CTkFont(size=12, weight="bold"),
+                text_color=self.TEXT,
+                anchor="w",
+            ).pack(anchor="w")
+            ctk.CTkLabel(
+                mem_col,
+                text=f"+ {format_bytes(model.ram_size)} RAM",
+                font=ctk.CTkFont(size=11),
+                text_color=self.YELLOW,
+                anchor="w",
+            ).pack(anchor="w")
+        elif has_vram:
+            ctk.CTkLabel(
+                mem_col,
+                text=f"{format_bytes(model.vram_size)} VRAM",
+                font=ctk.CTkFont(size=12, weight="bold"),
+                text_color=self.TEXT,
+                anchor="w",
+            ).pack(anchor="w")
+        elif has_ram:
+            ctk.CTkLabel(
+                mem_col,
+                text=f"{format_bytes(model.ram_size)} RAM",
+                font=ctk.CTkFont(size=12, weight="bold"),
+                text_color=self.YELLOW,
+                anchor="w",
+            ).pack(anchor="w")
+        else:
+            ctk.CTkLabel(
+                mem_col,
+                text="N/A",
+                font=ctk.CTkFont(size=12, weight="bold"),
+                text_color=self.TEXT_DIM,
+                anchor="w",
+            ).pack(anchor="w")
 
         # Col 3: Processor
         ctk.CTkLabel(

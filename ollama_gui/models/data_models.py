@@ -17,6 +17,7 @@ class LocalModel:
     modified_at: str
     is_running: bool = False
     vram_size: int | None = None
+    ram_size: int | None = None
     expires_at: str | None = None
     processor: str | None = None  # "GPU", "CPU", etc.
     nickname: str = ""

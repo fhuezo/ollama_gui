@@ -124,9 +124,12 @@ class ModelManager:
 
             processor = None
             active_ctx = None
+            ram_spill: int | None = None
             if running_info:
                 active_ctx = running_info.get("context_length")
-                vram = running_info.get("size_vram", 0)
+                vram = int(running_info.get("size_vram") or 0)
+                loaded_total = int(running_info.get("size") or 0)
+                ram_spill = max(0, loaded_total - vram) if loaded_total > 0 else 0
                 model_size = running_info.get("size", size)
                 if model_size > 0:
                     gpu_pct = int((vram / model_size) * 100)
@@ -150,6 +153,7 @@ class ModelManager:
                     modified_at=m.get("modified_at", ""),
                     is_running=name in running_map,
                     vram_size=running_info.get("size_vram") if running_info else None,
+                    ram_size=ram_spill if running_info else None,
                     expires_at=running_info.get("expires_at") if running_info else None,
                     processor=processor,
                     nickname=nicknames.get(name, ""),

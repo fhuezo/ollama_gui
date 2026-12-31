@@ -482,7 +482,52 @@ class TestOllamaClientAndManager(unittest.TestCase):
         self.assertEqual(model.max_context_length, 131072)
         self.assertEqual(model.parameter_size, "8B")
         self.assertEqual(model.processor, "100% GPU")
+        self.assertEqual(model.ram_size, 0)
         self.assertIn("tools", model.capabilities)
+
+    @patch("ollama_gui.services.ollama_client.OllamaClient")
+    def test_refresh_models_ram_spill(self, mock_client_cls: MagicMock) -> None:
+        mock_client = mock_client_cls.return_value
+        mock_client.list_models.return_value = [
+            {"name": "gpu-only:q4", "size": 8_000_000_000, "digest": "a", "modified_at": ""},
+            {"name": "partial-spill:q4", "size": 24_000_000_000, "digest": "b", "modified_at": ""},
+            {"name": "cpu-only:q4", "size": 12_000_000_000, "digest": "c", "modified_at": ""},
+            {"name": "idle-model:q4", "size": 4_000_000_000, "digest": "d", "modified_at": ""},
+        ]
+        mock_client.list_running.return_value = [
+            {"name": "gpu-only:q4", "size": 8_000_000_000, "size_vram": 8_000_000_000},
+            {"name": "partial-spill:q4", "size": 24_000_000_000, "size_vram": 19_200_000_000},
+            {"name": "cpu-only:q4", "size": 12_000_000_000, "size_vram": 0},
+        ]
+
+        manager = ModelManager(client=mock_client)
+        with (
+            patch("ollama_gui.utils.config.record_models_used"),
+            patch("ollama_gui.utils.config.get_favorites", return_value=[]),
+            patch("ollama_gui.utils.config.get_all_last_used", return_value={}),
+            patch("ollama_gui.utils.config.get_all_nicknames", return_value={}),
+        ):
+            models = {m.name: m for m in manager.refresh_models()}
+
+        self.assertEqual(models["gpu-only:q4"].ram_size, 0)
+        self.assertEqual(models["partial-spill:q4"].ram_size, 4_800_000_000)
+        self.assertEqual(models["partial-spill:q4"].processor, "80% GPU / 20% CPU")
+        self.assertEqual(models["cpu-only:q4"].vram_size, 0)
+        self.assertEqual(models["cpu-only:q4"].ram_size, 12_000_000_000)
+        self.assertEqual(models["cpu-only:q4"].processor, "100% CPU")
+        self.assertIsNone(models["idle-model:q4"].ram_size)
+
+    def test_format_active_model_memory(self) -> None:
+        from ollama_gui.app import format_active_model_memory
+
+        gb = 1024**3
+        self.assertEqual(format_active_model_memory(8 * gb, 0), "8.0 GB VRAM")
+        self.assertEqual(format_active_model_memory(8 * gb, None), "8.0 GB VRAM")
+        self.assertEqual(format_active_model_memory(16 * gb, 4 * gb), "16.0 GB VRAM + 4.0 GB RAM")
+        self.assertEqual(format_active_model_memory(0, 12 * gb), "12.0 GB RAM")
+        self.assertEqual(format_active_model_memory(None, 12 * gb), "12.0 GB RAM")
+        self.assertEqual(format_active_model_memory(0, 0), "")
+        self.assertEqual(format_active_model_memory(None, None), "")
 
     def test_models_view_sorting_favorites_and_last_used(self) -> None:
         from ollama_gui.views.models_view import ModelsView
