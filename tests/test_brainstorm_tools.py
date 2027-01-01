@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import socket
 import tempfile
 import threading
 import unittest
@@ -626,8 +627,12 @@ class TestWebTools(unittest.TestCase):
         fake_resp = MagicMock()
         fake_resp.text = page_html
         fake_resp.raise_for_status = MagicMock()
+        public_addr = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))]
 
-        with patch("ollama_gui.services.brainstorm_tools.requests.get", return_value=fake_resp):
+        with (
+            patch("ollama_gui.services.brainstorm_tools.socket.getaddrinfo", return_value=public_addr),
+            patch("ollama_gui.services.brainstorm_tools.requests.get", return_value=fake_resp),
+        ):
             res = self.registry.execute(
                 "fetch_webpage", {"url": "https://example.com/page", "max_chars": 120}
             )
@@ -643,7 +648,11 @@ class TestWebTools(unittest.TestCase):
         pdf_resp = MagicMock()
         pdf_resp.headers = {"Content-Type": "application/pdf"}
         pdf_resp.raise_for_status = MagicMock()
-        with patch("ollama_gui.services.brainstorm_tools.requests.get", return_value=pdf_resp):
+        public_addr = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))]
+        with (
+            patch("ollama_gui.services.brainstorm_tools.socket.getaddrinfo", return_value=public_addr),
+            patch("ollama_gui.services.brainstorm_tools.requests.get", return_value=pdf_resp),
+        ):
             res_pdf = self.registry.execute("fetch_webpage", {"url": "https://example.com/doc.pdf"})
         self.assertFalse(res_pdf.ok)
         self.assertIn("Content-Type", res_pdf.output)
@@ -654,7 +663,10 @@ class TestWebTools(unittest.TestCase):
         big_resp.encoding = "utf-8"
         big_resp.raise_for_status = MagicMock()
         big_resp.iter_content.return_value = [b"<p>" + b"A" * (1024 * 1024), b"B" * (2 * 1024 * 1024) + b"</p>"]
-        with patch("ollama_gui.services.brainstorm_tools.requests.get", return_value=big_resp):
+        with (
+            patch("ollama_gui.services.brainstorm_tools.socket.getaddrinfo", return_value=public_addr),
+            patch("ollama_gui.services.brainstorm_tools.requests.get", return_value=big_resp),
+        ):
             res_big = self.registry.execute("fetch_webpage", {"url": "https://example.com/big", "max_chars": 200})
         self.assertTrue(res_big.ok)
         big_resp.close.assert_called_once()

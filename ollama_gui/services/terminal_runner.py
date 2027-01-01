@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import codecs
 import difflib
+import inspect
 import os
 import re
 import subprocess
@@ -188,7 +189,7 @@ class TerminalRunner:
     def __init__(
         self,
         policy: str = "auto_readonly",
-        approval_cb: Callable[[str, str], bool] | None = None,
+        approval_cb: Callable[..., bool] | None = None,
     ) -> None:
         if policy not in VALID_POLICIES:
             raise ValueError(f"Invalid policy {policy!r}; expected one of {VALID_POLICIES}")
@@ -202,6 +203,7 @@ class TerminalRunner:
         timeout_sec: int = 60,
         stop_event: threading.Event | None = None,
         max_chars: int = 12000,
+        force_review_reason: str = "",
     ) -> CommandResult:
         """Execute *command* in *cwd* subject to policy, timeout, and *stop_event*."""
         timeout_sec = max(1, min(int(timeout_sec), 300))
@@ -230,26 +232,49 @@ class TerminalRunner:
                 category=category,
             )
 
+        clean_reason = (
+            force_review_reason.strip()
+            if isinstance(force_review_reason, str)
+            else str(force_review_reason or "").strip()
+        )
         norm_policy = normalize_permission_mode(self.policy)
-        needs_approval = norm_policy == "request_review" or (
+        needs_approval = bool(clean_reason) or norm_policy == "request_review" or (
             norm_policy == "auto" and category != "read_only"
         )
         if needs_approval:
             if self.approval_cb is None:
+                err_msg = (
+                    f"Command requires review ({clean_reason}), but no approval callback is configured."
+                    if clean_reason
+                    else (
+                        f"Command requires approval under policy '{self.policy}', "
+                        "but no approval callback is configured."
+                    )
+                )
                 return CommandResult(
                     ok=False,
                     exit_code=-1,
                     stdout="",
-                    stderr=(
-                        f"Command requires approval under policy '{self.policy}', "
-                        "but no approval callback is configured."
-                    ),
+                    stderr=err_msg,
                     duration_sec=0.0,
                     timed_out=False,
                     aborted=False,
                     category=category,
                 )
-            if not self.approval_cb(command, category):
+            if clean_reason:
+                accepts_reason = False
+                try:
+                    inspect.signature(self.approval_cb).bind(command, category, clean_reason)
+                    accepts_reason = True
+                except (TypeError, ValueError):
+                    accepts_reason = False
+                if accepts_reason:
+                    approved = self.approval_cb(command, category, clean_reason)
+                else:
+                    approved = self.approval_cb(command, category)
+            else:
+                approved = self.approval_cb(command, category)
+            if not approved:
                 return CommandResult(
                     ok=False,
                     exit_code=-1,

@@ -222,6 +222,7 @@ def format_attached_files_for_prompt(user_text: str, attached_files: list[dict[s
 _TOOL_PREVIEW_KEYS: dict[str, tuple[str, ...]] = {
     "web_search": ("query",),
     "fetch_webpage": ("url",),
+    "research_web": ("query",),
     "read_file": ("path",),
     "create_file": ("path",),
     "edit_file": ("path",),
@@ -622,6 +623,8 @@ class BrainstormView(ctk.CTkFrame):
         self._perm_popover: LocalPermissionsPopover | None = None
         self._perm_popover_closed_at: float = 0.0
         self._active_approvals: list[tuple[ctk.CTkToplevel, Any]] = []
+        self._approval_lock = threading.Lock()
+        self._pending_approval_events: set[threading.Event] = set()
         self._terminal = TerminalRunner(
             policy=self._permission_mode,
             approval_cb=self._approve_command,
@@ -655,13 +658,16 @@ class BrainstormView(ctk.CTkFrame):
         self._register_hotkey()
         self._register_mute_hotkey()
 
-    def _post_ui(self, fn) -> None:
+    def _post_ui(self, fn) -> bool:
         if getattr(self, "_closing", False) is True:
-            return
+            return False
         try:
+            if not self.winfo_exists():
+                return False
             self.after(0, lambda: (getattr(self, "_closing", False) is not True) and self.winfo_exists() and fn())
+            return True
         except (RuntimeError, tk.TclError):
-            pass
+            return False
 
     def destroy(self) -> None:
         self._closing = True
@@ -3599,10 +3605,20 @@ class BrainstormView(ctk.CTkFrame):
                         dlg.destroy()
                 except Exception:
                     pass
+        lock = getattr(self, "_approval_lock", None)
+        pending = getattr(self, "_pending_approval_events", None)
+        if lock is not None and pending is not None:
+            with lock:
+                events = list(pending)
+                pending.clear()
+            for evt in events:
+                evt.set()
 
     def _approve_tool_action(self, action_label: str, detail: str) -> bool:
         """Prompt user on the Tk main thread before running a gated tool action."""
         if getattr(self, "_closing", False) is True:
+            return False
+        if threading.current_thread() is threading.main_thread():
             return False
         req_turn_id = getattr(self, "_turn_id", 0)
         done_evt = threading.Event()
@@ -3696,9 +3712,20 @@ class BrainstormView(ctk.CTkFrame):
 
             theme.center_window(dlg, self, 480, 240)
 
-        self._post_ui(_show_modal)
-        done_evt.wait(timeout=120.0)
-        return bool(decision["allow"])
+        lock = getattr(self, "_approval_lock", None)
+        pending = getattr(self, "_pending_approval_events", None)
+        if lock is not None and pending is not None:
+            with lock:
+                pending.add(done_evt)
+        try:
+            if self._post_ui(_show_modal) is False:
+                return False
+            done_evt.wait(timeout=120.0)
+            return bool(decision["allow"])
+        finally:
+            if lock is not None and pending is not None:
+                with lock:
+                    pending.discard(done_evt)
 
     def _toggle_artifact_drawer(self) -> None:
         if self._drawer_visible:
@@ -3719,13 +3746,16 @@ class BrainstormView(ctk.CTkFrame):
         if tab_name:
             self._artifact_drawer.select_tab(tab_name)
 
-    def _approve_command(self, command: str, category: str) -> bool:
+    def _approve_command(self, command: str, category: str, reason: str = "") -> bool:
         """Prompt user on the Tk main thread before running a terminal command."""
         if getattr(self, "_closing", False) is True:
+            return False
+        if threading.current_thread() is threading.main_thread():
             return False
         req_turn_id = getattr(self, "_turn_id", 0)
         done_evt = threading.Event()
         decision = {"allow": False}
+        clean_reason = (reason or "").strip()
 
         def _show_modal() -> None:
             if getattr(self, "_closing", False) is True or not self.winfo_exists() or req_turn_id != getattr(self, "_turn_id", 0):
@@ -3775,7 +3805,7 @@ class BrainstormView(ctk.CTkFrame):
 
             cmd_box = ctk.CTkTextbox(
                 dlg,
-                height=82,
+                height=110 if clean_reason else 82,
                 fg_color=theme.CARD_BG,
                 border_color=theme.BORDER,
                 border_width=1,
@@ -3784,7 +3814,12 @@ class BrainstormView(ctk.CTkFrame):
                 wrap="word",
             )
             cmd_box.pack(fill="both", expand=True, padx=16, pady=(0, 12))
-            cmd_box.insert("1.0", command)
+            display_body = (
+                f"🛡 Auto-elevated to Request Review\n{clean_reason}\n\nCommand:\n{command}"
+                if clean_reason
+                else command
+            )
+            cmd_box.insert("1.0", display_body)
             cmd_box.configure(state="disabled")
 
             btn_row = ctk.CTkFrame(dlg, fg_color="transparent")
@@ -3813,11 +3848,22 @@ class BrainstormView(ctk.CTkFrame):
                 command=lambda: _finish(True),
             ).pack(side="right")
 
-            theme.center_window(dlg, self, 460, 220)
+            theme.center_window(dlg, self, 480 if clean_reason else 460, 260 if clean_reason else 220)
 
-        self._post_ui(_show_modal)
-        done_evt.wait(timeout=120.0)
-        return bool(decision["allow"])
+        lock = getattr(self, "_approval_lock", None)
+        pending = getattr(self, "_pending_approval_events", None)
+        if lock is not None and pending is not None:
+            with lock:
+                pending.add(done_evt)
+        try:
+            if self._post_ui(_show_modal) is False:
+                return False
+            done_evt.wait(timeout=120.0)
+            return bool(decision["allow"])
+        finally:
+            if lock is not None and pending is not None:
+                with lock:
+                    pending.discard(done_evt)
 
     def _proceed_from_plan(self) -> None:
         if self._generating:
@@ -4911,245 +4957,249 @@ class BrainstormView(ctk.CTkFrame):
                 if isinstance(raw_tools, list) and raw_tools:
                     ollama_tools = raw_tools
 
-            if not ollama_tools:
-                return self._client.chat(
-                    model=model,
-                    messages=work_messages,
-                    options=options or None,
-                    think=think_val,
-                    keep_alive=keep_alive,
-                    callback=_on_chunk,
-                    stop_event=turn_stop,
-                )
-
-            loop_messages: list[dict[str, Any]] = list(work_messages)
-            last_result: dict[str, Any] = {
-                "content": "",
-                "thinking": "",
-                "tool_calls": [],
-                "meta": None,
-                "aborted": False,
-            }
-            max_steps = DEFAULT_MAX_AGENT_STEPS
-            loop_guard = LoopGuard()
-            nudge_count = 0
-            needs_wrapup = False
-            wrapup_reason = ""
-
-            for step in range(max_steps):
-                if turn_stop.is_set() or turn_id != self._turn_id:
-                    last_result["aborted"] = True
-                    break
-                if step > 0:
-                    self._post_ui(
-                        lambda s=step + 1, tid=turn_id: tid == self._turn_id
-                        and self._set_state_ui(f"Step {s} · Thinking...", self.BLUE)
+            try:
+                if not ollama_tools:
+                    return self._client.chat(
+                        model=model,
+                        messages=work_messages,
+                        options=options or None,
+                        think=think_val,
+                        keep_alive=keep_alive,
+                        callback=_on_chunk,
+                        stop_event=turn_stop,
                     )
-                send_messages = (
-                    tools_reg._offloader.prune_old_tool_messages(loop_messages, keep_recent_tool_msgs=3)
-                    if step >= 2 and hasattr(tools_reg, "_offloader")
-                    else loop_messages
-                )
-                res = self._client.chat(
-                    model=model,
-                    messages=send_messages,
-                    options=options or None,
-                    think=think_val,
-                    keep_alive=keep_alive,
-                    tools=ollama_tools,
-                    callback=_on_chunk,
-                    stop_event=turn_stop,
-                )
-                last_result = res
-                tool_calls = res.get("tool_calls") or []
-                if res.get("aborted") or turn_stop.is_set() or turn_id != self._turn_id:
-                    break
 
-                if not tool_calls:
-                    reply_text = str(res.get("content") or "")
-                    checklist = getattr(tools_reg, "_task_checklist", None)
-                    has_in_prog = bool(checklist is not None and checklist.has_in_progress())
-                    should_nudge = (
-                        nudge_count < MAX_AUTO_NUDGES
-                        and step < max_steps - 1
-                        and (
-                            is_deferred_action_promise(reply_text)
-                            or (
-                                has_in_prog
-                                and len(reply_text.strip()) < 400
-                                and not reply_text.rstrip().endswith("?")
+                loop_messages: list[dict[str, Any]] = list(work_messages)
+                last_result: dict[str, Any] = {
+                    "content": "",
+                    "thinking": "",
+                    "tool_calls": [],
+                    "meta": None,
+                    "aborted": False,
+                }
+                max_steps = DEFAULT_MAX_AGENT_STEPS
+                loop_guard = LoopGuard()
+                nudge_count = 0
+                needs_wrapup = False
+                wrapup_reason = ""
+
+                for step in range(max_steps):
+                    if turn_stop.is_set() or turn_id != self._turn_id:
+                        last_result["aborted"] = True
+                        break
+                    if step > 0:
+                        self._post_ui(
+                            lambda s=step + 1, tid=turn_id: tid == self._turn_id
+                            and self._set_state_ui(f"Step {s} · Thinking...", self.BLUE)
+                        )
+                    send_messages = (
+                        tools_reg._offloader.prune_old_tool_messages(loop_messages, keep_recent_tool_msgs=3)
+                        if step >= 2 and hasattr(tools_reg, "_offloader")
+                        else loop_messages
+                    )
+                    res = self._client.chat(
+                        model=model,
+                        messages=send_messages,
+                        options=options or None,
+                        think=think_val,
+                        keep_alive=keep_alive,
+                        tools=ollama_tools,
+                        callback=_on_chunk,
+                        stop_event=turn_stop,
+                    )
+                    last_result = res
+                    tool_calls = res.get("tool_calls") or []
+                    if res.get("aborted") or turn_stop.is_set() or turn_id != self._turn_id:
+                        break
+
+                    if not tool_calls:
+                        reply_text = str(res.get("content") or "")
+                        checklist = getattr(tools_reg, "_task_checklist", None)
+                        has_in_prog = bool(checklist is not None and checklist.has_in_progress())
+                        should_nudge = (
+                            nudge_count < MAX_AUTO_NUDGES
+                            and step < max_steps - 1
+                            and (
+                                is_deferred_action_promise(reply_text)
+                                or (
+                                    has_in_prog
+                                    and len(reply_text.strip()) < 400
+                                    and not reply_text.rstrip().endswith("?")
+                                )
                             )
                         )
+                        if should_nudge:
+                            nudge_count += 1
+                            loop_messages.append({"role": "assistant", "content": reply_text})
+                            loop_messages.append(
+                                {
+                                    "role": "user",
+                                    "content": (
+                                        "[System note: You announced an action or still have an in_progress task "
+                                        "without calling a tool. Invoke the required tool now in this turn, or "
+                                        "update your tasks and explain why you need user input.]"
+                                    ),
+                                }
+                            )
+                            self._post_ui(
+                                lambda tid=turn_id: tid == self._turn_id
+                                and (
+                                    self._append_text("↪ Continuing announced action...\n", "dim"),
+                                    self._mark_assistant_segment_start(),
+                                )
+                            )
+                            continue
+                        break
+
+                    if speak_enabled and not turn_stop.is_set():
+                        for sent in splitter.flush():
+                            self._sync_queued_sentences.append(sent)
+                            self._voice.enqueue_sentence(sent)
+
+                    loop_messages.append(
+                        {
+                            "role": "assistant",
+                            "content": res.get("content", ""),
+                            "tool_calls": tool_calls,
+                        }
                     )
-                    if should_nudge:
-                        nudge_count += 1
-                        loop_messages.append({"role": "assistant", "content": reply_text})
+
+                    step_call_records: list[dict[str, Any]] = []
+                    step_results: list[tuple[bool, str]] = []
+                    step_tool_images: list[str] = []
+                    step_tool_image_notes: list[str] = []
+
+                    for tc in tool_calls:
+                        if turn_stop.is_set() or turn_id != self._turn_id:
+                            break
+                        fn = tc.get("function") or {}
+                        t_name = str(fn.get("name") or "")
+                        raw_args = fn.get("arguments")
+                        if isinstance(raw_args, str):
+                            try:
+                                t_args = json.loads(raw_args) if raw_args.strip() else {}
+                            except json.JSONDecodeError:
+                                t_args = {}
+                        elif isinstance(raw_args, dict):
+                            t_args = raw_args
+                        else:
+                            t_args = {}
+
+                        self._post_ui(
+                            lambda s=step + 1, n=t_name, tid=turn_id: tid == self._turn_id
+                            and self._set_state_ui(f"⏳ Step {s} · {truncate(n, 14)}", self.AMBER)
+                        )
+
+                        chimes_on = bool(getattr(self, "_chimes_enabled", False))
+                        out_dev = getattr(self, "_out_dev_idx", None)
+                        play_chime("tool_start", out_dev, chimes_on)
+                        tool_res = tools_reg.execute(t_name, t_args)
+                        play_chime("tool_done", out_dev, chimes_on)
+                        step_call_records.append({"name": t_name, "args": t_args})
+                        step_results.append((bool(tool_res.ok), str(tool_res.summary)))
+                        log_line = format_tool_log_line(t_name, t_args, tool_res.summary)
+                        diff_text = getattr(tool_res, "diff", "")
+                        if isinstance(diff_text, str) and diff_text.strip():
+                            path_label = str(
+                                t_args.get("path")
+                                or (tool_res.changed_files[0] if tool_res.changed_files else t_name)
+                            )
+                            self._post_ui(
+                                lambda pl=path_label, dt=diff_text, uid=tool_res.undo_id, tid=turn_id: (
+                                    tid == self._turn_id
+                                    and hasattr(self, "_artifact_drawer")
+                                    and (
+                                        self._artifact_drawer.add_diff(pl, dt, undo_id=uid),
+                                        self._show_artifact_drawer("Diffs"),
+                                    )
+                                )
+                            )
+                        self._post_ui(
+                            lambda line=log_line, ok=tool_res.ok, changed=list(tool_res.changed_files), uid=tool_res.undo_id, tid=turn_id: (
+                                tid == self._turn_id and self._on_tool_executed(line, ok, changed, uid)
+                            )
+                        )
+                        loop_messages.append({"role": "tool", "tool_name": t_name, "content": tool_res.output})
+                        tool_imgs = getattr(tool_res, "images", None)
+                        if isinstance(tool_imgs, list) and tool_imgs:
+                            remaining_slots = 4 - len(step_tool_images)
+                            if remaining_slots > 0:
+                                added = [
+                                    img for img in tool_imgs if isinstance(img, str) and img
+                                ][:remaining_slots]
+                                if added:
+                                    step_tool_images.extend(added)
+                                    step_tool_image_notes.append(str(tool_res.summary or t_name))
+
+                    if step_tool_images:
                         loop_messages.append(
                             {
                                 "role": "user",
                                 "content": (
-                                    "[System note: You announced an action or still have an in_progress task "
-                                    "without calling a tool. Invoke the required tool now in this turn, or "
-                                    "update your tasks and explain why you need user input.]"
+                                    "[Visual inspection image(s) loaded by tool: "
+                                    f"{', '.join(step_tool_image_notes)}]"
                                 ),
+                                "images": step_tool_images,
                             }
                         )
-                        self._post_ui(
-                            lambda tid=turn_id: tid == self._turn_id
-                            and (
-                                self._append_text("↪ Continuing announced action...\n", "dim"),
-                                self._mark_assistant_segment_start(),
-                            )
+
+                    guard_msg = loop_guard.record_step(step_call_records, step_results)
+                    if guard_msg == "abort_stuck":
+                        needs_wrapup = True
+                        wrapup_reason = (
+                            "Multiple repeated or failing tool calls detected. Stop retrying, "
+                            "summarize what worked and what failed, and ask the user how to proceed."
                         )
-                        continue
-                    break
-
-                if speak_enabled and not turn_stop.is_set():
-                    for sent in splitter.flush():
-                        self._sync_queued_sentences.append(sent)
-                        self._voice.enqueue_sentence(sent)
-
-                loop_messages.append(
-                    {
-                        "role": "assistant",
-                        "content": res.get("content", ""),
-                        "tool_calls": tool_calls,
-                    }
-                )
-
-                step_call_records: list[dict[str, Any]] = []
-                step_results: list[tuple[bool, str]] = []
-                step_tool_images: list[str] = []
-                step_tool_image_notes: list[str] = []
-
-                for tc in tool_calls:
-                    if turn_stop.is_set() or turn_id != self._turn_id:
                         break
-                    fn = tc.get("function") or {}
-                    t_name = str(fn.get("name") or "")
-                    raw_args = fn.get("arguments")
-                    if isinstance(raw_args, str):
-                        try:
-                            t_args = json.loads(raw_args) if raw_args.strip() else {}
-                        except json.JSONDecodeError:
-                            t_args = {}
-                    elif isinstance(raw_args, dict):
-                        t_args = raw_args
-                    else:
-                        t_args = {}
+                    elif guard_msg:
+                        loop_messages.append({"role": "user", "content": f"[System note: {guard_msg}]"})
 
+                    if step == max_steps - 1:
+                        needs_wrapup = True
+                        wrapup_reason = (
+                            f"Reached the {max_steps}-step execution limit. "
+                            "Summarize everything you completed and list any remaining steps clearly."
+                        )
+
+                    try:
+                        refreshed = tools_reg.get_ollama_tools(plan_mode=plan_mode_active)
+                    except TypeError:
+                        refreshed = tools_reg.get_ollama_tools()
+                    if isinstance(refreshed, list) and refreshed:
+                        ollama_tools = refreshed
+
+                if (
+                    needs_wrapup
+                    and not last_result.get("aborted")
+                    and not turn_stop.is_set()
+                    and turn_id == self._turn_id
+                ):
+                    loop_messages.append({"role": "user", "content": f"[System note: {wrapup_reason}]"})
                     self._post_ui(
-                        lambda s=step + 1, n=t_name, tid=turn_id: tid == self._turn_id
-                        and self._set_state_ui(f"⏳ Step {s} · {truncate(n, 14)}", self.AMBER)
+                        lambda tid=turn_id: tid == self._turn_id
+                        and self._set_state_ui("Wrapping up...", self.BLUE)
                     )
-
-                    chimes_on = bool(getattr(self, "_chimes_enabled", False))
-                    out_dev = getattr(self, "_out_dev_idx", None)
-                    play_chime("tool_start", out_dev, chimes_on)
-                    tool_res = tools_reg.execute(t_name, t_args)
-                    play_chime("tool_done", out_dev, chimes_on)
-                    step_call_records.append({"name": t_name, "args": t_args})
-                    step_results.append((bool(tool_res.ok), str(tool_res.summary)))
-                    log_line = format_tool_log_line(t_name, t_args, tool_res.summary)
-                    diff_text = getattr(tool_res, "diff", "")
-                    if isinstance(diff_text, str) and diff_text.strip():
-                        path_label = str(
-                            t_args.get("path")
-                            or (tool_res.changed_files[0] if tool_res.changed_files else t_name)
-                        )
-                        self._post_ui(
-                            lambda pl=path_label, dt=diff_text, uid=tool_res.undo_id, tid=turn_id: (
-                                tid == self._turn_id
-                                and hasattr(self, "_artifact_drawer")
-                                and (
-                                    self._artifact_drawer.add_diff(pl, dt, undo_id=uid),
-                                    self._show_artifact_drawer("Diffs"),
-                                )
-                            )
-                        )
-                    self._post_ui(
-                        lambda line=log_line, ok=tool_res.ok, changed=list(tool_res.changed_files), uid=tool_res.undo_id, tid=turn_id: (
-                            tid == self._turn_id and self._on_tool_executed(line, ok, changed, uid)
-                        )
+                    send_wrapup = (
+                        tools_reg._offloader.prune_old_tool_messages(loop_messages, keep_recent_tool_msgs=3)
+                        if hasattr(tools_reg, "_offloader")
+                        else loop_messages
                     )
-                    loop_messages.append({"role": "tool", "tool_name": t_name, "content": tool_res.output})
-                    tool_imgs = getattr(tool_res, "images", None)
-                    if isinstance(tool_imgs, list) and tool_imgs:
-                        remaining_slots = 4 - len(step_tool_images)
-                        if remaining_slots > 0:
-                            added = [
-                                img for img in tool_imgs if isinstance(img, str) and img
-                            ][:remaining_slots]
-                            if added:
-                                step_tool_images.extend(added)
-                                step_tool_image_notes.append(str(tool_res.summary or t_name))
-
-                if step_tool_images:
-                    loop_messages.append(
-                        {
-                            "role": "user",
-                            "content": (
-                                "[Visual inspection image(s) loaded by tool: "
-                                f"{', '.join(step_tool_image_notes)}]"
-                            ),
-                            "images": step_tool_images,
-                        }
+                    wrap_res = self._client.chat(
+                        model=model,
+                        messages=send_wrapup,
+                        options=options or None,
+                        think=think_val,
+                        keep_alive=keep_alive,
+                        tools=None,
+                        callback=_on_chunk,
+                        stop_event=turn_stop,
                     )
+                    last_result = wrap_res
 
-                guard_msg = loop_guard.record_step(step_call_records, step_results)
-                if guard_msg == "abort_stuck":
-                    needs_wrapup = True
-                    wrapup_reason = (
-                        "Multiple repeated or failing tool calls detected. Stop retrying, "
-                        "summarize what worked and what failed, and ask the user how to proceed."
-                    )
-                    break
-                elif guard_msg:
-                    loop_messages.append({"role": "user", "content": f"[System note: {guard_msg}]"})
-
-                if step == max_steps - 1:
-                    needs_wrapup = True
-                    wrapup_reason = (
-                        f"Reached the {max_steps}-step execution limit. "
-                        "Summarize everything you completed and list any remaining steps clearly."
-                    )
-
-                try:
-                    refreshed = tools_reg.get_ollama_tools(plan_mode=plan_mode_active)
-                except TypeError:
-                    refreshed = tools_reg.get_ollama_tools()
-                if isinstance(refreshed, list) and refreshed:
-                    ollama_tools = refreshed
-
-            if (
-                needs_wrapup
-                and not last_result.get("aborted")
-                and not turn_stop.is_set()
-                and turn_id == self._turn_id
-            ):
-                loop_messages.append({"role": "user", "content": f"[System note: {wrapup_reason}]"})
-                self._post_ui(
-                    lambda tid=turn_id: tid == self._turn_id
-                    and self._set_state_ui("Wrapping up...", self.BLUE)
-                )
-                send_wrapup = (
-                    tools_reg._offloader.prune_old_tool_messages(loop_messages, keep_recent_tool_msgs=3)
-                    if hasattr(tools_reg, "_offloader")
-                    else loop_messages
-                )
-                wrap_res = self._client.chat(
-                    model=model,
-                    messages=send_wrapup,
-                    options=options or None,
-                    think=think_val,
-                    keep_alive=keep_alive,
-                    tools=None,
-                    callback=_on_chunk,
-                    stop_event=turn_stop,
-                )
-                last_result = wrap_res
-
-            return last_result
+                return last_result
+            finally:
+                if tools_reg is not None and hasattr(tools_reg, "end_turn"):
+                    tools_reg.end_turn(turn_id)
 
         def _done(result: dict[str, Any]):
             if turn_id != self._turn_id:
@@ -5175,6 +5225,8 @@ class BrainstormView(ctk.CTkFrame):
             err_msg = str(exc)
             self._post_ui(lambda msg=err_msg, tid=turn_id: tid == self._turn_id and self._turn_error(msg))
 
+        if tools_reg is not None and hasattr(tools_reg, "begin_turn"):
+            tools_reg.begin_turn(turn_id)
         run_in_thread(_work, on_success=_done, on_error=_err)
 
     def _append_stream_chunk(self, content: str, thinking: str) -> None:
