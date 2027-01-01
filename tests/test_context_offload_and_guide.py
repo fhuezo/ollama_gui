@@ -141,6 +141,42 @@ class TestScratchOffloader(unittest.TestCase):
         self.assertEqual(pruned[4]["content"], msgs[4]["content"])
         self.assertEqual(pruned[5]["content"], msgs[5]["content"])
 
+    def test_prune_old_tool_messages_strips_older_tool_images_only(self) -> None:
+        msgs = [
+            {"role": "user", "content": "User uploaded mockup", "images": ["user_img_b64"]},
+            {
+                "role": "user",
+                "content": "[Visual inspection image(s) loaded by tool: img_1]",
+                "images": ["tool_img_1"],
+            },
+            {
+                "role": "user",
+                "content": "[Visual inspection image(s) loaded by tool: img_2]",
+                "images": ["tool_img_2"],
+            },
+            {
+                "role": "user",
+                "content": "[Visual inspection image(s) loaded by tool: img_3]",
+                "images": ["tool_img_3"],
+            },
+        ]
+
+        pruned = self.offloader.prune_old_tool_messages(
+            msgs, keep_recent_tool_msgs=3, keep_recent_tool_images=2
+        )
+
+        # Input list untouched
+        self.assertEqual(msgs[1]["images"], ["tool_img_1"])
+        # User's own image is never stripped
+        self.assertEqual(pruned[0]["images"], ["user_img_b64"])
+        # Oldest tool-injected image message has images stripped and note replaced
+        self.assertNotIn("images", pruned[1])
+        self.assertIn("pruned from older step", pruned[1]["content"])
+        self.assertIn("view_image", pruned[1]["content"])
+        # Most recent 2 tool-injected image messages preserved
+        self.assertEqual(pruned[2]["images"], ["tool_img_2"])
+        self.assertEqual(pruned[3]["images"], ["tool_img_3"])
+
     def test_cleanup_old_files(self) -> None:
         self.scratch_dir.mkdir(parents=True, exist_ok=True)
         old_file = self.scratch_dir / "old_1.txt"

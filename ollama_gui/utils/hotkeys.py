@@ -88,7 +88,8 @@ class GlobalHotkeyManager:
 
     @property
     def active_spec(self) -> str:
-        return self._active_spec
+        with self._lock:
+            return self._active_spec
 
     def start(self, spec: str, on_trigger: Callable[[], None]) -> tuple[bool, str]:
         """Register *spec* globally. Returns ``(ok, status_message)``."""
@@ -113,7 +114,8 @@ class GlobalHotkeyManager:
             user32 = ctypes.windll.user32
             kernel32 = ctypes.windll.kernel32
             tid = kernel32.GetCurrentThreadId()
-            self._thread_id = tid
+            with self._lock:
+                self._thread_id = tid
 
             # Ensure the message queue exists before PostThreadMessageW can target it
             msg = wintypes.MSG()
@@ -121,6 +123,9 @@ class GlobalHotkeyManager:
 
             if not user32.RegisterHotKey(None, _HOTKEY_ID, mods, vk):
                 err = ctypes.get_last_error() or kernel32.GetLastError()
+                with self._lock:
+                    if self._thread_id == tid:
+                        self._thread_id = 0
                 result["ok"] = False
                 result["msg"] = f"Already in use or blocked (code {err})"
                 ready.set()
@@ -142,7 +147,9 @@ class GlobalHotkeyManager:
                             pass
             finally:
                 user32.UnregisterHotKey(None, _HOTKEY_ID)
-                self._thread_id = 0
+                with self._lock:
+                    if self._thread_id == tid:
+                        self._thread_id = 0
 
         t = threading.Thread(target=_loop, daemon=True, name="global-hotkey")
         with self._lock:

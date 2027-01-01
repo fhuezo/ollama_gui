@@ -69,6 +69,8 @@ def normalize_audio_for_stt(audio_np: Any) -> Any:
     return audio
 KOKORO_MODEL_FILE = "kokoro-v1.0.onnx"
 KOKORO_VOICES_FILE = "voices-v1.0.bin"
+_KOKORO_MODEL_MIN_BYTES = 10_000_000
+_KOKORO_VOICES_MIN_BYTES = 1_000_000
 KOKORO_MODEL_URL = (
     "https://github.com/thewh1teagle/kokoro-onnx/releases/download/"
     "model-files-v1.0/kokoro-v1.0.onnx"
@@ -701,11 +703,14 @@ class AdaptiveVAD:
 class VoiceEngine:
     """Thread-safe CPU-only STT (faster-whisper) and streaming TTS (kokoro-onnx) engine."""
 
+    _kokoro_download_lock = threading.Lock()
+
     def __init__(self) -> None:
         self._stt_model: Any = None
         self._stt_model_name: str = ""
         self._tts_model: Any = None
         self._model_lock = threading.Lock()
+        self._stt_infer_lock = threading.Lock()
         self._prewarm_lock = threading.Lock()
         self._prewarm_started: set[str] = set()
         self._muted: bool = False
@@ -721,6 +726,8 @@ class VoiceEngine:
         self._hf_thread: threading.Thread | None = None
         self._hf_stop = threading.Event()
         self._hf_active = False
+        self._busy_lock = threading.Lock()
+        self._busy_gen = 0
         self._hf_busy = False
         self._is_generating = False
         self._barge_in_enabled = True
@@ -781,7 +788,9 @@ class VoiceEngine:
 
     def set_busy(self, busy: bool) -> None:
         """Pause hands-free VAD capture while recording PTT or transcribing."""
-        self._hf_busy = bool(busy)
+        with self._busy_lock:
+            self._busy_gen += 1
+            self._hf_busy = bool(busy)
 
     def set_generating(self, generating: bool) -> None:
         """Track active LLM generation so hands-free can arm voice barge-in."""
@@ -838,12 +847,15 @@ class VoiceEngine:
     @classmethod
     def is_kokoro_ready(cls) -> bool:
         model_path, voices_path = cls.kokoro_paths()
-        return (
-            model_path.exists()
-            and model_path.stat().st_size > 10_000_000
-            and voices_path.exists()
-            and voices_path.stat().st_size > 1_000_000
-        )
+        try:
+            return (
+                model_path.exists()
+                and model_path.stat().st_size > _KOKORO_MODEL_MIN_BYTES
+                and voices_path.exists()
+                and voices_path.stat().st_size > _KOKORO_VOICES_MIN_BYTES
+            )
+        except OSError:
+            return False
 
     @classmethod
     def download_kokoro(
@@ -851,32 +863,52 @@ class VoiceEngine:
         progress_cb: Callable[[str, int, int], None] | None = None,
     ) -> None:
         """Download Kokoro ONNX v1.0 model + voices bundle atomically."""
-        VOICE_MODELS_DIR.mkdir(parents=True, exist_ok=True)
-        model_path, voices_path = cls.kokoro_paths()
-        targets = [
-            (KOKORO_MODEL_URL, model_path),
-            (KOKORO_VOICES_URL, voices_path),
-        ]
-        for url, dest in targets:
-            if dest.exists() and dest.stat().st_size > 1_000_000:
-                if progress_cb:
-                    sz = dest.stat().st_size
-                    progress_cb(dest.name, sz, sz)
-                continue
-            part = dest.with_suffix(dest.suffix + ".part")
-            with requests.get(url, stream=True, timeout=(10, 60)) as r:
-                r.raise_for_status()
-                total = int(r.headers.get("Content-Length", 0) or 0)
-                downloaded = 0
-                with open(part, "wb") as f:
-                    for chunk in r.iter_content(chunk_size=1024 * 256):
-                        if not chunk:
-                            continue
-                        f.write(chunk)
-                        downloaded += len(chunk)
-                        if progress_cb:
-                            progress_cb(dest.name, downloaded, total)
-            part.replace(dest)
+        with cls._kokoro_download_lock:
+            VOICE_MODELS_DIR.mkdir(parents=True, exist_ok=True)
+            model_path, voices_path = cls.kokoro_paths()
+            targets = [
+                (KOKORO_MODEL_URL, model_path, _KOKORO_MODEL_MIN_BYTES),
+                (KOKORO_VOICES_URL, voices_path, _KOKORO_VOICES_MIN_BYTES),
+            ]
+            for url, dest, min_bytes in targets:
+                if dest.exists() and dest.stat().st_size > min_bytes:
+                    if progress_cb:
+                        sz = dest.stat().st_size
+                        progress_cb(dest.name, sz, sz)
+                    continue
+                part = dest.with_suffix(dest.suffix + ".part")
+                try:
+                    with requests.get(url, stream=True, timeout=(10, 60)) as r:
+                        r.raise_for_status()
+                        raw_len = r.headers.get("Content-Length")
+                        try:
+                            total = int(raw_len) if raw_len is not None else 0
+                        except (TypeError, ValueError):
+                            total = 0
+                        if total < 0:
+                            total = 0
+                        downloaded = 0
+                        with open(part, "wb") as f:
+                            for chunk in r.iter_content(chunk_size=1024 * 256):
+                                if not chunk:
+                                    continue
+                                f.write(chunk)
+                                downloaded += len(chunk)
+                                if progress_cb:
+                                    progress_cb(dest.name, downloaded, total)
+                    if total > 0 and downloaded != total:
+                        raise RuntimeError(
+                            f"Incomplete download for {dest.name}: "
+                            f"got {downloaded} of {total} bytes"
+                        )
+                    part.replace(dest)
+                except Exception:
+                    if part.exists():
+                        try:
+                            part.unlink()
+                        except OSError:
+                            pass
+                    raise
 
     def smart_turn_path(self) -> Path:
         """Return the local filesystem path for the Smart Turn v3.2 ONNX model."""
@@ -933,14 +965,18 @@ class VoiceEngine:
     def prewarm_models(self, whisper_model: str = "small.en", smart_turn: bool = False) -> None:
         """Background-prewarm Whisper STT, Kokoro TTS, and optionally Smart Turn v3.2."""
         model_key = (whisper_model or "small.en").strip() or "small.en"
+        kokoro_ready = self.is_kokoro_ready()
         with self._prewarm_lock:
             stt_needed = model_key not in self._prewarm_started
             if stt_needed:
                 self._prewarm_started.add(model_key)
+            tts_needed = kokoro_ready and "__kokoro__" not in self._prewarm_started
+            if tts_needed:
+                self._prewarm_started.add("__kokoro__")
             st_needed = bool(smart_turn) and "__smart_turn__" not in self._prewarm_started
             if st_needed:
                 self._prewarm_started.add("__smart_turn__")
-            if not stt_needed and not st_needed:
+            if not stt_needed and not tts_needed and not st_needed:
                 return
 
         def _worker() -> None:
@@ -955,23 +991,29 @@ class VoiceEngine:
                         time.perf_counter() - t0,
                     )
                 except Exception as exc:
+                    with self._prewarm_lock:
+                        self._prewarm_started.discard(model_key)
                     logger.warning("Failed to prewarm Whisper STT (%s): %s", model_key, exc)
 
-                if self.is_kokoro_ready():
-                    t1 = time.perf_counter()
-                    try:
-                        self.load_tts()
-                        logger.info("Prewarmed Kokoro TTS in %.2fs", time.perf_counter() - t1)
-                    except Exception as exc:
-                        logger.warning("Failed to prewarm Kokoro TTS: %s", exc)
+            if tts_needed:
+                t1 = time.perf_counter()
+                try:
+                    self.load_tts()
+                    logger.info("Prewarmed Kokoro TTS in %.2fs", time.perf_counter() - t1)
+                except Exception as exc:
+                    with self._prewarm_lock:
+                        self._prewarm_started.discard("__kokoro__")
+                    logger.warning("Failed to prewarm Kokoro TTS: %s", exc)
 
             if st_needed:
+                st_ok = True
                 if not self.is_smart_turn_ready():
                     t2 = time.perf_counter()
                     try:
                         self.download_smart_turn()
                         logger.info("Downloaded Smart Turn v3.2 in %.2fs", time.perf_counter() - t2)
                     except Exception as exc:
+                        st_ok = False
                         logger.warning("Failed to download Smart Turn v3.2: %s", exc)
 
                 if self.is_smart_turn_ready():
@@ -980,7 +1022,14 @@ class VoiceEngine:
                         self.load_smart_turn()
                         logger.info("Prewarmed Smart Turn v3.2 in %.2fs", time.perf_counter() - t3)
                     except Exception as exc:
+                        st_ok = False
                         logger.warning("Failed to prewarm Smart Turn v3.2: %s", exc)
+                else:
+                    st_ok = False
+
+                if not st_ok:
+                    with self._prewarm_lock:
+                        self._prewarm_started.discard("__smart_turn__")
 
         threading.Thread(
             target=_worker,
@@ -1017,13 +1066,16 @@ class VoiceEngine:
         try:
             stt = self.load_stt(model_size)
             language = "en" if model_size.endswith(".en") else None
-            segments, _info = stt.transcribe(
-                audio,
-                beam_size=1,
-                vad_filter=True,
-                language=language,
-            )
-            raw_text = " ".join(seg.text.strip() for seg in segments if seg.text and seg.text.strip()).strip()
+            with self._stt_infer_lock:
+                segments, _info = stt.transcribe(
+                    audio,
+                    beam_size=1,
+                    vad_filter=True,
+                    language=language,
+                )
+                raw_text = " ".join(
+                    seg.text.strip() for seg in segments if seg.text and seg.text.strip()
+                ).strip()
             text = filter_whisper_hallucination(raw_text, raw_rms, dur_sec)
             elapsed = time.perf_counter() - t0
             if raw_text and not text:
@@ -1072,13 +1124,17 @@ class VoiceEngine:
 
         self._rec_frames = []
         self._rec_active = True
+        last_muted_level_ts = [time.monotonic() - 0.065]
 
         def _callback(indata, frames, time_info, status) -> None:
             if not self._rec_active:
                 return
             if self._muted:
                 if on_level:
-                    on_level(0.0)
+                    now = time.monotonic()
+                    if (now - last_muted_level_ts[0]) >= 0.065:
+                        last_muted_level_ts[0] = now
+                        on_level(0.0)
                 return
             frame = indata[:, 0].copy()
             self._rec_frames.append(frame)
@@ -1262,6 +1318,33 @@ class VoiceEngine:
                 if notify_if_active and had_active_utterance:
                     _notify_cancelled()
 
+            def _dispatch_utterance(audio: Any) -> None:
+                if stop_evt.is_set() or on_utterance_audio is None:
+                    return
+                with self._busy_lock:
+                    self._busy_gen += 1
+                    dispatch_gen = self._busy_gen
+                    self._hf_busy = True
+
+                def _run_utterance() -> None:
+                    try:
+                        on_utterance_audio(audio)
+                    finally:
+                        with self._busy_lock:
+                            if self._busy_gen == dispatch_gen:
+                                self._hf_busy = False
+
+                try:
+                    threading.Thread(
+                        target=_run_utterance,
+                        daemon=True,
+                    ).start()
+                except Exception:
+                    with self._busy_lock:
+                        if self._busy_gen == dispatch_gen:
+                            self._hf_busy = False
+                    raise
+
             def _flush_utterance_on_mute() -> None:
                 nonlocal barge_fallback_sec, speech_frames, preroll, st_quick_checked, st_mid_checked
                 in_speech_now = bool(
@@ -1281,11 +1364,7 @@ class VoiceEngine:
                     speech_frames = []
                     if len(audio) >= int(sr * 0.25):
                         logger.info("Hands-Free mute_flush: dur=%.2fs", len(audio) / sr)
-                        threading.Thread(
-                            target=on_utterance_audio,
-                            args=(audio,),
-                            daemon=True,
-                        ).start()
+                        _dispatch_utterance(audio)
                     else:
                         _notify_cancelled()
                 elif in_speech_now:
@@ -1385,11 +1464,7 @@ class VoiceEngine:
                             preroll = []
                             if len(audio) >= int(sr * 0.25):
                                 logger.info("Hands-Free force_send: dur=%.2fs", len(audio) / sr)
-                                threading.Thread(
-                                    target=on_utterance_audio,
-                                    args=(audio,),
-                                    daemon=True,
-                                ).start()
+                                _dispatch_utterance(audio)
                             else:
                                 _notify_cancelled()
                         else:
@@ -1422,10 +1497,11 @@ class VoiceEngine:
 
                     if event == "speaking" and smart_turn_active:
                         cur_sil = silero.silence_sec if silero is not None else adaptive.silence_sec  # type: ignore[union-attr]
-                        if cur_sil == 0.0 or (silero is not None and prob >= thresh):
+                        cur_speech = silero.speech_sec if silero is not None else adaptive.speech_sec  # type: ignore[union-attr]
+                        if cur_sil == 0.0:
                             st_quick_checked = False
                             st_mid_checked = False
-                        elif speech_frames and sum(len(f) for f in speech_frames) >= int(sr * 0.35):
+                        elif speech_frames and cur_speech >= 0.35:
                             if not st_quick_checked and cur_sil >= min(0.38, sil_limit):
                                 st_quick_checked = True
                                 try:
@@ -1489,11 +1565,7 @@ class VoiceEngine:
                         peak = float(np.max(np.abs(audio))) if audio.size else 0.0
                         logger.info("speech_end (dur=%.2fs peak=%.5f %s)", dur, peak, metric_str)
                         if len(audio) >= int(sr * 0.28):
-                            threading.Thread(
-                                target=on_utterance_audio,
-                                args=(audio,),
-                                daemon=True,
-                            ).start()
+                            _dispatch_utterance(audio)
                         else:
                             _notify_cancelled()
                 except Exception:
@@ -1540,16 +1612,23 @@ class VoiceEngine:
     # Streaming Kokoro TTS + Interruptible Playback
     # ------------------------------------------------------------------
 
-    def _set_speaking(self, speaking: bool) -> None:
-        if self._is_speaking != speaking:
-            self._is_speaking = speaking
-            if speaking:
-                self._barge_arm_until = max(self._barge_arm_until, time.monotonic() + 0.35)
-            if self._speaking_cb:
-                try:
-                    self._speaking_cb(speaking)
-                except Exception:
-                    pass
+    def _set_speaking(self, speaking: bool, session_id: int | None = None) -> None:
+        cb: Callable[[bool], None] | None = None
+        with self._speech_lock:
+            if session_id is not None and (
+                session_id != self._speech_session_id or self._speech_stop.is_set()
+            ):
+                return
+            if self._is_speaking != speaking:
+                self._is_speaking = speaking
+                if speaking:
+                    self._barge_arm_until = max(self._barge_arm_until, time.monotonic() + 0.35)
+                cb = self._speaking_cb
+        if cb:
+            try:
+                cb(speaking)
+            except Exception:
+                pass
 
     def _drain_queue(self, q: queue.Queue) -> None:
         while True:
@@ -1570,9 +1649,12 @@ class VoiceEngine:
         """Start background TTS synthesis + interruptible audio playback workers."""
         self.stop_speaking()
         with self._speech_lock:
-            self._speech_stop.clear()
-            self._drain_queue(self._tts_queue)
-            self._drain_queue(self._audio_queue)
+            sess_stop = threading.Event()
+            tts_q: queue.Queue[str | None] = queue.Queue()
+            audio_q: queue.Queue[tuple[str, Any, int] | tuple[Any, int] | None] = queue.Queue()
+            self._speech_stop = sess_stop
+            self._tts_queue = tts_q
+            self._audio_queue = audio_q
             self._speech_session_id += 1
             sid = self._speech_session_id
             self._speech_session_active = True
@@ -1583,10 +1665,15 @@ class VoiceEngine:
             self._session_done_cb = on_session_done
             self._sentence_event_cb = on_sentence_event
 
-            self._tts_thread = threading.Thread(target=self._tts_worker, args=(sid,), daemon=True, name="kokoro-tts")
+            self._tts_thread = threading.Thread(
+                target=self._tts_worker,
+                args=(sid, tts_q, audio_q, sess_stop, voice, float(speed)),
+                daemon=True,
+                name="kokoro-tts",
+            )
             self._play_thread = threading.Thread(
                 target=self._play_worker,
-                args=(sid, on_sentence_event),
+                args=(sid, audio_q, sess_stop, output_device_index, on_sentence_event),
                 daemon=True,
                 name="kokoro-play",
             )
@@ -1594,15 +1681,19 @@ class VoiceEngine:
             self._play_thread.start()
 
     def enqueue_sentence(self, sentence: str) -> None:
-        if self._speech_stop.is_set():
-            return
+        with self._speech_lock:
+            if self._speech_stop.is_set() or not self._speech_session_active:
+                return
+            tts_q = self._tts_queue
         cleaned = (sentence or "").strip()
         if cleaned:
-            self._tts_queue.put(cleaned)
+            tts_q.put(cleaned)
 
     def finish_speech_session(self) -> None:
         """Signal no more sentences will be enqueued; workers drain and stop cleanly."""
-        self._tts_queue.put(None)
+        with self._speech_lock:
+            tts_q = self._tts_queue
+        tts_q.put(None)
 
     def stop_speaking(self) -> None:
         """Immediately halt TTS synthesis and cut speaker playback (<100 ms)."""
@@ -1610,12 +1701,17 @@ class VoiceEngine:
         with self._speech_lock:
             self._session_done_cb = None
             self._sentence_event_cb = None
-            self._speech_stop.set()
-            self._drain_queue(self._tts_queue)
-            self._drain_queue(self._audio_queue)
-            self._tts_queue.put(None)
-            self._audio_queue.put(None)
+            sess_stop = self._speech_stop
+            tts_q = self._tts_queue
+            audio_q = self._audio_queue
+            sess_stop.set()
+            self._drain_queue(tts_q)
+            self._drain_queue(audio_q)
+            tts_q.put(None)
+            audio_q.put(None)
             t_play = self._play_thread
+            self._tts_thread = None
+            self._play_thread = None
             self._speech_session_active = False
             self._cooldown_until = 0.0
             if self._is_speaking:
@@ -1629,37 +1725,47 @@ class VoiceEngine:
         if t_play and t_play.is_alive() and threading.current_thread() is not t_play:
             t_play.join(timeout=0.5)
 
-    def _tts_worker(self, session_id: int) -> None:
+    def _tts_worker(
+        self,
+        session_id: int,
+        tts_q: queue.Queue[str | None],
+        audio_q: queue.Queue[tuple[str, Any, int] | tuple[Any, int] | None],
+        sess_stop: threading.Event,
+        voice: str,
+        speed: float,
+    ) -> None:
         try:
-            while not self._speech_stop.is_set() and session_id == self._speech_session_id:
+            while not sess_stop.is_set() and session_id == self._speech_session_id:
                 try:
-                    sentence = self._tts_queue.get(timeout=0.2)
+                    sentence = tts_q.get(timeout=0.2)
                 except queue.Empty:
                     continue
-                if sentence is None or self._speech_stop.is_set() or session_id != self._speech_session_id:
+                if sentence is None or sess_stop.is_set() or session_id != self._speech_session_id:
                     break
                 try:
                     samples, sr = self.synthesize_sentence(
                         sentence,
-                        voice=self._speech_voice,
-                        speed=self._speech_speed,
+                        voice=voice,
+                        speed=speed,
                     )
                     if (
-                        not self._speech_stop.is_set()
+                        not sess_stop.is_set()
                         and session_id == self._speech_session_id
                         and samples is not None
                         and len(samples) > 0
                     ):
-                        self._audio_queue.put((sentence, samples, sr))
+                        audio_q.put((sentence, samples, sr))
                 except Exception:
                     continue
         finally:
-            if session_id == self._speech_session_id:
-                self._audio_queue.put(None)
+            audio_q.put(None)
 
     def _play_worker(
         self,
         session_id: int,
+        audio_q: queue.Queue[tuple[str, Any, int] | tuple[Any, int] | None],
+        sess_stop: threading.Event,
+        out_dev: int | None,
         sentence_event_cb: Callable[[str, str, float], None] | None = None,
     ) -> None:
         had_audio = False
@@ -1672,12 +1778,12 @@ class VoiceEngine:
                     pass
 
         try:
-            while not self._speech_stop.is_set() and session_id == self._speech_session_id:
+            while not sess_stop.is_set() and session_id == self._speech_session_id:
                 try:
-                    item = self._audio_queue.get(timeout=0.2)
+                    item = audio_q.get(timeout=0.2)
                 except queue.Empty:
                     continue
-                if item is None or self._speech_stop.is_set() or session_id != self._speech_session_id:
+                if item is None or sess_stop.is_set() or session_id != self._speech_session_id:
                     break
                 import numpy as np
                 import sounddevice as sd
@@ -1690,7 +1796,7 @@ class VoiceEngine:
 
                 audio = np.asarray(samples, dtype=np.float32).reshape(-1, 1)
                 had_audio = True
-                self._set_speaking(True)
+                self._set_speaking(True, session_id=session_id)
                 chunk_size = max(512, int(sr * 0.08))  # ~80 ms frames for crisp interrupt
                 total_samples = len(audio)
                 interrupted = False
@@ -1700,17 +1806,17 @@ class VoiceEngine:
                         samplerate=sr,
                         channels=1,
                         dtype="float32",
-                        device=self._speech_out_dev,
+                        device=out_dev,
                     ) as out:
                         _emit_sentence_event("start", sentence_text, 0.0)
                         for offset in range(0, total_samples, chunk_size):
-                            if self._speech_stop.is_set() or session_id != self._speech_session_id:
+                            if sess_stop.is_set() or session_id != self._speech_session_id:
                                 interrupted = True
                                 interrupt_offset = offset
                                 break
                             out.write(audio[offset : offset + chunk_size])
                         if not interrupted and (
-                            self._speech_stop.is_set() or session_id != self._speech_session_id
+                            sess_stop.is_set() or session_id != self._speech_session_id
                         ):
                             interrupted = True
                             interrupt_offset = total_samples
@@ -1727,13 +1833,13 @@ class VoiceEngine:
             speaking_cb: Callable[[bool], None] | None = None
             with self._speech_lock:
                 if session_id == self._speech_session_id:
-                    if had_audio and not self._speech_stop.is_set():
+                    if had_audio and not sess_stop.is_set():
                         self._cooldown_until = time.monotonic() + 0.30
                     self._speech_session_active = False
                     if self._is_speaking:
                         self._is_speaking = False
                         speaking_cb = self._speaking_cb
-                    if not self._speech_stop.is_set():
+                    if not sess_stop.is_set():
                         cb = self._session_done_cb
                     self._session_done_cb = None
                     self._sentence_event_cb = None

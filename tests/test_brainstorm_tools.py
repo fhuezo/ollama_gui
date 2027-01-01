@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import socket
+import stat
 import tempfile
 import threading
 import unittest
@@ -12,8 +13,16 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from ollama_gui.models.data_models import LocalModel
+from ollama_gui.services import brainstorm_store
+from ollama_gui.services.brainstorm_store import (
+    IMAGE_EXTS,
+    BrainstormStore,
+    build_context_from_project,
+    list_project_files,
+)
 from ollama_gui.services.brainstorm_tools import BrainstormToolRegistry
 from ollama_gui.services.context_offload import ScratchOffloader
+from ollama_gui.services.project_brain import ProjectBrain
 from ollama_gui.services.ollama_client import OllamaClient
 from ollama_gui.services.terminal_runner import CommandResult, normalize_permission_mode
 from ollama_gui.utils.hardware import GPUInfo
@@ -1391,6 +1400,188 @@ class TestV190OffloadingGuideAndSettingsTools(unittest.TestCase):
             self.assertFalse(denied.ok)
             self.assertEqual(denied.summary, "Denied by user (update_brainstorm_settings)")
             mock_save_deny.assert_not_called()
+
+
+class TestBrainSecurityBombGuardAndFilesExplorer(unittest.TestCase):
+    """Regression tests for Project Brain tool gating, image guards, and Files explorer images."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name) / "proj"
+        self.root.mkdir()
+        self.brain = ProjectBrain(str(self.root))
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_save_brain_artifact_requires_approval_under_request_review_and_tainted_sensitive(self) -> None:
+        approval_cb = MagicMock(return_value=False)
+        reg = BrainstormToolRegistry(
+            lambda: str(self.root),
+            permission_mode_getter=lambda: "request_review",
+            tool_approval_cb=approval_cb,
+            brain_getter=lambda: self.brain,
+        )
+        denied = reg.execute("save_brain_artifact", {"title": "Spec", "content": "body"})
+        self.assertFalse(denied.ok)
+        self.assertIn("Denied", denied.summary)
+        approval_cb.assert_called_once()
+
+        # Under turbo mode + web taint, save_brain_artifact is elevated to tainted_sensitive
+        approval_cb.reset_mock()
+        reg_turbo = BrainstormToolRegistry(
+            lambda: str(self.root),
+            permission_mode_getter=lambda: "turbo",
+            tool_approval_cb=approval_cb,
+            brain_getter=lambda: self.brain,
+            thread_id_getter=lambda: "thread_99",
+        )
+        reg_turbo.mark_web_tainted("web_search:test")
+        tainted_denied = reg_turbo.execute("save_brain_artifact", {"title": "Spec", "content": "body"})
+        self.assertFalse(tainted_denied.ok)
+        approval_cb.assert_called_once()
+        self.assertIn("web taint active", approval_cb.call_args.args[1])
+
+        # When approved, thread_id is persisted on the saved artifact
+        approval_cb.return_value = True
+        ok_res = reg_turbo.execute("save_brain_artifact", {"title": "Spec", "content": "body"})
+        self.assertTrue(ok_res.ok)
+        arts = self.brain.list_assets(kind="artifact", thread_id="thread_99")
+        self.assertEqual(len(arts), 1)
+
+    def test_save_brain_artifact_and_view_image_excluded_from_run_subagent(self) -> None:
+        for scope in ("workspace", "web"):
+            mock_client = MagicMock()
+            mock_client.chat.return_value = {"content": "done", "tool_calls": [], "aborted": False}
+            app = SimpleNamespace(model_manager=MagicMock(), client=mock_client)
+            reg = BrainstormToolRegistry(
+                lambda: str(self.root),
+                app=app,
+                active_model_getter=lambda: "qwen3:8b",
+                brain_getter=lambda: self.brain,
+            )
+            res = reg.execute(
+                "run_subagent",
+                {"role": "Auditor", "task": "Inspect", "scope": scope},
+            )
+            self.assertTrue(res.ok, msg=scope)
+            tool_names = {
+                t["function"]["name"]
+                for t in mock_client.chat.call_args.kwargs["tools"]
+            }
+            self.assertNotIn("save_brain_artifact", tool_names, msg=scope)
+            self.assertNotIn("view_image", tool_names, msg=scope)
+
+    def test_view_image_rejects_oversized_bytes_and_pixels(self) -> None:
+        from PIL import Image
+
+        img_path = self.root / "sample.png"
+        Image.new("RGB", (40, 40), (10, 20, 30)).save(img_path, format="PNG")
+        reg = BrainstormToolRegistry(lambda: str(self.root), brain_getter=lambda: self.brain)
+
+        # > 25 MB rejected before opening
+        target_resolved = img_path.resolve()
+        big_stat = MagicMock()
+        big_stat.st_mode = stat.S_IFREG | 0o644
+        big_stat.st_size = 26 * 1024 * 1024
+        real_stat = Path.stat
+
+        def _fake_stat(p: Path, *args, **kwargs):
+            if p == target_resolved:
+                return big_stat
+            return real_stat(p, *args, **kwargs)
+
+        with patch.object(Path, "stat", _fake_stat):
+            res_bytes = reg.execute("view_image", {"target": "sample.png"})
+        self.assertFalse(res_bytes.ok)
+        self.assertIn("25 MB", res_bytes.output)
+
+        # > 40 MP rejected before copy/decode
+        fake_im = MagicMock()
+        fake_im.size = (8000, 6000)
+        fake_ctx = MagicMock()
+        fake_ctx.__enter__.return_value = fake_im
+        fake_ctx.__exit__.return_value = False
+        with patch("PIL.Image.open", return_value=fake_ctx):
+            res_px = reg.execute("view_image", {"target": "sample.png"})
+        self.assertFalse(res_px.ok)
+        self.assertIn("40,000,000", res_px.output)
+        fake_im.copy.assert_not_called()
+
+    def test_read_brain_asset_exempt_from_offload_and_truncates_single_long_line(self) -> None:
+        scratch_dir = Path(self._tmp.name) / "scratch"
+        offloader = ScratchOffloader(base_dir=scratch_dir, threshold_chars=120, preview_chars=60)
+        reg = BrainstormToolRegistry(
+            lambda: str(self.root),
+            scratch_offloader=offloader,
+            brain_getter=lambda: self.brain,
+        )
+        long_json = '{"data":"' + ("x" * 15000) + '"}'
+        asset = self.brain.save_file_content("minified.json", long_json)
+
+        res = reg.execute("read_brain_asset", {"asset_id": asset.id, "start_line": 1, "end_line": 50})
+        self.assertTrue(res.ok)
+        self.assertNotIn("[offloaded:", res.summary)
+        self.assertFalse(scratch_dir.exists())
+        self.assertIn("1: {\"data\":\"", res.output)
+        self.assertIn("[line truncated]", res.output)
+        self.assertIn("[Output capped at 12000 chars", res.output)
+        self.assertLessEqual(len(res.output), 12000)
+
+    def test_list_project_files_includes_images_and_context_emits_view_image_stub(self) -> None:
+        self.assertEqual(
+            IMAGE_EXTS,
+            frozenset({".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"}),
+        )
+        self.assertIs(brainstorm_store._IMAGE_EXTS, IMAGE_EXTS)
+
+        (self.root / "code.py").write_text("print('hi')\n", encoding="utf-8")
+        (self.root / "assets").mkdir()
+        for fname in ("icon.png", "photo.jpg", "banner.webp"):
+            (self.root / "assets" / fname).write_bytes(b"\x89PNG\r\n\x1a\n\x00\x00")
+        (self.root / "app.exe").write_bytes(b"MZ\x00")
+
+        files = list_project_files(str(self.root))
+        self.assertIn("code.py", files)
+        self.assertIn("assets/icon.png", files)
+        self.assertIn("assets/photo.jpg", files)
+        self.assertIn("assets/banner.webp", files)
+        self.assertNotIn("app.exe", files)
+
+        ctx_md, included = build_context_from_project(
+            str(self.root),
+            pinned_files=["code.py", "assets/icon.png"],
+            max_chars=4000,
+        )
+        self.assertIn("assets/icon.png", included)
+        self.assertIn('[Image file: assets/icon.png (', ctx_md)
+        self.assertIn('use view_image("assets/icon.png") to inspect visually]', ctx_md)
+        self.assertNotIn("\x89PNG", ctx_md)
+
+    def test_update_thread_auto_title_prefers_display_text(self) -> None:
+        store = BrainstormStore(store_file=Path(self._tmp.name) / "threads.json")
+        t = store.create_thread(project_path=str(self.root))
+        updated = store.update_thread(
+            t.id,
+            messages=[
+                {
+                    "role": "user",
+                    "display_text": "Refactor the auth middleware",
+                    "content": "[Project Brain saved references]\n- [id=img_1] mock.png\n\nRefactor the auth middleware",
+                }
+            ],
+        )
+        self.assertIsNotNone(updated)
+        assert updated is not None
+        self.assertEqual(updated.title, "Refactor the auth middleware")
+
+        t2 = store.create_thread(project_path=str(self.root))
+        updated2 = store.update_thread(
+            t2.id,
+            messages=[{"role": "user", "content": "Fallback plain prompt"}],
+        )
+        assert updated2 is not None
+        self.assertEqual(updated2.title, "Fallback plain prompt")
 
 
 if __name__ == "__main__":

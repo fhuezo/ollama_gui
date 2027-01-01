@@ -110,15 +110,36 @@ def _get_mel_and_window() -> tuple[Any, Any]:
         return (_MEL_FILTERBANK, _HANN_WINDOW)
 
 
+def _prepare_mono_audio(audio: Any) -> Any:
+    """Convert audio-like input to a finite 1-D float32 mono waveform."""
+    import numpy as np
+
+    arr = np.asarray(audio, dtype=np.float32)
+    if arr.size > 0:
+        arr = np.nan_to_num(arr, nan=0.0, posinf=0.0, neginf=0.0)
+    if arr.ndim == 2:
+        if 0 < arr.shape[1] <= 8:
+            arr = arr.mean(axis=-1, dtype=np.float32)
+        elif 0 < arr.shape[0] <= 8:
+            arr = arr.mean(axis=0, dtype=np.float32)
+        else:
+            arr = arr.reshape(-1)
+    else:
+        arr = arr.reshape(-1)
+    if arr.size > 0:
+        arr = np.nan_to_num(arr, nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32, copy=False)
+    return arr
+
+
 def truncate_audio_to_last_n_seconds(
     audio: Any,
     n_seconds: int = SMART_TURN_CHUNK_SECONDS,
     sample_rate: int = SMART_TURN_SAMPLE_RATE,
 ) -> Any:
-    """Return a 1-D float32 waveform truncated or left-zero-padded to ``n_seconds``."""
+    """Return a finite 1-D float32 waveform truncated or left-zero-padded to ``n_seconds``."""
     import numpy as np
 
-    samples = np.asarray(audio, dtype=np.float32).reshape(-1)
+    samples = _prepare_mono_audio(audio)
     max_samples = max(0, int(n_seconds) * int(sample_rate))
     if max_samples == 0:
         return np.zeros(0, dtype=np.float32)
@@ -145,8 +166,8 @@ def compute_whisper_log_mel_features(
     )
 
     if do_normalize and waveform.size > 0:
-        mean = float(np.mean(waveform))
-        var = float(np.var(waveform))
+        mean = float(np.mean(waveform, dtype=np.float64))
+        var = float(np.var(waveform, dtype=np.float64))
         waveform = ((waveform - mean) / np.sqrt(var + 1e-7)).astype(np.float32, copy=False)
 
     mel_filters, window = _get_mel_and_window()
@@ -209,7 +230,13 @@ class SmartTurnDetector:
             try:
                 with requests.get(SMART_TURN_MODEL_URL, stream=True, timeout=(10, 60)) as resp:
                     resp.raise_for_status()
-                    total = int(resp.headers.get("Content-Length", 0) or 0)
+                    raw_len = resp.headers.get("Content-Length")
+                    try:
+                        total = int(raw_len) if raw_len is not None else 0
+                    except (TypeError, ValueError):
+                        total = 0
+                    if total < 0:
+                        total = 0
                     downloaded = 0
                     with open(part, "wb") as f:
                         for chunk in resp.iter_content(chunk_size=1024 * 256):
@@ -219,6 +246,11 @@ class SmartTurnDetector:
                             downloaded += len(chunk)
                             if progress_cb:
                                 progress_cb(self.model_path.name, downloaded, total)
+                if total > 0 and downloaded != total:
+                    raise RuntimeError(
+                        f"Incomplete download for {self.model_path.name}: "
+                        f"got {downloaded} of {total} bytes"
+                    )
                 part.replace(self.model_path)
             except Exception:
                 if part.exists():
@@ -262,14 +294,11 @@ class SmartTurnDetector:
         import numpy as np
 
         session = self.ensure_session()
-        truncated = truncate_audio_to_last_n_seconds(
-            audio_16k,
-            n_seconds=SMART_TURN_CHUNK_SECONDS,
-            sample_rate=SMART_TURN_SAMPLE_RATE,
-        )
-        mel = compute_whisper_log_mel_features(truncated)
+        mel = compute_whisper_log_mel_features(audio_16k)
         features = np.expand_dims(mel, axis=0).astype(np.float32, copy=False)
         with self._lock:
             outputs = session.run(None, {"input_features": features})
         prob = float(np.asarray(outputs[0]).reshape(-1)[0])
+        if not np.isfinite(prob):
+            prob = 0.0
         return (prob >= float(threshold), prob)

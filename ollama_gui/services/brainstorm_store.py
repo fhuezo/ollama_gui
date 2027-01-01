@@ -33,8 +33,11 @@ _IGNORED_DIRS = {
     "obj",
 }
 
+IMAGE_EXTS = frozenset({".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"})
+_IMAGE_EXTS = IMAGE_EXTS
+
 _BINARY_EXTS = {
-    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".ico", ".svg", ".psd",
+    ".ico", ".svg", ".psd",
     ".exe", ".dll", ".so", ".dylib", ".pyd", ".pyc", ".pyo", ".o", ".a", ".lib",
     ".gguf", ".onnx", ".bin", ".safetensors", ".ckpt", ".pt", ".pth", ".qvp",
     ".wav", ".mp3", ".ogg", ".flac", ".m4a", ".mp4", ".webm", ".mov", ".avi",
@@ -326,6 +329,13 @@ def build_context_from_project(
         try:
             if not p.exists() or not p.is_file():
                 continue
+            if p.suffix.lower() in IMAGE_EXTS:
+                size_kb = p.stat().st_size / 1024.0
+                _append(
+                    label,
+                    f'[Image file: {label} ({size_kb:.1f} KB) — use view_image("{label}") to inspect visually]',
+                )
+                continue
             text = p.read_text(encoding="utf-8", errors="ignore")
             _append(label, text)
         except OSError:
@@ -474,7 +484,11 @@ class BrainstormStore:
                     touch_updated = True
             if "messages" in fields and target.title == "New Brainstorm":
                 first_user = next(
-                    (str(m.get("content", "")) for m in target.messages if m.get("role") == "user" and m.get("content")),
+                    (
+                        str(m.get("display_text") or m.get("content") or "")
+                        for m in target.messages
+                        if m.get("role") == "user" and (m.get("display_text") or m.get("content"))
+                    ),
                     "",
                 )
                 if first_user:

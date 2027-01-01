@@ -4,8 +4,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
+import stat
 import tempfile
 import unittest
+from unittest.mock import MagicMock, patch
 
 import customtkinter as ctk
 from PIL import Image
@@ -114,9 +116,32 @@ class TestBrainDrawer(unittest.TestCase):
                     [
                         "🖼 helmet_ref.png",
                         "📄 spec.md",
-                        "📝 Design Note (art111)",
-                        "📝 Design Note (art222)",
+                        "📝 Design Note (111aaa)",
+                        "📝 Design Note (222bbb)",
                     ],
+                )
+
+                # Realistic timestamped IDs share the same prefix, so [-6:] disambiguates cleanly
+                drawer.set_brain_assets(
+                    [
+                        {
+                            "id": "img_20270101_120000_a1b2c3",
+                            "kind": "image",
+                            "name": "shot.png",
+                            "abs_path": str(img_path),
+                        },
+                        {
+                            "id": "img_20270101_120000_d4e5f6",
+                            "kind": "image",
+                            "name": "shot.png",
+                            "abs_path": str(img_path),
+                        },
+                    ]
+                )
+                root.update()
+                self.assertEqual(
+                    drawer._brain_menu.cget("values"),
+                    ["🖼 shot.png (a1b2c3)", "🖼 shot.png (d4e5f6)"],
                 )
         finally:
             root.destroy()
@@ -319,6 +344,70 @@ class TestBrainDrawer(unittest.TestCase):
                 self.assertEqual(drawer._brain_copy_btn.cget("state"), "disabled")
                 self.assertEqual(drawer._brain_remove_btn.cget("state"), "disabled")
                 self.assertIn("No assets stored in .ollama_brain/", drawer._brain_image_lbl.cget("text"))
+        finally:
+            root.destroy()
+
+    def test_destroy_cancels_pending_after_callback_and_clears_image_ref(self) -> None:
+        root = self._make_root()
+        try:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                tmp = Path(tmpdir)
+                img_path = tmp / "thumb.png"
+                Image.new("RGB", (60, 60), "blue").save(img_path)
+
+                drawer = ArtifactDrawer(root)
+                drawer.set_brain_assets(
+                    [{"id": "img_1", "kind": "image", "name": "thumb.png", "abs_path": str(img_path)}]
+                )
+                root.update()
+                drawer._copy_brain_path()
+                self.assertIsNotNone(drawer._brain_copy_after_id)
+                self.assertIsNotNone(drawer._brain_preview_ctk_img)
+
+                with patch.object(drawer, "after_cancel", wraps=drawer.after_cancel) as mock_cancel:
+                    drawer.destroy()
+                    mock_cancel.assert_called_once()
+                self.assertIsNone(drawer._brain_copy_after_id)
+                self.assertIsNone(drawer._brain_preview_ctk_img)
+        finally:
+            root.destroy()
+
+    def test_oversized_image_rejected_gracefully_in_preview(self) -> None:
+        root = self._make_root()
+        try:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                tmp = Path(tmpdir)
+                img_path = tmp / "huge.png"
+                Image.new("RGB", (32, 32), "red").save(img_path)
+
+                drawer = ArtifactDrawer(root)
+
+                # 1. File size > 25 MB
+                fake_stat = MagicMock()
+                fake_stat.st_mode = stat.S_IFREG | 0o644
+                fake_stat.st_size = 26 * 1024 * 1024
+                with patch.object(Path, "stat", return_value=fake_stat):
+                    drawer.set_brain_assets(
+                        [{"id": "img_big_bytes", "kind": "image", "name": "huge.png", "abs_path": str(img_path)}]
+                    )
+                    root.update()
+                self.assertIsNone(drawer._brain_preview_ctk_img)
+                self.assertIn("25 MB", drawer._brain_image_lbl.cget("text"))
+
+                # 2. Pixel dimensions > 40 MP
+                fake_im = MagicMock()
+                fake_im.size = (8000, 6000)
+                fake_ctx = MagicMock()
+                fake_ctx.__enter__.return_value = fake_im
+                fake_ctx.__exit__.return_value = False
+                with patch("ollama_gui.views.components.artifact_drawer.Image.open", return_value=fake_ctx):
+                    drawer.set_brain_assets(
+                        [{"id": "img_big_px", "kind": "image", "name": "huge.png", "abs_path": str(img_path)}]
+                    )
+                    root.update()
+                self.assertIsNone(drawer._brain_preview_ctk_img)
+                self.assertIn("40 MP", drawer._brain_image_lbl.cget("text"))
+                fake_im.copy.assert_not_called()
         finally:
             root.destroy()
 

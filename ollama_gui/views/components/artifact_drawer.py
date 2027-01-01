@@ -657,7 +657,7 @@ class ArtifactDrawer(ctk.CTkFrame):
         for idx, (asset, base) in enumerate(zip(self._brain_filtered, base_labels)):
             label = base
             if counts[base] > 1:
-                suffix = (asset.get("id") or "")[:6] or str(idx + 1)
+                suffix = (asset.get("id") or "")[-6:] or str(idx + 1)
                 label = f"{base} ({suffix})"
             if label in self._brain_label_map:
                 label = f"{label} #{idx + 1}"
@@ -729,8 +729,30 @@ class ArtifactDrawer(ctk.CTkFrame):
                     f"Image file not found:\n{abs_path or asset['name']}"
                 )
                 return
+            max_file_bytes = 25 * 1024 * 1024
+            max_pixels = 40_000_000
+            try:
+                file_size = file_path.stat().st_size
+            except OSError as exc:
+                self._clear_brain_image_label(f"Unable to preview image:\n{exc}")
+                return
+            if file_size > max_file_bytes:
+                self._clear_brain_image_label(
+                    f"Image too large to preview ({format_bytes(file_size)} > 25 MB limit)."
+                )
+                return
             try:
                 with Image.open(file_path) as opened:
+                    w, h = opened.size
+                    if w <= 0 or h <= 0 or (w * h) > max_pixels:
+                        self._clear_brain_image_label(
+                            f"Image dimensions too large to preview ({w}×{h} > 40 MP limit)."
+                        )
+                        return
+                    try:
+                        opened.draft("RGB", (260, 220))
+                    except Exception:
+                        pass
                     thumb = opened.copy()
                 if thumb.mode not in ("RGB", "RGBA"):
                     thumb = thumb.convert("RGBA")
@@ -795,6 +817,16 @@ class ArtifactDrawer(ctk.CTkFrame):
         asset = self._get_selected_brain_asset()
         if asset is not None:
             self._on_delete_brain_asset(asset["id"])
+
+    def destroy(self) -> None:
+        if self._brain_copy_after_id is not None:
+            try:
+                self.after_cancel(self._brain_copy_after_id)
+            except Exception:
+                pass
+            self._brain_copy_after_id = None
+        self._brain_preview_ctk_img = None
+        super().destroy()
 
     # ------------------------------------------------------------------
     # Public API & Callbacks

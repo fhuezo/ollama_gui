@@ -10,6 +10,7 @@ from typing import Any
 
 _SCRATCH_ID_RE = re.compile(r"[a-zA-Z0-9_-]+")
 _SCRATCH_LINE_RE = re.compile(r"^.*scratch_id=[a-zA-Z0-9_-]+.*$", re.MULTILINE)
+_TOOL_IMAGE_PREFIX = "[Visual inspection image(s) loaded by tool:"
 _MAX_READ_LINES = 250
 _MAX_READ_CHARS = 8000
 
@@ -191,19 +192,48 @@ class ScratchOffloader:
         messages: list[dict[str, Any]],
         keep_recent_tool_msgs: int = 3,
         max_old_chars: int = 600,
+        keep_recent_tool_images: int = 2,
     ) -> list[dict[str, Any]]:
-        """Return a new message list with older oversized tool outputs compacted."""
+        """Return a new message list with older oversized tool outputs and older tool images compacted."""
         tool_indices = [
             idx for idx, msg in enumerate(messages) if msg.get("role") == "tool"
         ]
         keep_n = max(0, int(keep_recent_tool_msgs))
         recent_indices = set(tool_indices[-keep_n:]) if keep_n > 0 else set()
+
+        tool_image_indices = [
+            idx
+            for idx, msg in enumerate(messages)
+            if msg.get("role") == "user"
+            and isinstance(msg.get("content"), str)
+            and msg["content"].startswith(_TOOL_IMAGE_PREFIX)
+            and msg.get("images")
+        ]
+        keep_img_n = max(0, int(keep_recent_tool_images))
+        recent_image_indices = (
+            set(tool_image_indices[-keep_img_n:]) if keep_img_n > 0 else set()
+        )
+        tool_image_index_set = set(tool_image_indices)
+
         limit = max(0, int(max_old_chars))
         snippet_limit = min(400, limit)
         footer = "\n[Earlier tool output compacted; re-run or use read_scratch if needed.]"
 
         pruned: list[dict[str, Any]] = []
         for idx, msg in enumerate(messages):
+            if idx in tool_image_index_set:
+                if idx in recent_image_indices:
+                    pruned.append(msg)
+                else:
+                    updated = dict(msg)
+                    updated.pop("images", None)
+                    updated["content"] = (
+                        "[Visual inspection image(s) pruned from older step to save context "
+                        "— call view_image again if needed]"
+                    )
+                    pruned.append(updated)
+                continue
+
             if idx in recent_indices or msg.get("role") != "tool":
                 pruned.append(msg)
                 continue

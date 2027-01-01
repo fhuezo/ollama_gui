@@ -44,6 +44,7 @@ from ollama_gui.services.brainstorm_memory import (
     should_compact_thread,
 )
 from ollama_gui.services.brainstorm_store import (
+    IMAGE_EXTS,
     BrainstormStore,
     BrainstormThread,
     ProjectEntry,
@@ -101,15 +102,18 @@ if TYPE_CHECKING:
 
 _INTERRUPTED_MARKER = "[Interrupted aloud here — remaining response was not heard by the user.]"
 
-_IMAGE_EXTENSIONS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif"})
+_IMAGE_EXTENSIONS = IMAGE_EXTS
 _MAX_ATTACHED_FILE_CHARS = 60_000
 _MAX_ATTACHED_RAW_BYTES = 5 * 1024 * 1024
+_MAX_ATTACHED_IMAGE_BYTES = 25 * 1024 * 1024
+_MAX_ATTACHED_IMAGE_PIXELS = 40_000_000
+_MAX_IMAGE_DIM = 1280
 
 
 def _encode_pil_image(img: Any) -> str:
     """Resize image (max 1280px), normalize mode safely, and return PNG base64."""
     work = img.copy()
-    work.thumbnail((1280, 1280))
+    work.thumbnail((_MAX_IMAGE_DIM, _MAX_IMAGE_DIM))
     if work.mode not in ("RGB", "RGBA"):
         has_alpha = "A" in work.mode or "transparency" in getattr(work, "info", {})
         work = work.convert("RGBA" if has_alpha else "RGB")
@@ -121,8 +125,28 @@ def _encode_pil_image(img: Any) -> str:
 def _extract_docx_text(file_path: Path) -> str:
     """Extract plain paragraph text from a .docx archive's word/document.xml."""
     try:
+        file_size = file_path.stat().st_size
+    except OSError as exc:
+        raise ValueError(f"'{file_path.name}' is not a valid DOCX document.") from exc
+    if file_size > _MAX_ATTACHED_RAW_BYTES:
+        raise ValueError(
+            f"'{file_path.name}' exceeds the {_MAX_ATTACHED_RAW_BYTES // (1024 * 1024)} MB attachment limit."
+        )
+    try:
         with zipfile.ZipFile(file_path, "r") as zf:
-            xml_bytes = zf.read("word/document.xml")
+            info = zf.getinfo("word/document.xml")
+            if info.file_size > _MAX_ATTACHED_RAW_BYTES:
+                raise ValueError(
+                    f"'{file_path.name}' uncompressed XML exceeds the "
+                    f"{_MAX_ATTACHED_RAW_BYTES // (1024 * 1024)} MB limit."
+                )
+            with zf.open(info, "r") as doc_stream:
+                xml_bytes = doc_stream.read(_MAX_ATTACHED_RAW_BYTES + 1)
+            if len(xml_bytes) > _MAX_ATTACHED_RAW_BYTES:
+                raise ValueError(
+                    f"'{file_path.name}' uncompressed XML exceeds the "
+                    f"{_MAX_ATTACHED_RAW_BYTES // (1024 * 1024)} MB limit."
+                )
     except (zipfile.BadZipFile, KeyError, OSError) as exc:
         raise ValueError(f"'{file_path.name}' is not a valid DOCX document.") from exc
 
@@ -151,9 +175,23 @@ def load_attachment_file(file_path: str | Path, max_chars: int = _MAX_ATTACHED_F
 
     ext = p.suffix.lower()
     if ext in _IMAGE_EXTENSIONS:
+        size = p.stat().st_size
+        if size > _MAX_ATTACHED_IMAGE_BYTES:
+            raise ValueError(
+                f"'{p.name}' exceeds the {_MAX_ATTACHED_IMAGE_BYTES // (1024 * 1024)} MB image limit."
+            )
         from PIL import Image
 
         with Image.open(p) as im:
+            w, h = im.size
+            if (w * h) > _MAX_ATTACHED_IMAGE_PIXELS:
+                raise ValueError(
+                    f"'{p.name}' ({w}x{h}) exceeds the {_MAX_ATTACHED_IMAGE_PIXELS // 1_000_000} MP image limit."
+                )
+            try:
+                im.draft("RGB", (_MAX_IMAGE_DIM, _MAX_IMAGE_DIM))
+            except Exception:
+                pass
             b64 = _encode_pil_image(im)
         return {"kind": "image", "name": p.name, "path": str(p), "b64": b64}
 
@@ -257,6 +295,30 @@ def format_tool_log_line(t_name: str, t_args: dict[str, Any] | None, summary: st
     if preview:
         return f'🔧 {t_name}("{preview}") → {summary}\n'
     return f"🔧 {t_name} → {summary}\n"
+
+
+def _merge_step_followup_user_message(
+    tool_images: list[str],
+    tool_image_notes: list[str],
+    guard_msg: str | None,
+) -> dict[str, Any] | None:
+    """Build one follow-up user message merging tool images and any LoopGuard hint."""
+    parts: list[str] = []
+    if tool_images:
+        parts.append(
+            "[Visual inspection image(s) loaded by tool: "
+            f"{', '.join(tool_image_notes)}]"
+        )
+    elif tool_image_notes:
+        parts.extend(tool_image_notes)
+    if guard_msg:
+        parts.append(f"[System note: {guard_msg}]")
+    if not parts:
+        return None
+    msg: dict[str, Any] = {"role": "user", "content": "\n\n".join(parts)}
+    if tool_images:
+        msg["images"] = list(tool_images)
+    return msg
 
 
 _EFFORT_LABEL_MAP: dict[str, str] = {
@@ -367,9 +429,10 @@ class _FilePreviewDialog(ctk.CTkToplevel):
 
         hdr = ctk.CTkFrame(self, fg_color="transparent")
         hdr.pack(fill="x", padx=16, pady=(14, 8))
+        is_img = file_path.suffix.lower() in IMAGE_EXTS
         ctk.CTkLabel(
             hdr,
-            text=f"📄 {title}",
+            text=f"{'🖼' if is_img else '📄'} {title}",
             font=ctk.CTkFont(size=14, weight="bold"),
             text_color=theme.TEXT,
             anchor="w",
@@ -385,6 +448,67 @@ class _FilePreviewDialog(ctk.CTkToplevel):
             text_color=theme.TEXT,
             command=self.destroy,
         ).pack(side="right")
+
+        self._preview_img = None
+        if is_img:
+            img_frame = ctk.CTkFrame(
+                self,
+                fg_color=theme.CARD_BG,
+                border_color=theme.BORDER,
+                border_width=1,
+                corner_radius=8,
+            )
+            img_frame.pack(fill="both", expand=True, padx=16, pady=(0, 14))
+            try:
+                if file_path.stat().st_size > _MAX_ATTACHED_IMAGE_BYTES:
+                    raise ValueError("Image exceeds 25 MB preview limit.")
+                from PIL import Image
+
+                with Image.open(file_path) as im:
+                    w, h = im.size
+                    if (w * h) > _MAX_ATTACHED_IMAGE_PIXELS:
+                        raise ValueError("Image exceeds 40 MP preview limit.")
+                    try:
+                        im.draft("RGB", (680, 460))
+                    except Exception:
+                        pass
+                    work = im.copy()
+                    work.thumbnail((680, 460))
+                    if work.mode not in ("RGB", "RGBA"):
+                        work = work.convert("RGBA" if "A" in work.mode else "RGB")
+                    self._preview_img = ctk.CTkImage(
+                        light_image=work, dark_image=work, size=work.size
+                    )
+                ctk.CTkLabel(
+                    img_frame,
+                    text="",
+                    image=self._preview_img,
+                ).pack(expand=True, pady=(12, 4))
+                ctk.CTkLabel(
+                    img_frame,
+                    text=f"{w} × {h} px",
+                    font=ctk.CTkFont(size=11),
+                    text_color=theme.TEXT_DIM,
+                ).pack(pady=(0, 10))
+                theme.center_window(self, master, 760, 560)
+                return
+            except Exception as exc:
+                img_frame.destroy()
+                err_note = f"Could not preview image: {exc}"
+                box = ctk.CTkTextbox(
+                    self,
+                    fg_color=theme.CARD_BG,
+                    border_color=theme.BORDER,
+                    border_width=1,
+                    corner_radius=8,
+                    text_color=theme.TEXT,
+                    font=ctk.CTkFont(family="Consolas", size=12),
+                )
+                box.pack(fill="both", expand=True, padx=16, pady=(0, 14))
+                box.insert("1.0", err_note)
+                box.configure(state="disabled")
+                theme.center_window(self, master, 760, 560)
+                return
 
         box = ctk.CTkTextbox(
             self,
@@ -529,11 +653,18 @@ class BrainstormView(ctk.CTkFrame):
         self._planner_values: list[str] = ["Same as Active"]
         self._effort_values: list[str] = list(self.EFFORT_VALUES)
         self._model_thinking_cache: dict[str, tuple[list[str], Any]] = {}
+        self._model_capabilities_cache: dict[str, list[str]] = {}
         self._active_model_thinking_levels: list[str] = []
         self._active_model_default_think: Any = None
 
         self._generating = False
         self._transcribing = False
+        self._transcribe_lock = threading.Lock()
+        self._voice_session_gen: int = 0
+        self._interrupt_lock = threading.Lock()
+        self._pending_interrupt_info: tuple[int, str, float] | None = None
+        self._sync_suppress_interrupt_id: int = 0
+        self._files_refresh_queued: bool = False
         self._downloading_models = False
         self._stop_event = threading.Event()
         self._first_token_at: float | None = None
@@ -646,6 +777,7 @@ class BrainstormView(ctk.CTkFrame):
             on_tasks_updated=lambda items: self._post_ui(lambda it=list(items): self._update_task_strip(it)),
             brain_getter=self._get_project_brain,
             on_brain_updated=lambda: self._post_ui(self._refresh_brain_drawer),
+            thread_id_getter=lambda: (self._active_thread.id if self._active_thread else ""),
         )
 
         self._deps_ok, self._missing_deps = self._voice.check_dependencies()
@@ -1740,7 +1872,7 @@ class BrainstormView(ctk.CTkFrame):
         try:
             if not drawer.winfo_exists():
                 return
-            assets = self._get_project_brain().list_assets(limit=50)
+            assets = self._get_project_brain().list_assets(limit=200)
             drawer.set_brain_assets(assets)
         except Exception:
             pass
@@ -1749,6 +1881,8 @@ class BrainstormView(ctk.CTkFrame):
         try:
             brain = self._get_project_brain()
             brain.base_dir.mkdir(parents=True, exist_ok=True)
+            if not brain.base_dir.is_dir():
+                return
             target = str(brain.base_dir)
             if sys.platform == "win32":
                 os.startfile(target)  # type: ignore[attr-defined]
@@ -1772,6 +1906,15 @@ class BrainstormView(ctk.CTkFrame):
         else:
             self._project_files = []
         self._refresh_brain_drawer()
+
+    def _flush_project_files_refresh(self) -> None:
+        self._files_refresh_queued = False
+        if not self.winfo_exists():
+            return
+        self._refresh_project_files()
+        self._rebuild_context()
+        if getattr(self, "_nav_tab", "") == "Files":
+            self._render_nav_content()
 
     def _render_nav_content(self) -> None:
         for w in self._nav_toolbar.winfo_children():
@@ -2140,10 +2283,16 @@ class BrainstormView(ctk.CTkFrame):
         row.pack(fill="x", padx=4, pady=1)
         row.pack_propagate(False)
 
+        is_image = (
+            Path(display_label).suffix.lower() in IMAGE_EXTS
+            or full_path.suffix.lower() in IMAGE_EXTS
+        )
+        cb_label = f"🖼 {display_label}" if is_image else display_label
+
         var = ctk.BooleanVar(value=is_checked)
         cb = ctk.CTkCheckBox(
             row,
-            text=truncate(display_label, 25),
+            text=truncate(cb_label, 25),
             variable=var,
             checkbox_width=15,
             checkbox_height=15,
@@ -2260,6 +2409,7 @@ class BrainstormView(ctk.CTkFrame):
         self._open_in_explorer(self._active_project_path)
 
     def _select_project(self, path: str) -> None:
+        self._voice_session_gen += 1
         self._interrupt_all()
         self._plan_state = None
         if hasattr(self, "_artifact_drawer"):
@@ -2276,12 +2426,12 @@ class BrainstormView(ctk.CTkFrame):
             )
         config.save({"brainstorm_active_thread_id": self._active_thread.id})
         self._refresh_project_files()
-        self._refresh_brain_drawer()
         self._rebuild_context()
         self._render_active_thread()
         self._render_nav_content()
 
     def _create_new_thread(self, project_path: str) -> None:
+        self._voice_session_gen += 1
         self._interrupt_all()
         self._plan_state = None
         if hasattr(self, "_artifact_drawer"):
@@ -2303,6 +2453,7 @@ class BrainstormView(ctk.CTkFrame):
         t = self._store.get_thread(thread_id)
         if not t:
             return
+        self._voice_session_gen += 1
         self._interrupt_all()
         self._plan_state = None
         self._clear_task_checklist()
@@ -2318,7 +2469,6 @@ class BrainstormView(ctk.CTkFrame):
             self._model_var.set(self._model_to_display[t.model])
             self._active_model_name = t.model
         self._refresh_project_files()
-        self._refresh_brain_drawer()
         self._rebuild_context()
         self._render_active_thread()
         self._render_nav_content()
@@ -2618,6 +2768,26 @@ class BrainstormView(ctk.CTkFrame):
             if role == "user":
                 self._append_speaker_header("You", "user", ts_arg)
                 attached = m.get("attached_files")
+                att_assets = m.get("attached_assets")
+                if isinstance(att_assets, list) and att_assets:
+                    img_assets = [a for a in att_assets if isinstance(a, dict) and a.get("kind") == "image"]
+                    other_assets = [a for a in att_assets if isinstance(a, dict) and a.get("kind") != "image"]
+                    if img_assets:
+                        if len(img_assets) == 1:
+                            a0 = img_assets[0]
+                            lbl = str(a0.get("id") or a0.get("name") or "image")
+                            nm = str(a0.get("name") or "")
+                            detail = f"{lbl} ({nm})" if nm and nm != lbl else lbl
+                            self._append_text(f"🖼 [1 image attached · saved as {detail}]\n", "dim")
+                        else:
+                            ids = ", ".join(str(a.get("id") or a.get("name") or "image") for a in img_assets)
+                            self._append_text(
+                                f"🖼 [{len(img_assets)} images attached · saved in Project Brain: {ids}]\n",
+                                "dim",
+                            )
+                    if other_assets and not (isinstance(attached, list) and attached):
+                        names = ", ".join(str(a.get("name") or a.get("id") or "asset") for a in other_assets)
+                        self._append_text(f"📄 [Attached: {names}]\n", "dim")
                 if isinstance(attached, list) and attached:
                     joined = ", ".join(str(x) for x in attached)
                     self._append_text(f"📄 [Attached: {joined}]\n", "dim")
@@ -2783,9 +2953,10 @@ class BrainstormView(ctk.CTkFrame):
                 on_error=lambda exc: get_voice_logger().warning("Smart Turn setup failed: %s", exc),
             )
 
-    def _on_hotkey_changed(self, value: str) -> None:
+    def _on_hotkey_changed(self, value: str) -> str:
         config.save({"brainstorm_hotkey": value})
         self._register_hotkey()
+        return self._hk_status or ("Disabled" if value == "Disabled" else "")
 
     def _register_hotkey(self) -> None:
         spec = self._hotkey_var.get()
@@ -2797,9 +2968,10 @@ class BrainstormView(ctk.CTkFrame):
             else:
                 self._hk_status_lbl.configure(text=self._hk_status, text_color=self.TEXT_DIM)
 
-    def _on_mute_hotkey_changed(self, value: str) -> None:
+    def _on_mute_hotkey_changed(self, value: str) -> str:
         config.save({"brainstorm_mute_hotkey": value})
         self._register_mute_hotkey()
+        return self._mute_hk_status or ("Disabled" if value == "Disabled" else "")
 
     def _register_mute_hotkey(self) -> None:
         spec = self._mute_hotkey_var.get()
@@ -2889,8 +3061,8 @@ class BrainstormView(ctk.CTkFrame):
             "on_whisper": lambda val: (self._whisper_var.set(val), self._on_whisper_changed(val)),
             "on_vad": self._on_vad_slider_changed,
             "on_pause": lambda val: (self._pause_var.set(val), self._on_pause_changed(val)),
-            "on_hotkey": lambda val: (self._hotkey_var.set(val), self._on_hotkey_changed(val)),
-            "on_mute_hotkey": lambda val: (self._mute_hotkey_var.set(val), self._on_mute_hotkey_changed(val)),
+            "on_hotkey": lambda val: (self._hotkey_var.set(val), self._on_hotkey_changed(val))[1],
+            "on_mute_hotkey": lambda val: (self._mute_hotkey_var.set(val), self._on_mute_hotkey_changed(val))[1],
             "on_tools": lambda val: (self._tools_var.set(bool(val)), self._on_tools_toggled()),
             "on_effort": self._on_effort_changed,
             "on_temperature": self._on_temp_changed,
@@ -2950,6 +3122,11 @@ class BrainstormView(ctk.CTkFrame):
                 label = m.name
             self._display_to_model[label] = m.name
             self._model_to_display[m.name] = label
+            raw_caps = getattr(m, "capabilities", None)
+            if isinstance(raw_caps, (list, tuple, set)):
+                caps = [str(c).lower() for c in raw_caps if isinstance(c, str) and c.strip()]
+                if caps:
+                    self._model_capabilities_cache[m.name] = caps
             display_list.append(label)
             if m.is_running and not running_pick:
                 running_pick = m.name
@@ -3016,6 +3193,11 @@ class BrainstormView(ctk.CTkFrame):
         def _on_ok(details: Any, m: str = model_name) -> None:
             levels = list(getattr(details, "thinking_levels", None) or [])
             default_think = getattr(details, "default_thinking", None)
+            raw_caps = getattr(details, "capabilities", None)
+            if isinstance(raw_caps, (list, tuple, set)):
+                caps = [str(c).lower() for c in raw_caps if isinstance(c, str) and c.strip()]
+                if caps:
+                    self._model_capabilities_cache[m] = caps
             self._model_thinking_cache[m] = (levels, default_think)
             self._post_ui(lambda: self._apply_model_thinking_levels(m, levels, default_think))
 
@@ -3024,6 +3206,30 @@ class BrainstormView(ctk.CTkFrame):
             self._post_ui(lambda: self._apply_model_thinking_levels(m, [], None))
 
         run_in_thread(_fetch, on_success=_on_ok, on_error=_on_err)
+
+    def _get_cached_model_capabilities(self, model_name: str) -> list[str]:
+        cache = getattr(self, "_model_capabilities_cache", None)
+        if isinstance(cache, dict) and model_name in cache:
+            return list(cache[model_name])
+        monitor = getattr(getattr(self, "_app", None), "monitor", None)
+        last_status = getattr(monitor, "last_status", None)
+        all_models = getattr(last_status, "all_models", None)
+        if isinstance(all_models, (list, tuple)):
+            for m in all_models:
+                if getattr(m, "name", "") == model_name:
+                    raw_caps = getattr(m, "capabilities", None)
+                    if isinstance(raw_caps, (list, tuple, set)):
+                        caps = [str(c).lower() for c in raw_caps if isinstance(c, str) and c.strip()]
+                        if caps and isinstance(cache, dict):
+                            cache[model_name] = caps
+                        return caps
+        return []
+
+    def _model_supports_vision(self, model_name: str) -> bool:
+        caps = self._get_cached_model_capabilities(model_name)
+        if not caps:
+            return True
+        return "vision" in caps
 
     def _apply_model_thinking_levels(
         self, model_name: str, levels: list[str], default_think: Any
@@ -3123,10 +3329,19 @@ class BrainstormView(ctk.CTkFrame):
                 "error",
             )
             return
+        self._voice_session_gen += 1
         self._in_call = True
         self._muted = False
         self._voice.set_muted(False)
         self._speak_var.set(True)
+        smart_turn_on = bool(
+            getattr(self, "_smart_turn_enabled", False)
+            or (hasattr(self, "_smart_turn_var") and self._smart_turn_var.get())
+        )
+        self._voice.prewarm_models(
+            self._whisper_model_name,
+            smart_turn=smart_turn_on,
+        )
         if hasattr(self, "_call_btn") and self._call_btn.winfo_exists():
             self._call_btn.configure(
                 text="📵 End Call",
@@ -3147,8 +3362,54 @@ class BrainstormView(ctk.CTkFrame):
         play_chime("call_start", self._out_dev_idx, self._chimes_enabled)
         self._restore_idle_state()
 
+    def _flush_sync_pending_render(self) -> None:
+        """Render any deferred Voice Sync Markdown + stats immediately on the main thread."""
+        pending_mark = getattr(self, "_sync_pending_mark", "")
+        pending_content = getattr(self, "_sync_pending_content", "")
+        pending_meta = getattr(self, "_sync_pending_meta_line", "")
+        if not pending_mark and not pending_content:
+            return
+        self._sync_pending_mark = ""
+        self._sync_pending_content = ""
+        self._sync_pending_meta_line = ""
+        tb = getattr(self._transcript, "_textbox", None) if hasattr(self, "_transcript") else None
+        replaced = False
+        if tb is not None and pending_mark and pending_content:
+            try:
+                if pending_mark in tb.mark_names():
+                    self._transcript.configure(state="normal")
+                    try:
+                        tb.delete(pending_mark, "end-1c")
+                        MarkdownTranscriptHelper.insert_markdown(tb, pending_content)
+                        tb.insert("end", "\n")
+                        tb.see("end")
+                        tb.mark_unset(pending_mark)
+                    finally:
+                        self._transcript.configure(state="disabled")
+                    replaced = True
+            except Exception:
+                replaced = False
+        if not replaced:
+            if pending_content:
+                self._transcript.configure(state="normal")
+                MarkdownTranscriptHelper.insert_markdown(self._transcript._textbox, pending_content)
+                self._transcript._textbox.insert("end", "\n")
+                self._transcript.see("end")
+                self._transcript.configure(state="disabled")
+            else:
+                self._append_text("\n")
+        if pending_meta:
+            self._append_text(pending_meta, "dim")
+
     def _end_voice_call(self) -> None:
+        self._voice_session_gen += 1
         self._in_call = False
+        was_sync_active = bool(getattr(self, "_sync_active", False))
+        self._sync_active = False
+        self._sync_raw_buf = ""
+        self._sync_in_code = False
+        if self._generating or getattr(self, "_sync_pending_mark", ""):
+            self._sync_suppress_interrupt_id = getattr(self, "_sync_turn_id", 0)
         self._stop_hands_free()
         if self._voice.is_recording:
             try:
@@ -3156,6 +3417,24 @@ class BrainstormView(ctk.CTkFrame):
             except Exception:
                 pass
         self._voice.stop_speaking()
+        with self._interrupt_lock:
+            self._pending_interrupt_info = None
+        if getattr(self, "_sync_pending_mark", "") and not getattr(self, "_sync_interrupted", False):
+            self._flush_sync_pending_render()
+        elif was_sync_active and self._generating and getattr(self, "_sync_full_content", "") and not self._in_thinking_block:
+            mark_name = getattr(self, "_assistant_mark", "")
+            tb = getattr(self._transcript, "_textbox", None) if hasattr(self, "_transcript") else None
+            if tb is not None and mark_name and mark_name in tb.mark_names():
+                try:
+                    self._transcript.configure(state="normal")
+                    try:
+                        tb.delete(mark_name, "end-1c")
+                        tb.insert("end", self._sync_full_content)
+                        tb.see("end")
+                    finally:
+                        self._transcript.configure(state="disabled")
+                except Exception:
+                    pass
         self._muted = False
         self._voice.set_muted(False)
         if hasattr(self, "_call_btn") and self._call_btn.winfo_exists():
@@ -3242,6 +3521,10 @@ class BrainstormView(ctk.CTkFrame):
     def _start_ptt_recording(self) -> None:
         if not self._deps_ok or self._voice.is_recording:
             return
+        if self._muted:
+            self._append_text("🔇 Microphone is muted — unmute before using Talk.\n", "dim")
+            self._set_state_ui("Muted", self.RED)
+            return
         dev_idx = self._input_dev_map.get(self._mic_var.get())
         try:
             self._voice.set_busy(True)
@@ -3256,7 +3539,9 @@ class BrainstormView(ctk.CTkFrame):
         if not self._voice.is_recording:
             return
         stt_model = self._whisper_model_name
-        self._transcribing = True
+        gen = self._voice_session_gen
+        with self._transcribe_lock:
+            self._transcribing = True
         self._set_state_ui("Transcribing...", self.BLUE)
         self._level_bar.set(0.0)
 
@@ -3265,15 +3550,19 @@ class BrainstormView(ctk.CTkFrame):
 
         def _done(res):
             text, elapsed = res
-            self._post_ui(lambda t=text, e=elapsed: self._on_transcript_ready(t, e))
+            if not self._post_ui(lambda t=text, e=elapsed, g=gen: self._on_transcript_ready(t, e, session_gen=g)):
+                with self._transcribe_lock:
+                    self._transcribing = False
+                self._voice.set_busy(False)
 
         def _err(exc):
-            self._transcribing = False
+            with self._transcribe_lock:
+                self._transcribing = False
             self._voice.set_busy(False)
             err_msg = str(exc)
             self._post_ui(
-                lambda msg=err_msg: (
-                    self._append_text(f"❌ STT error: {msg}\n", "error"),
+                lambda msg=err_msg, g=gen: (
+                    g == self._voice_session_gen and self._append_text(f"❌ STT error: {msg}\n", "error"),
                     self._restore_idle_state(),
                 )
             )
@@ -3321,8 +3610,6 @@ class BrainstormView(ctk.CTkFrame):
 
             def _on_barge_in() -> None:
                 self._stop_event.set()
-                self._generating = False
-                self._turn_id += 1
                 self._hf_hearing_speech = True
                 play_chime("barge_in", self._out_dev_idx, self._chimes_enabled)
                 logger.info("UI barge-in: interrupting active turn")
@@ -3358,6 +3645,10 @@ class BrainstormView(ctk.CTkFrame):
         if not self.winfo_exists():
             return
         self._cancel_active_approvals()
+        self._flush_interrupted_turn(was_speech=True)
+        self._turn_id += 1
+        self._generating = False
+        self._voice.set_generating(False)
         self._append_text("\n⏹ Interrupted (barge-in).\n\n", "dim")
         self._set_state_ui("Hearing you...", self.AMBER)
 
@@ -3373,43 +3664,71 @@ class BrainstormView(ctk.CTkFrame):
     def _on_hands_free_utterance(self, audio_np: Any) -> None:
         logger = get_voice_logger()
         self._hf_hearing_speech = False
-        if self._generating or self._transcribing or self._voice.is_speaking or self._voice.is_speech_session_active:
-            logger.info("Skipping hands-free utterance because pipeline is busy")
-            return
+        gen = self._voice_session_gen
+        with self._transcribe_lock:
+            if (
+                self._generating
+                or self._transcribing
+                or self._voice.is_speaking
+                or self._voice.is_speech_session_active
+            ):
+                logger.info("Skipping hands-free utterance because pipeline is busy")
+                return
+            self._transcribing = True
         self._voice.set_busy(True)
-        self._transcribing = True
         stt_model = self._whisper_model_name
         logger.info("UI starting hands-free STT: samples=%d model=%s", len(audio_np), stt_model)
         self._post_ui(lambda: self._set_state_ui("Transcribing...", self.BLUE))
+        posted = False
         try:
             text, elapsed = self._voice.transcribe_audio(audio_np, model_size=stt_model)
+            posted = bool(
+                self._post_ui(
+                    lambda t=text, e=elapsed, g=gen: self._on_transcript_ready(t, e, session_gen=g)
+                )
+            )
         except Exception as exc:
             logger.exception("UI hands-free STT error")
-            self._transcribing = False
-            self._voice.set_busy(False)
             err_msg = str(exc)
             self._post_ui(
-                lambda msg=err_msg: (
-                    self._append_text(f"❌ STT error: {msg}\n", "error"),
+                lambda msg=err_msg, g=gen: (
+                    g == self._voice_session_gen and self._append_text(f"❌ STT error: {msg}\n", "error"),
                     self._restore_idle_state(),
                 )
             )
-            return
-        self._post_ui(lambda t=text, e=elapsed: self._on_transcript_ready(t, e))
+        finally:
+            if not posted:
+                with self._transcribe_lock:
+                    self._transcribing = False
+                self._voice.set_busy(False)
 
-    def _on_transcript_ready(self, text: str, elapsed: float) -> None:
+    def _on_transcript_ready(self, text: str, elapsed: float, session_gen: int | None = None) -> None:
         logger = get_voice_logger()
-        self._transcribing = False
-        self._hf_hearing_speech = False
-        clean = (text or "").strip()
-        if not clean:
-            logger.info("Transcript empty after %.2fs; returning to idle", elapsed)
+        try:
+            with self._transcribe_lock:
+                self._transcribing = False
+            self._hf_hearing_speech = False
             self._voice.set_busy(False)
-            self._restore_idle_state()
-            return
-        logger.info("Transcript ready (%.2fs, %d chars) -> starting turn", elapsed, len(clean))
-        self._last_stt_sec = elapsed
-        self._start_turn(clean)
+            if session_gen is not None and session_gen != self._voice_session_gen:
+                logger.info(
+                    "Discarding stale transcript (gen=%s != current=%s)",
+                    session_gen,
+                    self._voice_session_gen,
+                )
+                self._restore_idle_state()
+                return
+            clean = (text or "").strip()
+            if not clean:
+                logger.info("Transcript empty after %.2fs; returning to idle", elapsed)
+                self._restore_idle_state()
+                return
+            logger.info("Transcript ready (%.2fs, %d chars) -> starting turn", elapsed, len(clean))
+            self._last_stt_sec = elapsed
+            self._start_turn(clean)
+        finally:
+            with self._transcribe_lock:
+                self._transcribing = False
+            self._voice.set_busy(False)
 
     # ------------------------------------------------------------------
     # LLM Streaming + Sentence-by-Sentence Kokoro TTS
@@ -3551,9 +3870,15 @@ class BrainstormView(ctk.CTkFrame):
             if "brainstorm_whisper_model" in snapshot:
                 w_val = str(snapshot["brainstorm_whisper_model"])
                 if w_val in WHISPER_MODELS:
+                    changed = w_val != self._whisper_model_name
                     self._whisper_model_name = w_val
                     if hasattr(self, "_whisper_var"):
                         self._whisper_var.set(w_val)
+                    if changed and getattr(self, "_in_call", False) and getattr(self, "_deps_ok", False):
+                        self._voice.prewarm_models(
+                            w_val,
+                            smart_turn=bool(getattr(self, "_smart_turn_enabled", False)),
+                        )
             if "brainstorm_chimes" in snapshot:
                 c_val = bool(snapshot["brainstorm_chimes"])
                 self._chimes_enabled = c_val
@@ -3567,7 +3892,12 @@ class BrainstormView(ctk.CTkFrame):
             if "brainstorm_hands_free" in snapshot:
                 hf_val = bool(snapshot["brainstorm_hands_free"])
                 if hasattr(self, "_hands_free_var"):
+                    prev_hf = bool(self._hands_free_var.get())
                     self._hands_free_var.set(hf_val)
+                    if hf_val != prev_hf or (
+                        getattr(self, "_in_call", False) and hf_val != bool(self._voice.is_hands_free)
+                    ):
+                        self._on_hands_free_toggled()
             if "brainstorm_smart_turn" in snapshot:
                 st_val = bool(snapshot["brainstorm_smart_turn"])
                 self._smart_turn_enabled = st_val
@@ -4154,6 +4484,7 @@ class BrainstormView(ctk.CTkFrame):
         ok: bool,
         changed_files: list[str],
         undo_id: str | None,
+        refresh_files: bool = False,
     ) -> None:
         if not self.winfo_exists():
             return
@@ -4166,6 +4497,9 @@ class BrainstormView(ctk.CTkFrame):
             self._refresh_project_files()
             self._rebuild_context()
             self._render_nav_content()
+        elif refresh_files and not getattr(self, "_files_refresh_queued", False):
+            self._files_refresh_queued = True
+            self._post_ui(self._flush_project_files_refresh)
         if undo_id:
             self._refresh_undo_button()
 
@@ -4420,6 +4754,8 @@ class BrainstormView(ctk.CTkFrame):
         elif kind == "done":
             self._post_ui(lambda t=turn_id, s=sentence_text: self._handle_sentence_done(t, s))
         elif kind == "interrupted":
+            with self._interrupt_lock:
+                self._pending_interrupt_info = (turn_id, sentence_text, frac)
             heard_piece, rem_piece = truncate_text_by_fraction(sentence_text, frac)
             self._post_ui(
                 lambda t=turn_id, s=sentence_text, f=frac, hp=heard_piece, rp=rem_piece: self._finalize_interrupted_speech(
@@ -4455,8 +4791,13 @@ class BrainstormView(ctk.CTkFrame):
         heard_piece: str,
         rem_piece: str,
     ) -> None:
+        if turn_id == getattr(self, "_sync_suppress_interrupt_id", 0) and turn_id > 0:
+            return
         if turn_id != self._sync_turn_id or self._sync_interrupted:
             return
+        with self._interrupt_lock:
+            if self._pending_interrupt_info and self._pending_interrupt_info[0] == turn_id:
+                self._pending_interrupt_info = None
         self._sync_interrupted = True
         self._sync_current_sentence = sentence_text
         self._sync_current_frac = float(played_fraction)
@@ -4628,7 +4969,21 @@ class BrainstormView(ctk.CTkFrame):
                 self._transcript.configure(state="disabled")
                 return
 
-            if not self._sync_active:
+            if self._sync_active:
+                mark_name = f"asst_{tid}"
+                self._assistant_mark = mark_name
+                self._mark_assistant_segment_start(mark_name)
+                code_blocks = self._extract_code_blocks_from_chunk(rem)
+                if self._sync_in_code:
+                    code_blocks += "\n```\n"
+                self._sync_raw_buf = ""
+                self._sync_in_code = False
+                if code_blocks:
+                    self._append_text(code_blocks)
+                self._sync_pending_mark = mark_name
+                self._sync_pending_content = rem
+                self._sync_pending_meta_line = "\n"
+            else:
                 self._transcript.configure(state="normal")
                 MarkdownTranscriptHelper.insert_markdown(self._transcript._textbox, rem)
                 self._transcript._textbox.insert("end", "\n\n")
@@ -4784,6 +5139,23 @@ class BrainstormView(ctk.CTkFrame):
 
         self._interrupted_remaining = ""
         self._hide_continue_btn()
+        self._sync_suppress_interrupt_id = 0
+        with self._interrupt_lock:
+            self._pending_interrupt_info = None
+
+        supports_vision = self._model_supports_vision(model)
+        send_images: list[str] = list(images)
+        if images and not supports_vision:
+            send_images = []
+            note_non_vision = (
+                f"[Note: {len(images)} attached image(s) were omitted because '{model}' "
+                "does not support vision.]"
+            )
+            effective_user_text = (
+                f"{effective_user_text}\n\n{note_non_vision}"
+                if effective_user_text.strip()
+                else note_non_vision
+            )
 
         in_call = getattr(self, "_in_call", False) is True
         speak_enabled = bool(in_call and self._speak_var.get() and self._deps_ok and self._voice.is_kokoro_ready())
@@ -4836,6 +5208,11 @@ class BrainstormView(ctk.CTkFrame):
                 )
             else:
                 self._append_text(f"🖼 [{n_img} image{'s' if n_img != 1 else ''} attached]\n", "dim")
+            if not supports_vision:
+                self._append_text(
+                    f"⚠ '{model}' does not report vision capability — skipping image payload.\n",
+                    "dim",
+                )
         if attached_labels:
             self._append_text(f"📄 [Attached: {', '.join(attached_labels)}]\n", "dim")
         self._append_text(f"{display_user_text}\n\n")
@@ -4863,8 +5240,8 @@ class BrainstormView(ctk.CTkFrame):
         api_messages = self._build_api_messages(
             effective_user_text,
             tools_enabled=tools_enabled,
-            image_b64=images[0] if images else None,
-            images=images or None,
+            image_b64=send_images[0] if send_images else None,
+            images=send_images or None,
         )
         saved_cfg = config.get_model_config(model)
         options: dict[str, Any] = {}
@@ -4893,7 +5270,8 @@ class BrainstormView(ctk.CTkFrame):
                     self._sync_queued_sentences.append(sent)
                     self._voice.enqueue_sentence(sent)
             if content or thinking:
-                ui_content = self._extract_code_blocks_from_chunk(content) if sync_active else content
+                sync_now = bool(getattr(self, "_sync_active", False))
+                ui_content = self._extract_code_blocks_from_chunk(content) if sync_now else content
                 if ui_content or thinking:
                     self._post_ui(
                         lambda c=ui_content, t=thinking, tid=turn_id: tid == self._turn_id
@@ -4934,8 +5312,8 @@ class BrainstormView(ctk.CTkFrame):
                     work_messages = self._build_api_messages(
                         effective_user_text,
                         tools_enabled=tools_enabled,
-                        image_b64=images[0] if images else None,
-                        images=images or None,
+                        image_b64=send_images[0] if send_images else None,
+                        images=send_images or None,
                     )
                     self._post_ui(
                         lambda tid=turn_id, mn=mark_name: tid == self._turn_id
@@ -4982,6 +5360,7 @@ class BrainstormView(ctk.CTkFrame):
                 nudge_count = 0
                 needs_wrapup = False
                 wrapup_reason = ""
+                needs_file_refresh = False
 
                 for step in range(max_steps):
                     if turn_stop.is_set() or turn_id != self._turn_id:
@@ -5095,6 +5474,9 @@ class BrainstormView(ctk.CTkFrame):
                         play_chime("tool_start", out_dev, chimes_on)
                         tool_res = tools_reg.execute(t_name, t_args)
                         play_chime("tool_done", out_dev, chimes_on)
+                        is_fs_tool = t_name == "run_command" or t_name.startswith("mcp__")
+                        if is_fs_tool:
+                            needs_file_refresh = True
                         step_call_records.append({"name": t_name, "args": t_args})
                         step_results.append((bool(tool_res.ok), str(tool_res.summary)))
                         log_line = format_tool_log_line(t_name, t_args, tool_res.summary)
@@ -5115,8 +5497,8 @@ class BrainstormView(ctk.CTkFrame):
                                 )
                             )
                         self._post_ui(
-                            lambda line=log_line, ok=tool_res.ok, changed=list(tool_res.changed_files), uid=tool_res.undo_id, tid=turn_id: (
-                                tid == self._turn_id and self._on_tool_executed(line, ok, changed, uid)
+                            lambda line=log_line, ok=tool_res.ok, changed=list(tool_res.changed_files), uid=tool_res.undo_id, rf=is_fs_tool, tid=turn_id: (
+                                tid == self._turn_id and self._on_tool_executed(line, ok, changed, uid, refresh_files=rf)
                             )
                         )
                         loop_messages.append({"role": "tool", "tool_name": t_name, "content": tool_res.output})
@@ -5131,17 +5513,18 @@ class BrainstormView(ctk.CTkFrame):
                                     step_tool_images.extend(added)
                                     step_tool_image_notes.append(str(tool_res.summary or t_name))
 
-                    if step_tool_images:
-                        loop_messages.append(
-                            {
-                                "role": "user",
-                                "content": (
-                                    "[Visual inspection image(s) loaded by tool: "
-                                    f"{', '.join(step_tool_image_notes)}]"
-                                ),
-                                "images": step_tool_images,
-                            }
+                    if step_tool_images and not supports_vision:
+                        self._post_ui(
+                            lambda m=model, tid=turn_id: tid == self._turn_id
+                            and self._append_text(
+                                f"⚠ Skipped attaching tool image(s): '{m}' lacks vision capability.\n",
+                                "dim",
+                            )
                         )
+                        step_tool_images = []
+                        step_tool_image_notes = [
+                            f"[Visual inspection note: image(s) were omitted because '{model}' does not support vision.]"
+                        ]
 
                     guard_msg = loop_guard.record_step(step_call_records, step_results)
                     if guard_msg == "abort_stuck":
@@ -5151,8 +5534,14 @@ class BrainstormView(ctk.CTkFrame):
                             "summarize what worked and what failed, and ask the user how to proceed."
                         )
                         break
-                    elif guard_msg:
-                        loop_messages.append({"role": "user", "content": f"[System note: {guard_msg}]"})
+
+                    followup_user_msg = _merge_step_followup_user_message(
+                        step_tool_images,
+                        step_tool_image_notes,
+                        guard_msg,
+                    )
+                    if followup_user_msg is not None:
+                        loop_messages.append(followup_user_msg)
 
                     if step == max_steps - 1:
                         needs_wrapup = True
@@ -5196,6 +5585,8 @@ class BrainstormView(ctk.CTkFrame):
                     )
                     last_result = wrap_res
 
+                if needs_file_refresh and turn_id == self._turn_id:
+                    self._post_ui(self._flush_project_files_refresh)
                 return last_result
             finally:
                 if tools_reg is not None and hasattr(tools_reg, "end_turn"):
@@ -5440,34 +5831,8 @@ class BrainstormView(ctk.CTkFrame):
 
     def _on_speech_session_done(self) -> None:
         def _apply() -> None:
-            pending_mark = getattr(self, "_sync_pending_mark", "")
-            pending_content = getattr(self, "_sync_pending_content", "")
-            pending_meta = getattr(self, "_sync_pending_meta_line", "")
-            if pending_mark and not getattr(self, "_sync_interrupted", False):
-                self._sync_pending_mark = ""
-                self._sync_pending_content = ""
-                self._sync_pending_meta_line = ""
-                tb = getattr(self._transcript, "_textbox", None) if hasattr(self, "_transcript") else None
-                replaced = False
-                if tb is not None and pending_content:
-                    try:
-                        if pending_mark in tb.mark_names():
-                            self._transcript.configure(state="normal")
-                            try:
-                                tb.delete(pending_mark, "end-1c")
-                                MarkdownTranscriptHelper.insert_markdown(tb, pending_content)
-                                tb.insert("end", "\n")
-                                tb.see("end")
-                                tb.mark_unset(pending_mark)
-                            finally:
-                                self._transcript.configure(state="disabled")
-                            replaced = True
-                    except Exception:
-                        replaced = False
-                if not replaced:
-                    self._append_text("\n")
-                if pending_meta:
-                    self._append_text(pending_meta, "dim")
+            if getattr(self, "_sync_pending_mark", "") and not getattr(self, "_sync_interrupted", False):
+                self._flush_sync_pending_render()
             if (
                 not self._generating
                 and not self._transcribing
@@ -5479,14 +5844,110 @@ class BrainstormView(ctk.CTkFrame):
 
         self._post_ui(_apply)
 
+    def _flush_interrupted_turn(self, *, was_speech: bool = False) -> bool:
+        """Synchronously persist any in-flight partial turn before bumping _turn_id."""
+        tid = getattr(self, "_sync_turn_id", 0)
+        if tid <= 0 or tid != self._turn_id:
+            return False
+
+        with self._interrupt_lock:
+            pending = self._pending_interrupt_info
+            if pending is not None and pending[0] == tid:
+                self._pending_interrupt_info = None
+            else:
+                pending = None
+
+        if pending is not None:
+            _, s_text, frac = pending
+            hp, rp = truncate_text_by_fraction(s_text, frac)
+            self._finalize_interrupted_speech(tid, s_text, frac, hp, rp)
+            return True
+
+        had_speech = bool(
+            was_speech
+            or getattr(self, "_sync_spoken_parts", None)
+            or getattr(self, "_sync_current_sentence", "")
+            or getattr(self, "_sync_active", False)
+        )
+        if had_speech and (self._generating or getattr(self, "_sync_saved_turn_id", 0) != tid or getattr(self, "_sync_spoken_parts", None)):
+            self._finalize_interrupted_speech(tid, "", 0.0, "", "")
+            return True
+
+        if (
+            self._generating
+            and self._active_thread is not None
+            and getattr(self, "_sync_saved_turn_id", 0) != tid
+            and getattr(self, "_sync_turn_user_text", "")
+        ):
+            msgs = list(self._active_thread.messages)
+            user_ts = getattr(self, "_turn_user_ts", "") or datetime.now(timezone.utc).isoformat()
+            asst_ts = datetime.now(timezone.utc).isoformat()
+            user_entry: dict[str, Any] = {
+                "role": "user",
+                "content": self._sync_turn_user_text,
+                "ts": user_ts,
+            }
+            att_labels = getattr(self, "_sync_turn_attached_files", None)
+            if isinstance(att_labels, list) and att_labels:
+                disp = getattr(self, "_sync_turn_display_text", "")
+                user_entry["display_text"] = (
+                    disp if isinstance(disp, str) and disp else self._sync_turn_user_text
+                )
+                user_entry["attached_files"] = list(att_labels)
+            att_assets = getattr(self, "_sync_turn_attached_assets", None)
+            if isinstance(att_assets, list) and att_assets:
+                if "display_text" not in user_entry:
+                    disp = getattr(self, "_sync_turn_display_text", "")
+                    user_entry["display_text"] = (
+                        disp if isinstance(disp, str) and disp else self._sync_turn_user_text
+                    )
+                user_entry["attached_assets"] = [dict(a) for a in att_assets]
+            msgs.append(user_entry)
+            partial = str(getattr(self, "_sync_full_content", "") or "").strip()
+            saved_asst = f"{partial}\n\n[Interrupted]" if partial else "[Interrupted]"
+            msgs.append(
+                {
+                    "role": "assistant",
+                    "content": saved_asst,
+                    "thinking": "",
+                    "model": self._sync_turn_model_label or self._model_var.get(),
+                    "ts": asst_ts,
+                }
+            )
+            self._sync_thread_msg_index = len(msgs) - 1
+            self._sync_saved_turn_id = tid
+            updated = self._store.update_thread(
+                self._active_thread.id,
+                messages=msgs,
+                model=self._sync_turn_thread_model or None,
+            )
+            if updated is not None:
+                self._active_thread = updated
+            else:
+                self._active_thread.messages = msgs
+            self._update_context_meter()
+            if self._nav_tab == "Projects":
+                self._render_nav_content()
+            return True
+        return False
+
     def _interrupt_all(self) -> None:
-        self._turn_id += 1
+        was_active = bool(
+            self._generating
+            or self._voice.is_speaking
+            or self._voice.is_speech_session_active
+        )
+        was_speech = bool(self._voice.is_speaking or self._voice.is_speech_session_active)
         self._stop_event.set()
         self._cancel_active_approvals()
         self._voice.stop_speaking()
+        flushed = self._flush_interrupted_turn(was_speech=was_speech) if was_active else False
+        self._turn_id += 1
         self._generating = False
         self._voice.set_generating(False)
         self._voice.set_busy(False)
+        if flushed:
+            self._append_text("\n⏹ Interrupted.\n\n", "dim")
         self._restore_idle_state()
 
     # ------------------------------------------------------------------
@@ -5571,6 +6032,7 @@ class BrainstormView(ctk.CTkFrame):
         self._append_text(f"💾 Exported notes to {path}\n\n", "dim")
 
     def _clear_session(self) -> None:
+        self._voice_session_gen += 1
         self._interrupt_all()
         self._interrupted_remaining = ""
         self._hide_continue_btn()

@@ -54,6 +54,28 @@ class TestTruncateAudio(unittest.TestCase):
         self.assertEqual(out.dtype, np.float32)
         self.assertTrue(np.array_equal(out, long_audio[-128000:]))
 
+    def test_nan_inf_sanitized_and_stereo_downmixed(self) -> None:
+        # (N, 2) channels-last stereo with NaN/Inf
+        stereo_nc = np.zeros((1000, 2), dtype=np.float32)
+        stereo_nc[:, 0] = 0.4
+        stereo_nc[:, 1] = 0.8
+        stereo_nc[0, 0] = np.nan
+        stereo_nc[1, 1] = np.inf
+        stereo_nc[2, 0] = -np.inf
+        out_nc = truncate_audio_to_last_n_seconds(stereo_nc, n_seconds=1, sample_rate=1000)
+        self.assertEqual(out_nc.shape, (1000,))
+        self.assertTrue(np.all(np.isfinite(out_nc)))
+        self.assertAlmostEqual(float(out_nc[10]), 0.6, places=5)
+
+        # (2, N) channels-first stereo
+        stereo_cn = np.vstack([
+            np.full(1000, 0.2, dtype=np.float32),
+            np.full(1000, 0.6, dtype=np.float32),
+        ])
+        out_cn = truncate_audio_to_last_n_seconds(stereo_cn, n_seconds=1, sample_rate=1000)
+        self.assertEqual(out_cn.shape, (1000,))
+        self.assertTrue(np.allclose(out_cn, 0.4, atol=1e-5))
+
 
 @unittest.skipIf(np is None, "numpy is not installed")
 class TestWhisperLogMelFeatures(unittest.TestCase):
@@ -90,6 +112,16 @@ class TestWhisperLogMelFeatures(unittest.TestCase):
         raw_quiet = compute_whisper_log_mel_features(quiet, do_normalize=False)
         raw_loud = compute_whisper_log_mel_features(loud, do_normalize=False)
         self.assertFalse(np.allclose(raw_quiet, raw_loud, atol=1e-2))
+
+    def test_log_mel_sanitizes_nan_inf_and_stereo(self) -> None:
+        stereo = np.ones((16000, 2), dtype=np.float32) * 0.25
+        stereo[10, 0] = np.nan
+        stereo[20, 1] = np.inf
+        stereo[30, 0] = -np.inf
+        feat = compute_whisper_log_mel_features(stereo)
+        self.assertEqual(feat.shape, (80, 800))
+        self.assertEqual(feat.dtype, np.float32)
+        self.assertTrue(np.all(np.isfinite(feat)))
 
 
 @unittest.skipIf(np is None, "numpy is not installed")
@@ -132,6 +164,41 @@ class TestSmartTurnDetector(unittest.TestCase):
         complete3, prob3 = det_boundary.predict_endpoint(audio, threshold=0.50)
         self.assertTrue(complete3)
         self.assertAlmostEqual(prob3, 0.50, places=5)
+
+    def test_predict_endpoint_handles_non_finite_prob_and_single_truncation(self) -> None:
+        class _NanSession:
+            def run(self, _output_names, _inputs):
+                return [np.array([[np.nan]], dtype=np.float32)]
+
+        det = SmartTurnDetector(model_path=Path("nonexistent.onnx"), session=_NanSession())
+        audio = np.ones(16000, dtype=np.float32) * 0.1
+        with patch(
+            "ollama_gui.services.smart_turn.truncate_audio_to_last_n_seconds",
+            wraps=truncate_audio_to_last_n_seconds,
+        ) as wrap_trunc:
+            complete, prob = det.predict_endpoint(audio)
+        self.assertFalse(complete)
+        self.assertEqual(prob, 0.0)
+        self.assertEqual(wrap_trunc.call_count, 1)
+
+    def test_download_model_truncation_deletes_part_and_raises(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            dest = Path(tmpdir) / "smart-turn.onnx"
+            part = dest.with_suffix(dest.suffix + ".part")
+
+            fake_resp = MagicMock()
+            fake_resp.headers = {"Content-Length": "1000"}
+            fake_resp.iter_content.return_value = [b"x" * 200]
+            fake_resp.__enter__.return_value = fake_resp
+            fake_resp.__exit__.return_value = False
+
+            det = SmartTurnDetector(model_path=dest)
+            with patch("ollama_gui.services.smart_turn.requests.get", return_value=fake_resp):
+                with self.assertRaises(RuntimeError):
+                    det.download_model()
+
+            self.assertFalse(dest.exists())
+            self.assertFalse(part.exists())
 
 
 @unittest.skipIf(np is None, "numpy is not installed")
@@ -373,6 +440,183 @@ class TestBrainstormViewMuteFlushAndSmartTurnWiring(unittest.TestCase):
                 config._CONFIG_DIR = orig_dir
                 config._CONFIG_FILE = orig_file
                 config._config = orig_cache
+
+
+class TestBrainstormVoiceSyncInterruptAndStaleSession(unittest.TestCase):
+    """Regression tests for Wave 2 interrupt persistence, stale transcript guard, and Voice Sync."""
+
+    def _run_with_view(self, test_fn):
+        from ollama_gui.views.brainstorm_view import BrainstormView
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = Path(tmpdir)
+            orig_dir, orig_file, orig_cache = config._CONFIG_DIR, config._CONFIG_FILE, config._config
+            config._CONFIG_DIR = tmp_path
+            config._CONFIG_FILE = tmp_path / "config.json"
+            config._config = None
+
+            root = ctk.CTk()
+            root.withdraw()
+            view = None
+            try:
+                fake_app = MagicMock()
+                fake_app.mcp_manager = MagicMock()
+                fake_app.mcp_manager.list_servers.return_value = []
+                fake_app.model_manager.refresh_models.return_value = [
+                    LocalModel(
+                        name="gemma4:latest",
+                        size=1000,
+                        size_display="1.0 KB",
+                        digest="sha256:gemma4",
+                        modified_at="2026-01-01T00:00:00Z",
+                    )
+                ]
+                store = BrainstormStore(store_file=tmp_path / "threads.json")
+                with (
+                    patch("ollama_gui.views.brainstorm_view.BrainstormStore", return_value=store),
+                    patch("ollama_gui.views.brainstorm_view.GlobalHotkeyManager") as mock_hk,
+                    patch.object(BrainstormView, "_refresh_audio_devices"),
+                ):
+                    mock_hk.return_value.start.return_value = (False, "disabled")
+                    view = BrainstormView(root, app=fake_app)
+                    view._deps_ok = True
+                    view._display_to_model = {"Gemma 4": "gemma4:latest"}
+                    view._model_to_display = {"gemma4:latest": "Gemma 4"}
+                    view._model_var.set("Gemma 4")
+                    view._active_model_name = "gemma4:latest"
+                    view._active_thread = store.create_thread(project_path="", model="gemma4:latest")
+                    root.update()
+                    test_fn(root, view, store)
+            finally:
+                if view is not None:
+                    try:
+                        view.shutdown()
+                    except Exception:
+                        pass
+                try:
+                    root.destroy()
+                except Exception:
+                    pass
+                config._CONFIG_DIR = orig_dir
+                config._CONFIG_FILE = orig_file
+                config._config = orig_cache
+
+    def test_interrupt_all_persists_partial_turn_before_turn_id_bump(self) -> None:
+        def _body(root, view, store) -> None:
+            view._turn_id = 3
+            view._sync_turn_id = 3
+            view._sync_saved_turn_id = 0
+            view._generating = True
+            view._sync_turn_user_text = "First question"
+            view._sync_turn_display_text = "First question"
+            view._sync_full_content = "Partial answer streamed"
+
+            view._interrupt_all()
+            self.assertEqual(view._turn_id, 4)
+            self.assertFalse(view._generating)
+
+            reloaded = store.get_thread(view._active_thread.id)
+            assert reloaded is not None
+            self.assertEqual(len(reloaded.messages), 2)
+            self.assertEqual(reloaded.messages[0]["content"], "First question")
+            self.assertIn("Partial answer streamed", reloaded.messages[1]["content"])
+
+        self._run_with_view(_body)
+
+    def test_stale_transcript_discarded_after_end_voice_call_and_busy_released(self) -> None:
+        def _body(root, view, _store) -> None:
+            view._in_call = True
+            audio = np.ones(8000, dtype=np.float32) * 0.2
+
+            def _slow_stt(_audio, model_size="small.en"):
+                # Simulate user clicking End Call while Whisper is still transcribing
+                view._end_voice_call()
+                return ("stale phrase", 0.22)
+
+            with (
+                patch.object(view._voice, "transcribe_audio", side_effect=_slow_stt),
+                patch.object(view, "_start_turn") as mock_start,
+            ):
+                view._on_hands_free_utterance(audio)
+                root.update()
+
+            mock_start.assert_not_called()
+            self.assertFalse(view._transcribing)
+            self.assertFalse(view._voice._hf_busy)
+
+        self._run_with_view(_body)
+
+    def test_end_voice_call_clears_sync_active_and_flushes_pending_render(self) -> None:
+        def _body(root, view, _store) -> None:
+            view._in_call = True
+            view._sync_active = True
+            view._sync_turn_id = 1
+            view._sync_pending_mark = "asst_1"
+            view._sync_pending_content = "Full Markdown **reply**."
+            view._sync_pending_meta_line = "📊 TTFT 0.10s\n\n"
+            view._mark_assistant_segment_start("asst_1")
+
+            view._end_voice_call()
+            root.update()
+
+            self.assertFalse(view._sync_active)
+            self.assertEqual(view._sync_pending_mark, "")
+            txt = view._transcript._textbox.get("1.0", "end")
+            self.assertIn("Full Markdown reply.", txt)
+
+        self._run_with_view(_body)
+
+    def test_start_voice_call_prewarms_smart_turn_and_live_settings_and_muted_ptt(self) -> None:
+        def _body(root, view, _store) -> None:
+            view._hands_free_var.set(False)
+            view._smart_turn_enabled = True
+            view._smart_turn_var.set(True)
+            with patch.object(view._voice, "prewarm_models") as mock_prewarm:
+                view._start_voice_call()
+                mock_prewarm.assert_called_once_with(view._whisper_model_name, smart_turn=True)
+
+            # Muted PTT warns instead of recording empty frames
+            view._muted = True
+            with patch.object(view._voice, "start_recording") as mock_rec:
+                view._start_ptt_recording()
+                mock_rec.assert_not_called()
+            self.assertIn("muted", view._transcript._textbox.get("1.0", "end").lower())
+
+            # Live settings toggles hands_free handler and prewarms new whisper model
+            view._hands_free_var.set(False)
+            with (
+                patch.object(view, "_on_hands_free_toggled") as mock_hf_toggle,
+                patch.object(view._voice, "prewarm_models") as mock_prewarm2,
+            ):
+                view._apply_live_brainstorm_settings(
+                    {"brainstorm_hands_free": True, "brainstorm_whisper_model": "base.en"}
+                )
+                root.update()
+                mock_hf_toggle.assert_called_once()
+                mock_prewarm2.assert_called_once_with("base.en", smart_turn=True)
+
+            # _continue_interrupted sets _sync_pending_mark/_sync_pending_content under voice_sync
+            view._in_call = True
+            view._speak_var.set(True)
+            view._voice_sync_enabled = True
+            view._interrupted_remaining = "Remaining sentence here.\n```python\nx = 1\n```"
+            with (
+                patch.object(view._voice, "is_kokoro_ready", return_value=True),
+                patch.object(view._voice, "begin_speech_session"),
+                patch.object(view._voice, "enqueue_sentence"),
+                patch.object(view._voice, "finish_speech_session"),
+            ):
+                view._continue_interrupted()
+            self.assertTrue(view._sync_pending_mark.startswith("asst_"))
+            self.assertEqual(
+                view._sync_pending_content,
+                "Remaining sentence here.\n```python\nx = 1\n```",
+            )
+            view._on_speech_session_done()
+            root.update()
+            self.assertEqual(view._sync_pending_mark, "")
+
+        self._run_with_view(_body)
 
 
 if __name__ == "__main__":

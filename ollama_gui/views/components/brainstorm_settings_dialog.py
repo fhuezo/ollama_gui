@@ -60,11 +60,21 @@ class BrainstormSettingsDialog(ctk.CTkToplevel):
         except Exception:
             pass
 
-    def _invoke(self, key: str, *args: Any) -> None:
+    def _invoke(self, key: str, *args: Any) -> Any:
         """Defensively invoke a callback by key if provided."""
         cb = self._callbacks.get(key)
         if cb:
-            cb(*args)
+            return cb(*args)
+        return None
+
+    def _on_option_selected(self, callback_key: str, val: str, status_key: str | None = None) -> None:
+        """Invoke an option menu callback and update its paired status label if returned."""
+        res = self._invoke(callback_key, val)
+        if status_key is not None and isinstance(res, str) and res.strip():
+            status_lbl = self._widgets.get(status_key)
+            if status_lbl is not None and status_lbl.winfo_exists():
+                clean = res.strip()
+                status_lbl.configure(text=clean, text_color=self._status_color(clean))
 
     def _invoke_action_and_close(self, key: str) -> None:
         """Release grab and destroy this dialog BEFORE invoking action/modal callbacks."""
@@ -266,7 +276,7 @@ class BrainstormSettingsDialog(ctk.CTkToplevel):
             button_hover_color=theme.BLUE,
             text_color=theme.TEXT,
             font=ctk.CTkFont(size=11),
-            command=lambda val, k=callback_key: self._invoke(k, val),
+            command=lambda val, k=callback_key, sk=status_key: self._on_option_selected(k, val, sk),
         )
         menu.pack(side="right")
         self._widgets[state_key] = menu

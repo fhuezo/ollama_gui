@@ -780,5 +780,249 @@ class TestBrainstormModelAwareEffortAndTemp(unittest.TestCase):
                 config._config = orig_cache
 
 
+class TestBrainstormSecurityAndAgentLoopFixes(unittest.TestCase):
+    """Regression tests for decompression/zip-bomb guards, LoopGuard+image merge, non-vision guard, and v2.1.2."""
+
+    def test_version_is_2_1_2(self) -> None:
+        import ollama_gui
+
+        self.assertEqual(ollama_gui.__version__, "2.1.2")
+
+    def test_load_attachment_file_image_size_and_pixel_guards_and_draft(self) -> None:
+        from PIL import Image
+
+        from ollama_gui.views.brainstorm_view import (
+            _MAX_ATTACHED_IMAGE_BYTES,
+            _MAX_ATTACHED_IMAGE_PIXELS,
+            load_attachment_file,
+        )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            img_path = root / "sample.jpg"
+            Image.new("RGB", (64, 48), color=(30, 90, 180)).save(img_path, format="JPEG")
+
+            # Draft hint is called when supported
+            from PIL import JpegImagePlugin
+
+            draft_calls: list[tuple[str, tuple[int, int]]] = []
+            orig_draft = JpegImagePlugin.JpegImageFile.draft
+
+            def _spy_draft(self_im, mode, size):
+                draft_calls.append((mode, size))
+                return orig_draft(self_im, mode, size)
+
+            with patch.object(JpegImagePlugin.JpegImageFile, "draft", new=_spy_draft):
+                res = load_attachment_file(img_path)
+            self.assertEqual(res["kind"], "image")
+            self.assertIn(("RGB", (1280, 1280)), draft_calls)
+
+            # Reject oversized image file (> 25 MB) before opening
+            import stat
+
+            fake_stat = SimpleNamespace(st_size=_MAX_ATTACHED_IMAGE_BYTES + 1, st_mode=stat.S_IFREG | 0o644)
+            with (
+                patch("pathlib.Path.stat", return_value=fake_stat),
+                patch("PIL.Image.open") as mock_open,
+            ):
+                with self.assertRaisesRegex(ValueError, "25 MB"):
+                    load_attachment_file(img_path)
+                mock_open.assert_not_called()
+
+            # Reject > 40 MP image before decoding/copying
+            fake_im = MagicMock()
+            fake_im.__enter__.return_value = fake_im
+            fake_im.__exit__.return_value = False
+            fake_im.size = (8000, 6000)  # 48 MP > 40 MP
+            self.assertGreater(8000 * 6000, _MAX_ATTACHED_IMAGE_PIXELS)
+            with patch("PIL.Image.open", return_value=fake_im):
+                with self.assertRaisesRegex(ValueError, "40 MP"):
+                    load_attachment_file(img_path)
+                fake_im.copy.assert_not_called()
+
+    def test_extract_docx_text_zip_bomb_guards(self) -> None:
+        from ollama_gui.views.brainstorm_view import (
+            _MAX_ATTACHED_RAW_BYTES,
+            _extract_docx_text,
+        )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            docx_path = Path(tmpdir) / "bomb.docx"
+            with zipfile.ZipFile(docx_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr("word/document.xml", b"<w:document/>")
+
+            # Guard 1: raw .docx stat size > limit
+            with patch("pathlib.Path.stat", return_value=SimpleNamespace(st_size=_MAX_ATTACHED_RAW_BYTES + 1)):
+                with self.assertRaisesRegex(ValueError, "attachment limit"):
+                    _extract_docx_text(docx_path)
+
+            # Guard 2: uncompressed XML zip entry size > limit
+            fake_info = SimpleNamespace(file_size=_MAX_ATTACHED_RAW_BYTES + 10)
+            with patch("zipfile.ZipFile.getinfo", return_value=fake_info):
+                with self.assertRaisesRegex(ValueError, "uncompressed XML"):
+                    _extract_docx_text(docx_path)
+
+    def test_merge_step_followup_user_message_combines_images_and_guard(self) -> None:
+        from ollama_gui.views.brainstorm_view import _merge_step_followup_user_message
+
+        merged = _merge_step_followup_user_message(
+            ["img_b64_1"],
+            ["screen.png (100x80)"],
+            "Do not repeat the same read_file call.",
+        )
+        self.assertIsNotNone(merged)
+        assert merged is not None
+        self.assertEqual(merged["role"], "user")
+        self.assertEqual(merged["images"], ["img_b64_1"])
+        self.assertIn("screen.png (100x80)", merged["content"])
+        self.assertIn("[System note: Do not repeat the same read_file call.]", merged["content"])
+
+        self.assertIsNone(_merge_step_followup_user_message([], [], None))
+
+    def test_non_vision_model_guard_and_loop_guard_merge_in_turn(self) -> None:
+        from ollama_gui.models.data_models import LocalModel, ModelDetails
+        from ollama_gui.services.brainstorm_store import BrainstormStore
+        from ollama_gui.views.brainstorm_view import BrainstormView
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = Path(tmpdir)
+            orig_dir, orig_file, orig_cache = config._CONFIG_DIR, config._CONFIG_FILE, config._config
+            config._CONFIG_DIR = tmp_path
+            config._CONFIG_FILE = tmp_path / "config.json"
+            config._config = None
+            config.save({"brainstorm_tools_enabled": True})
+
+            root = ctk.CTk()
+            root.withdraw()
+            view = None
+            try:
+                fake_app = MagicMock()
+                fake_app.mcp_manager = MagicMock()
+                fake_app.mcp_manager.list_servers.return_value = []
+                text_only = LocalModel(
+                    name="text-only:latest",
+                    size=1000,
+                    size_display="1.0 KB",
+                    digest="sha256:txt",
+                    modified_at="2026-01-01T00:00:00Z",
+                    capabilities=["completion", "tools"],
+                )
+                vision_model = LocalModel(
+                    name="vision-ok:latest",
+                    size=1000,
+                    size_display="1.0 KB",
+                    digest="sha256:vis",
+                    modified_at="2026-01-01T00:00:00Z",
+                    capabilities=["completion", "tools", "vision"],
+                )
+                fake_app.model_manager.refresh_models.return_value = [text_only, vision_model]
+                fake_app.model_manager.get_model_details.return_value = ModelDetails(
+                    name="text-only:latest",
+                    family="llama",
+                    parameter_size="8B",
+                    quantization="Q4_K_M",
+                    capabilities=["completion", "tools"],
+                )
+                store = BrainstormStore(store_file=tmp_path / "threads.json")
+
+                with (
+                    patch("ollama_gui.views.brainstorm_view.BrainstormStore", return_value=store),
+                    patch("ollama_gui.views.brainstorm_view.GlobalHotkeyManager") as mock_hk,
+                    patch.object(BrainstormView, "_refresh_audio_devices"),
+                    patch(
+                        "ollama_gui.views.brainstorm_view.run_in_thread",
+                        side_effect=lambda fn, on_success=None, on_error=None: (
+                            on_success(fn()) if on_success else fn()
+                        ),
+                    ),
+                ):
+                    mock_hk.return_value.start.return_value = (False, "disabled")
+                    view = BrainstormView(root, app=fake_app)
+                    view.refresh_models()
+                    root.update()
+
+                    # Non-vision model strips images and warns
+                    view._on_model_changed("text-only:latest")
+                    view._active_thread = store.create_thread(project_path="", model="text-only:latest")
+                    view._add_pending_images(["ZmFrZUltZw=="], [{"name": "ui.png", "source": "attach"}])
+                    captured: list[list[dict]] = []
+                    fake_app.client.chat.side_effect = lambda **kw: (
+                        captured.append(kw["messages"])
+                        or {"content": "Text only reply.", "thinking": "", "tool_calls": [], "meta": {}}
+                    )
+                    view._start_turn("Look at this")
+                    root.update()
+
+                    sent_user = captured[0][-1]
+                    self.assertNotIn("images", sent_user)
+                    self.assertIn("does not support vision", sent_user["content"])
+                    self.assertIn("skipping image payload", view._transcript._textbox.get("1.0", "end"))
+
+                    # Unknown capabilities preserve existing image behavior
+                    view._display_to_model["unknown-caps:latest"] = "unknown-caps:latest"
+                    view._model_to_display["unknown-caps:latest"] = "unknown-caps:latest"
+                    view._model_var.set("unknown-caps:latest")
+                    view._active_model_name = "unknown-caps:latest"
+                    view._add_pending_images(["ZmFrZUltZzI="], [{"name": "ui2.png", "source": "attach"}])
+                    captured.clear()
+                    view._start_turn("Check this too")
+                    root.update()
+                    self.assertEqual(captured[0][-1].get("images"), ["ZmFrZUltZzI="])
+            finally:
+                if view is not None:
+                    try:
+                        view.shutdown()
+                    except Exception:
+                        pass
+                try:
+                    root.destroy()
+                except Exception:
+                    pass
+                config._CONFIG_DIR = orig_dir
+                config._CONFIG_FILE = orig_file
+                config._config = orig_cache
+
+    def test_settings_dialog_updates_hotkey_status_dynamically_and_allows_none(self) -> None:
+        from ollama_gui.views.components.brainstorm_settings_dialog import BrainstormSettingsDialog
+
+        root = ctk.CTk()
+        root.withdraw()
+        try:
+            state = {
+                "hotkey": "Ctrl+Alt+Space",
+                "hotkey_values": ["Ctrl+Alt+Space", "Ctrl+Shift+Space", "Disabled"],
+                "hotkey_status": "● Active",
+                "mute_hotkey": "Ctrl+Alt+M",
+                "mute_hotkey_values": ["Ctrl+Alt+M", "Ctrl+Shift+M", "Disabled"],
+                "mute_hotkey_status": "● Active",
+            }
+            dlg = BrainstormSettingsDialog(
+                root,
+                state=state,
+                callbacks={
+                    "on_hotkey": lambda _v: "Conflict: already bound",
+                    "on_mute_hotkey": lambda _v: None,
+                },
+            )
+            root.update()
+
+            hk_menu = dlg._widgets["hotkey"]
+            hk_menu.cget("command")("Ctrl+Shift+Space")
+            mute_menu = dlg._widgets["mute_hotkey"]
+            mute_menu.cget("command")("Ctrl+Shift+M")
+            root.update()
+
+            self.assertEqual(dlg._widgets["hotkey_status"].cget("text"), "Conflict: already bound")
+            # Callback returning None leaves existing status intact (backwards-compatible)
+            self.assertEqual(dlg._widgets["mute_hotkey_status"].cget("text"), "● Active")
+            dlg._close()
+            root.update()
+        finally:
+            try:
+                root.destroy()
+            except Exception:
+                pass
+
+
 if __name__ == "__main__":
     unittest.main()

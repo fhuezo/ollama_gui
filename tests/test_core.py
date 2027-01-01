@@ -1067,7 +1067,7 @@ class TestBrainstormVoice(unittest.TestCase):
             files = list_project_files(str(p_godot))
             self.assertIn("README.md", files)
             self.assertIn("main.gd", files)
-            self.assertNotIn("icon.png", files)
+            self.assertIn("icon.png", files)
             self.assertNotIn("venv/skip.py", files)
 
             ctx_md, labels = build_context_from_project(str(p_godot), ["README.md", "main.gd"], max_chars=2000)

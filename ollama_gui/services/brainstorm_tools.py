@@ -153,6 +153,7 @@ _MUTATING_TOOLS = frozenset(
         "edit_file",
         "run_command",
         "remember_decision",
+        "save_brain_artifact",
         "update_model_settings",
         "update_brainstorm_settings",
         "add_mcp_server",
@@ -358,6 +359,7 @@ class BrainstormToolRegistry:
         on_tasks_updated: Callable[[list[TaskItem]], None] | None = None,
         brain_getter: Callable[[], ProjectBrain] | None = None,
         on_brain_updated: Callable[[], None] | None = None,
+        thread_id_getter: Callable[[], str] | None = None,
     ) -> None:
         self._project_root_getter = project_root_getter
         self._app = app
@@ -372,6 +374,8 @@ class BrainstormToolRegistry:
         self._on_tasks_updated = on_tasks_updated
         self._brain_getter = brain_getter
         self._on_brain_updated = on_brain_updated
+        self._thread_id_getter = thread_id_getter
+        self._thread_id: str = ""
         self._task_checklist = TaskChecklist()
         self.undo_manager = UndoManager()
         self._taint_lock = threading.Lock()
@@ -1025,7 +1029,7 @@ class BrainstormToolRegistry:
                     "limit": limit,
                     "format": "json",
                 },
-                headers={"User-Agent": "OllamaGUI/2.1.1 (local-desktop-client)"},
+                headers={"User-Agent": "OllamaGUI/2.1.2 (local-desktop-client)"},
                 timeout=12,
             )
             status_code = getattr(wiki_resp, "status_code", 200)
@@ -1752,13 +1756,18 @@ class BrainstormToolRegistry:
         # Strictly isolate workspace file access from web access so local secrets
         # cannot be exfiltrated via web_search/research_web/fetch_webpage.
         if clean_scope == "workspace":
-            ro_tools = self.get_ollama_tools(
-                include_files=True,
-                include_web=False,
-                include_self=False,
-                include_mcp=False,
-                plan_mode=True,
-            )
+            _ws_scope_disallowed = frozenset({"view_image", "save_brain_artifact"})
+            ro_tools = [
+                t
+                for t in self.get_ollama_tools(
+                    include_files=True,
+                    include_web=False,
+                    include_self=False,
+                    include_mcp=False,
+                    plan_mode=True,
+                )
+                if t.get("function", {}).get("name") not in _ws_scope_disallowed
+            ]
         else:
             _web_scope_disallowed = frozenset(
                 {
@@ -1984,7 +1993,7 @@ class BrainstormToolRegistry:
                 target_norm = os.path.normcase(str(Path(clean_target).resolve()))
             except OSError:
                 target_norm = os.path.normcase(clean_target)
-            for item in brain.list_assets(kind="all", limit=1000):
+            for item in brain.list_assets(kind="all", limit=2000):
                 item_norm = os.path.normcase(item.abs_path)
                 if item.abs_path == clean_target or item_norm == target_norm:
                     if item.kind != "image":
@@ -2004,10 +2013,41 @@ class BrainstormToolRegistry:
             detail = access_error or f"Image not found or outside allowed directories: {clean_target}"
             return ToolResult(ok=False, summary="Image not found", output=detail)
 
+        max_file_bytes = 25 * 1024 * 1024
+        max_pixels = 40_000_000
+        try:
+            file_size = resolved_path.stat().st_size
+        except OSError as exc:
+            return ToolResult(
+                ok=False,
+                summary="Invalid image",
+                output=f"Failed to stat image '{display_name}': {exc}",
+            )
+        if file_size > max_file_bytes:
+            return ToolResult(
+                ok=False,
+                summary="Image too large",
+                output=f"Image '{display_name}' exceeds the 25 MB limit ({file_size} bytes).",
+            )
+
         try:
             from PIL import Image
 
             with Image.open(resolved_path) as im:
+                raw_w, raw_h = im.size
+                if raw_w <= 0 or raw_h <= 0 or (raw_w * raw_h) > max_pixels:
+                    return ToolResult(
+                        ok=False,
+                        summary="Image too large",
+                        output=(
+                            f"Image '{display_name}' dimensions ({raw_w}x{raw_h}) "
+                            f"exceed the {max_pixels:,} pixel limit."
+                        ),
+                    )
+                try:
+                    im.draft("RGB", (1280, 1280))
+                except Exception:
+                    pass
                 work = im.copy()
             work.thumbnail((1280, 1280))
             if work.mode not in ("RGB", "RGBA"):
@@ -2093,10 +2133,15 @@ class BrainstormToolRegistry:
         out_parts = [header]
         char_count = len(header)
         max_chars = 12000
+        note = "\n[Output capped at 12000 chars; narrow start_line/end_line to read further.]"
+        trunc_marker = " ...[line truncated]\n"
         truncated = False
         for idx in range(start, actual_end + 1):
             entry = f"{idx}: {lines[idx - 1]}\n"
             if char_count + len(entry) > max_chars:
+                avail = max_chars - char_count - len(note) - len(trunc_marker)
+                if (idx == start and avail > 0) or avail > 60:
+                    out_parts.append(entry[:avail].rstrip("\n") + trunc_marker)
                 truncated = True
                 break
             out_parts.append(entry)
@@ -2104,7 +2149,6 @@ class BrainstormToolRegistry:
 
         output = "".join(out_parts).rstrip("\n")
         if truncated:
-            note = "\n[Output capped at 12000 chars; narrow start_line/end_line to read further.]"
             if len(output) + len(note) <= max_chars:
                 output += note
             else:
@@ -2139,7 +2183,12 @@ class BrainstormToolRegistry:
             )
 
         brain = self._get_brain()
-        asset = brain.save_artifact(clean_title, raw_content, tags=tags)
+        thread_id = ""
+        if self._thread_id_getter is not None:
+            thread_id = str(self._thread_id_getter() or "").strip()
+        elif getattr(self, "_thread_id", ""):
+            thread_id = str(getattr(self, "_thread_id", "") or "").strip()
+        asset = brain.save_artifact(clean_title, raw_content, thread_id=thread_id, tags=tags)
         if self._on_brain_updated is not None:
             try:
                 self._on_brain_updated()
@@ -2872,7 +2921,7 @@ class BrainstormToolRegistry:
         try:
             tainted_sensitive = self.is_web_tainted and (
                 name in SENSITIVE_CONFIG_TOOLS
-                or name == "remember_decision"
+                or name in ("remember_decision", "save_brain_artifact")
                 or name.startswith("mcp__")
             )
             if (self._permission_mode_getter is not None or tainted_sensitive) and name != "run_command":
@@ -2967,7 +3016,7 @@ class BrainstormToolRegistry:
 
             if (
                 res.ok
-                and name not in ("read_scratch", "search_scratch", "get_brainstorm_guide")
+                and name not in ("read_scratch", "search_scratch", "get_brainstorm_guide", "read_brain_asset")
                 and len(res.output) > self._offloader.threshold_chars
             ):
                 compact, scratch_id = self._offloader.maybe_offload(name, res.output)
