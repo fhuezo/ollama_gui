@@ -10,7 +10,7 @@ import customtkinter as ctk
 from ollama_gui.models.data_models import ChatMessage, ServerStatus
 from ollama_gui.services.model_manager import ModelManager
 from ollama_gui.services.ollama_client import OllamaClient
-from ollama_gui.utils import config, theme
+from ollama_gui.utils import config, icons, theme
 from ollama_gui.utils.formatting import format_ctx_short
 from ollama_gui.utils.threading_utils import run_in_thread
 from ollama_gui.views.components.tooltip import ToolTip
@@ -66,8 +66,10 @@ class ChatView(ctk.CTkFrame):
 
         ctk.CTkLabel(
             top,
-            text="💬 Chat",
-            font=ctk.CTkFont(size=24, weight="bold"),
+            text="  Chat",
+            image=icons.get_icon("chat", size=22, tone="blue"),
+            compound="left",
+            font=theme.font(theme.FONT_PAGE, "bold"),
             text_color=self.TEXT,
         ).grid(row=0, column=0, sticky="w")
 
@@ -78,25 +80,26 @@ class ChatView(ctk.CTkFrame):
             top,
             variable=self._model_var,
             values=["Loading..."],
-            width=240,
+            width=190,
             height=34,
             corner_radius=8,
             fg_color=self.CARD_BG,
             button_color=theme.SURFACE,
             button_hover_color=theme.SURFACE_HOVER,
             text_color=self.TEXT,
-            font=ctk.CTkFont(size=12),
+            font=theme.font(theme.FONT_CAPTION),
         )
-        self._model_dropdown.grid(row=0, column=1, padx=(14, 8), sticky="w")
+        self._model_dropdown.grid(row=0, column=1, padx=(12, 8), sticky="w")
 
         self._active_ctx_badge = ctk.CTkLabel(
             top,
             text="",
-            font=ctk.CTkFont(size=11, weight="bold"),
+            font=theme.font(theme.FONT_CAPTION, "bold"),
             text_color=self.BLUE,
             anchor="w",
         )
-        self._active_ctx_badge.grid(row=0, column=2, padx=6, sticky="w")
+        self._active_ctx_badge.grid(row=0, column=2, padx=4, sticky="w")
+        self._active_ctx_tooltip = ToolTip(self._active_ctx_badge, "")
 
         btn_frame = ctk.CTkFrame(top, fg_color="transparent")
         btn_frame.grid(row=0, column=3, sticky="e")
@@ -106,66 +109,75 @@ class ChatView(ctk.CTkFrame):
             btn_frame,
             text="Multi-turn",
             variable=self._multi_turn_var,
-            font=ctk.CTkFont(size=11),
+            font=theme.font(theme.FONT_CAPTION),
             text_color=self.TEXT_DIM,
             progress_color=self.BLUE,
-            width=82,
-        ).pack(side="left", padx=(0, 8))
+            width=80,
+        ).pack(side="left", padx=(0, 6))
 
+        self._copy_icon = icons.get_icon("copy", size=16, tone="default")
+        self._check_icon = icons.get_icon("check", size=16, tone="green")
         self._copy_last_btn = ctk.CTkButton(
             btn_frame,
-            text="📋 Copy Last",
-            width=92,
-            height=30,
+            text="",
+            image=self._copy_icon,
+            width=32,
+            height=32,
             corner_radius=8,
-            font=ctk.CTkFont(size=11),
             fg_color=theme.SURFACE,
             hover_color=theme.SURFACE_HOVER,
-            text_color=self.TEXT,
             command=self._copy_last_response,
         )
-        self._copy_last_btn.pack(side="left", padx=3)
+        self._copy_last_btn.pack(side="left", padx=2)
+        ToolTip(self._copy_last_btn, "Copy last assistant response")
 
-        ctk.CTkButton(
+        clear_btn = ctk.CTkButton(
             btn_frame,
-            text="🗑 Clear",
-            width=72,
-            height=30,
+            text="",
+            image=icons.get_icon("trash", size=16, tone="default"),
+            width=32,
+            height=32,
             corner_radius=8,
-            font=ctk.CTkFont(size=11),
             fg_color=theme.SURFACE,
             hover_color=theme.SURFACE_HOVER,
-            text_color=self.TEXT,
             command=self._clear_chat,
-        ).pack(side="left", padx=3)
+        )
+        clear_btn.pack(side="left", padx=2)
+        ToolTip(clear_btn, "Clear chat history")
 
         self._sys_toggle_btn = ctk.CTkButton(
             btn_frame,
-            text="⚙ System Prompt ●",
-            width=136,
-            height=30,
+            text="System ●",
+            image=icons.get_icon("edit", size=15, tone="default"),
+            compound="left",
+            width=96,
+            height=32,
             corner_radius=8,
-            font=ctk.CTkFont(size=11),
+            font=theme.font(theme.FONT_CAPTION),
             fg_color=theme.SURFACE,
             hover_color=theme.SURFACE_HOVER,
             text_color=self.TEXT,
             command=self._toggle_system_prompt,
         )
-        self._sys_toggle_btn.pack(side="left", padx=3)
+        self._sys_toggle_btn.pack(side="left", padx=2)
+        ToolTip(self._sys_toggle_btn, "Show or hide active system prompt")
 
         self._params_toggle_btn = ctk.CTkButton(
             btn_frame,
-            text="⚙ Model Settings",
-            width=126,
-            height=30,
+            text="Settings",
+            image=icons.get_icon("settings", size=15, tone="default"),
+            compound="left",
+            width=94,
+            height=32,
             corner_radius=8,
-            font=ctk.CTkFont(size=11),
+            font=theme.font(theme.FONT_CAPTION),
             fg_color=theme.SURFACE,
             hover_color=theme.SURFACE_HOVER,
             text_color=self.TEXT,
             command=self._toggle_params,
         )
-        self._params_toggle_btn.pack(side="left", padx=(3, 0))
+        self._params_toggle_btn.pack(side="left", padx=(2, 0))
+        ToolTip(self._params_toggle_btn, "Toggle model sampling and context parameters")
 
         # System prompt drawer (hidden by default, still active when non-empty!)
         self._sys_frame = ctk.CTkFrame(self, fg_color=self.CARD_BG, corner_radius=8, border_width=1, border_color=theme.BORDER)
@@ -176,16 +188,16 @@ class ChatView(ctk.CTkFrame):
         ctk.CTkLabel(
             sys_hdr,
             text="Active System Prompt (applies even when collapsed):",
-            font=ctk.CTkFont(size=11, weight="bold"),
+            font=theme.font(theme.FONT_CAPTION, "bold"),
             text_color=self.TEXT_DIM,
         ).pack(side="left")
         ctk.CTkButton(
             sys_hdr,
             text="Load Model Default",
-            width=125,
-            height=24,
+            width=136,
+            height=26,
             corner_radius=6,
-            font=ctk.CTkFont(size=10),
+            font=theme.font(theme.FONT_MICRO),
             fg_color=theme.SURFACE,
             hover_color=theme.SURFACE_HOVER,
             text_color=self.TEXT,
@@ -194,10 +206,10 @@ class ChatView(ctk.CTkFrame):
 
         self._sys_entry = ctk.CTkTextbox(
             self._sys_frame,
-            height=60,
+            height=64,
             fg_color=theme.INPUT_BG,
             text_color=self.TEXT,
-            font=ctk.CTkFont(size=12),
+            font=theme.font(theme.FONT_BODY),
             wrap="word",
             border_color=theme.BORDER_STRONG,
             border_width=1,
@@ -218,7 +230,7 @@ class ChatView(ctk.CTkFrame):
         ctk.CTkLabel(
             presets_frame,
             text="Presets:",
-            font=ctk.CTkFont(size=11, weight="bold"),
+            font=theme.font(theme.FONT_CAPTION, "bold"),
             text_color=self.TEXT,
         ).pack(side="left", padx=(0, 8))
 
@@ -227,12 +239,12 @@ class ChatView(ctk.CTkFrame):
             values=["Default", "Coding", "Reasoning", "Creative"],
             command=self._on_preset_changed,
             fg_color=theme.INPUT_BG,
-            selected_color=self.BLUE,
-            selected_hover_color=theme.BLUE_HOVER,
+            selected_color=theme.BLUE_BTN,
+            selected_hover_color=theme.BLUE_BTN_HOVER,
             unselected_color=theme.SURFACE,
             unselected_hover_color=theme.SURFACE_HOVER,
             text_color=self.TEXT,
-            font=ctk.CTkFont(size=11, weight="bold"),
+            font=theme.font(theme.FONT_CAPTION, "bold"),
             height=28,
         )
         self._preset_btn.pack(side="left")
@@ -243,11 +255,11 @@ class ChatView(ctk.CTkFrame):
             presets_frame,
             text="Show Thinking Trace",
             variable=self._show_thinking_var,
-            font=ctk.CTkFont(size=11),
+            font=theme.font(theme.FONT_CAPTION),
             text_color=self.TEXT_DIM,
-            fg_color=self.BLUE,
-            hover_color=theme.BLUE_HOVER,
-            height=20,
+            fg_color=theme.BLUE_BTN,
+            hover_color=theme.BLUE_BTN_HOVER,
+            height=22,
         ).pack(side="right")
 
         ctx_tip = (
@@ -268,8 +280,8 @@ class ChatView(ctk.CTkFrame):
         ctx_frame.grid(row=1, column=0, padx=12, pady=(4, 12), sticky="nsew")
         ctx_title = ctk.CTkFrame(ctx_frame, fg_color="transparent")
         ctx_title.pack(fill="x")
-        ctk.CTkLabel(ctx_title, text="Context (num_ctx)", font=ctk.CTkFont(size=11, weight="bold"), text_color=self.TEXT).pack(side="left")
-        ci = ctk.CTkLabel(ctx_title, text="ⓘ", font=ctk.CTkFont(size=11), text_color=self.BLUE, cursor="hand2")
+        ctk.CTkLabel(ctx_title, text="Context (num_ctx)", font=theme.font(theme.FONT_CAPTION, "bold"), text_color=self.TEXT).pack(side="left")
+        ci = ctk.CTkLabel(ctx_title, text="ⓘ", font=theme.font(theme.FONT_CAPTION), text_color=self.BLUE, cursor="hand2")
         ci.pack(side="left", padx=4)
         ToolTip(ci, ctx_tip)
 
@@ -279,11 +291,11 @@ class ChatView(ctk.CTkFrame):
             variable=self._ctx_var,
             values=self.CTX_VALUES,
             width=140,
-            height=28,
+            height=30,
             fg_color=theme.INPUT_BG,
             button_color=theme.SURFACE,
             text_color=self.TEXT,
-            font=ctk.CTkFont(size=11),
+            font=theme.font(theme.FONT_CAPTION),
             command=self._on_param_changed,
         ).pack(anchor="w", pady=(4, 0))
 
@@ -292,11 +304,11 @@ class ChatView(ctk.CTkFrame):
         temp_frame.grid(row=1, column=1, padx=12, pady=(4, 12), sticky="nsew")
         temp_title = ctk.CTkFrame(temp_frame, fg_color="transparent")
         temp_title.pack(fill="x")
-        ctk.CTkLabel(temp_title, text="Temperature", font=ctk.CTkFont(size=11, weight="bold"), text_color=self.TEXT).pack(side="left")
-        ti = ctk.CTkLabel(temp_title, text="ⓘ", font=ctk.CTkFont(size=11), text_color=self.BLUE, cursor="hand2")
+        ctk.CTkLabel(temp_title, text="Temperature", font=theme.font(theme.FONT_CAPTION, "bold"), text_color=self.TEXT).pack(side="left")
+        ti = ctk.CTkLabel(temp_title, text="ⓘ", font=theme.font(theme.FONT_CAPTION), text_color=self.BLUE, cursor="hand2")
         ti.pack(side="left", padx=4)
         ToolTip(ti, temp_tip)
-        self._temp_lbl = ctk.CTkLabel(temp_title, text="0.7", font=ctk.CTkFont(size=11), text_color=self.BLUE)
+        self._temp_lbl = ctk.CTkLabel(temp_title, text="0.7", font=theme.font(theme.FONT_CAPTION), text_color=self.BLUE)
         self._temp_lbl.pack(side="right")
 
         self._temp_slider = ctk.CTkSlider(
@@ -313,15 +325,15 @@ class ChatView(ctk.CTkFrame):
             command=self._on_temp_slider,
         )
         self._temp_slider.set(0.7)
-        self._temp_slider.pack(anchor="w", pady=(6, 0))
+        self._temp_slider.pack(anchor="w", pady=(8, 0))
 
         # Col 2: num_predict
         predict_frame = ctk.CTkFrame(self._params_frame, fg_color="transparent")
         predict_frame.grid(row=1, column=2, padx=12, pady=(4, 12), sticky="nsew")
         predict_title = ctk.CTkFrame(predict_frame, fg_color="transparent")
         predict_title.pack(fill="x")
-        ctk.CTkLabel(predict_title, text="Max Tokens", font=ctk.CTkFont(size=11, weight="bold"), text_color=self.TEXT).pack(side="left")
-        pi = ctk.CTkLabel(predict_title, text="ⓘ", font=ctk.CTkFont(size=11), text_color=self.BLUE, cursor="hand2")
+        ctk.CTkLabel(predict_title, text="Max Tokens", font=theme.font(theme.FONT_CAPTION, "bold"), text_color=self.TEXT).pack(side="left")
+        pi = ctk.CTkLabel(predict_title, text="ⓘ", font=theme.font(theme.FONT_CAPTION), text_color=self.BLUE, cursor="hand2")
         pi.pack(side="left", padx=4)
         ToolTip(pi, predict_tip)
 
@@ -330,12 +342,12 @@ class ChatView(ctk.CTkFrame):
             predict_frame,
             variable=self._predict_var,
             values=["Default (Infinite)", "512", "1024", "2048", "4096", "8192"],
-            width=135,
-            height=28,
+            width=140,
+            height=30,
             fg_color=theme.INPUT_BG,
             button_color=theme.SURFACE,
             text_color=self.TEXT,
-            font=ctk.CTkFont(size=11),
+            font=theme.font(theme.FONT_CAPTION),
             command=self._on_param_changed,
         ).pack(anchor="w", pady=(4, 0))
 
@@ -344,8 +356,8 @@ class ChatView(ctk.CTkFrame):
         eff_frame.grid(row=1, column=3, padx=12, pady=(4, 12), sticky="nsew")
         eff_title = ctk.CTkFrame(eff_frame, fg_color="transparent")
         eff_title.pack(fill="x")
-        ctk.CTkLabel(eff_title, text="Thinking / Effort", font=ctk.CTkFont(size=11, weight="bold"), text_color=self.TEXT).pack(side="left")
-        ei = ctk.CTkLabel(eff_title, text="ⓘ", font=ctk.CTkFont(size=11), text_color=self.BLUE, cursor="hand2")
+        ctk.CTkLabel(eff_title, text="Thinking / Effort", font=theme.font(theme.FONT_CAPTION, "bold"), text_color=self.TEXT).pack(side="left")
+        ei = ctk.CTkLabel(eff_title, text="ⓘ", font=theme.font(theme.FONT_CAPTION), text_color=self.BLUE, cursor="hand2")
         ei.pack(side="left", padx=4)
         ToolTip(ei, effort_tip)
 
@@ -354,12 +366,12 @@ class ChatView(ctk.CTkFrame):
             eff_frame,
             variable=self._effort_var,
             values=self.EFFORT_VALUES,
-            width=120,
-            height=28,
+            width=125,
+            height=30,
             fg_color=theme.INPUT_BG,
             button_color=theme.SURFACE,
             text_color=self.TEXT,
-            font=ctk.CTkFont(size=11),
+            font=theme.font(theme.FONT_CAPTION),
             command=self._on_param_changed,
         ).pack(anchor="w", pady=(4, 0))
 
@@ -369,7 +381,7 @@ class ChatView(ctk.CTkFrame):
             fg_color=self.CARD_BG,
             corner_radius=12,
             text_color=self.TEXT,
-            font=ctk.CTkFont(family="Consolas", size=13),
+            font=theme.font(theme.FONT_BODY_LG),
             wrap="word",
             state="disabled",
             border_color=theme.BORDER_STRONG,
@@ -385,10 +397,10 @@ class ChatView(ctk.CTkFrame):
 
         self._input_box = ctk.CTkTextbox(
             input_frame,
-            height=62,
+            height=64,
             fg_color=theme.INPUT_BG,
             text_color=self.TEXT,
-            font=ctk.CTkFont(family="Consolas", size=13),
+            font=theme.font(theme.FONT_BODY_LG),
             wrap="word",
             border_width=0,
         )
@@ -396,26 +408,52 @@ class ChatView(ctk.CTkFrame):
         self._input_box.bind("<Shift-Return>", lambda e: None)
         self._input_box.bind("<Return>", self._on_enter)
 
+        self._send_icon = icons.get_icon("send", size=16, tone="on_accent")
+        self._stop_icon = icons.get_icon("stop", size=16, tone="on_accent")
         self._send_btn = ctk.CTkButton(
             input_frame,
-            text="Send ➤",
-            width=90,
+            text="Send",
+            image=self._send_icon,
+            compound="left",
+            width=96,
             height=40,
             corner_radius=8,
-            font=ctk.CTkFont(size=13, weight="bold"),
-            fg_color=self.BLUE,
-            hover_color=theme.BLUE_HOVER,
+            font=theme.font(theme.FONT_BODY, "bold"),
+            fg_color=theme.BLUE_BTN,
+            hover_color=theme.BLUE_BTN_HOVER,
+            text_color="#ffffff",
             command=self._on_send_or_stop,
         )
         self._send_btn.grid(row=0, column=1, padx=12, pady=10)
 
     def apply_theme_tags(self) -> None:
-        """Apply resolved theme colors to CTkTextbox tags."""
-        self._chat_area.tag_config("user", foreground=theme.get_tk_color(theme.BLUE))
-        self._chat_area.tag_config("assistant", foreground=theme.get_tk_color(theme.GREEN))
-        self._chat_area.tag_config("dim", foreground=theme.get_tk_color(theme.TEXT_DIM))
-        self._chat_area.tag_config("thinking", foreground=theme.get_tk_color(theme.THINK_TEXT))
-        self._chat_area.tag_config("thinking_hdr", foreground=theme.get_tk_color(theme.AMBER))
+        """Apply resolved theme colors and scaled fonts to underlying Tk textbox tags."""
+        tb = self._chat_area._textbox
+        tb.tag_configure(
+            "user",
+            foreground=theme.get_tk_color(theme.BLUE),
+            font=theme.tk_font(theme.FONT_BODY_LG, "bold", widget=tb),
+        )
+        tb.tag_configure(
+            "assistant",
+            foreground=theme.get_tk_color(theme.GREEN),
+            font=theme.tk_font(theme.FONT_BODY_LG, "bold", widget=tb),
+        )
+        tb.tag_configure(
+            "dim",
+            foreground=theme.get_tk_color(theme.TEXT_DIM),
+            font=theme.tk_font(theme.FONT_CAPTION, mono=True, widget=tb),
+        )
+        tb.tag_configure(
+            "thinking",
+            foreground=theme.get_tk_color(theme.THINK_TEXT),
+            font=theme.tk_font(theme.FONT_BODY, mono=True, widget=tb),
+        )
+        tb.tag_configure(
+            "thinking_hdr",
+            foreground=theme.get_tk_color(theme.AMBER),
+            font=theme.tk_font(theme.FONT_BODY, "bold", widget=tb),
+        )
 
     def _on_enter(self, event) -> str:
         if not event.state & 0x1:
@@ -426,7 +464,7 @@ class ChatView(ctk.CTkFrame):
     def _on_send_or_stop(self) -> None:
         if self._generating:
             self._stop_event.set()
-            self._send_btn.configure(state="disabled", text="Stopping...")
+            self._send_btn.configure(state="disabled", text="Stopping...", image=None)
         else:
             self._send_message()
 
@@ -446,7 +484,7 @@ class ChatView(ctk.CTkFrame):
         display_names = []
 
         for m in models:
-            display = f"🏷️ {m.nickname} ({m.name})" if m.nickname else m.name
+            display = f"{m.nickname} ({m.name})" if m.nickname else m.name
             self._display_to_model[display] = m.name
             self._model_to_display[m.name] = display
             display_names.append(display)
@@ -509,6 +547,7 @@ class ChatView(ctk.CTkFrame):
         model_name = self._current_model_name()
         if not model_name or model_name in ("Select a model...", "Loading...", "No models available"):
             self._active_ctx_badge.configure(text="")
+            self._active_ctx_tooltip.text = ""
             return
 
         status = getattr(self._app.monitor, "last_status", None)
@@ -520,20 +559,22 @@ class ChatView(ctk.CTkFrame):
             ctx_val = running_model.active_context_length
             ctx_k = format_ctx_short(ctx_val)
             self._active_ctx_badge.configure(
-                text=f"⚡ Active in VRAM: {ctx_val:,} ({ctx_k})",
+                text=f"● {ctx_k} VRAM",
                 text_color=self.GREEN,
             )
+            self._active_ctx_tooltip.text = f"Active in VRAM: {ctx_val:,} tokens ({ctx_k})"
         else:
             saved_ctx = config.get_model_context(model_name, 8192)
             ctx_k = format_ctx_short(saved_ctx)
             self._active_ctx_badge.configure(
-                text=f"⚙️ Saved Context: {saved_ctx:,} ({ctx_k})",
+                text=f"{ctx_k} saved",
                 text_color=self.BLUE,
             )
+            self._active_ctx_tooltip.text = f"Saved default context: {saved_ctx:,} tokens ({ctx_k})"
 
     def _update_sys_indicator(self) -> None:
         has_sys = bool(self._sys_entry.get("1.0", "end").strip())
-        self._sys_toggle_btn.configure(text="⚙ System Prompt ●" if has_sys else "⚙ System Prompt")
+        self._sys_toggle_btn.configure(text="System ●" if has_sys else "System")
 
     def _load_model_default_system(self) -> None:
         model_name = self._current_model_name()
@@ -635,10 +676,10 @@ class ChatView(ctk.CTkFrame):
             self.update()
         except Exception:
             pass
-        self._copy_last_btn.configure(text="✓ Copied!", text_color=self.GREEN)
+        self._copy_last_btn.configure(image=self._check_icon)
         self.after(
             1500,
-            lambda: self.winfo_exists() and self._copy_last_btn.configure(text="📋 Copy Last", text_color=self.TEXT),
+            lambda: self.winfo_exists() and self._copy_last_btn.configure(image=self._copy_icon),
         )
 
     def _append_text(self, text: str, tag: str = "") -> None:
@@ -708,8 +749,7 @@ class ChatView(ctk.CTkFrame):
         self._append_text("You:\n", "user")
         self._append_text(f"{prompt}\n\n")
 
-        header_name = selected_display.replace("🏷️ ", "")
-        self._append_text(f"{header_name}:\n", "assistant")
+        self._append_text(f"{selected_display}:\n", "assistant")
 
         # System prompt ALWAYS applies when non-empty, even when drawer is collapsed
         system = self._sys_entry.get("1.0", "end").strip() or None
@@ -750,9 +790,10 @@ class ChatView(ctk.CTkFrame):
         self._in_thinking_block = False
         self._send_btn.configure(
             state="normal",
-            text="⏹ Stop",
-            fg_color=theme.RED,
-            hover_color=theme.RED_HOVER,
+            text="Stop",
+            image=self._stop_icon,
+            fg_color=theme.RED_BTN,
+            hover_color=theme.RED_BTN_HOVER,
         )
 
         def _chat_worker():
@@ -789,7 +830,7 @@ class ChatView(ctk.CTkFrame):
             if thinking and self._show_thinking_var.get():
                 if not self._in_thinking_block:
                     self._in_thinking_block = True
-                    self._append_text("💭 Thinking:\n", "thinking_hdr")
+                    self._append_text("Thinking:\n", "thinking_hdr")
                 self._append_text(thinking, "thinking")
             if content:
                 if self._in_thinking_block:
@@ -803,9 +844,10 @@ class ChatView(ctk.CTkFrame):
         self._generating = False
         self._send_btn.configure(
             state="normal",
-            text="Send ➤",
-            fg_color=self.BLUE,
-            hover_color=theme.BLUE_HOVER,
+            text="Send",
+            image=self._send_icon,
+            fg_color=theme.BLUE_BTN,
+            hover_color=theme.BLUE_BTN_HOVER,
         )
         self._append_text("\n")
 
@@ -819,7 +861,7 @@ class ChatView(ctk.CTkFrame):
             self._messages.append(ChatMessage(role="assistant", content=content, thinking=thinking, meta=self._last_meta))
 
         if aborted:
-            self._append_text("⏹ Generation stopped by user.\n", "dim")
+            self._append_text("Generation stopped by user.\n", "dim")
             return
 
         meta = result.get("meta") or self._last_meta
@@ -831,7 +873,7 @@ class ChatView(ctk.CTkFrame):
             tps = (eval_tokens / (eval_dur / 1e9)) if eval_dur > 0 else 0.0
             pct = (total_tokens / active_ctx * 100) if active_ctx > 0 else 0.0
             stats_line = (
-                f"📊 Context: {prompt_tokens} prompt + {eval_tokens} output = "
+                f"Context: {prompt_tokens} prompt + {eval_tokens} output = "
                 f"{total_tokens} / {active_ctx:,} tokens ({pct:.1f}%) · {tps:.1f} tok/s\n"
             )
             self._append_text(stats_line, "dim")
@@ -840,8 +882,9 @@ class ChatView(ctk.CTkFrame):
         self._generating = False
         self._send_btn.configure(
             state="normal",
-            text="Send ➤",
-            fg_color=self.BLUE,
-            hover_color=theme.BLUE_HOVER,
+            text="Send",
+            image=self._send_icon,
+            fg_color=theme.BLUE_BTN,
+            hover_color=theme.BLUE_BTN_HOVER,
         )
-        self._append_text(f"\n❌ Error: {msg}\n", "dim")
+        self._append_text(f"\nError: {msg}\n", "dim")

@@ -13,6 +13,16 @@ if TYPE_CHECKING:
     from ollama_gui.app import OllamaGUI
 
 
+_SCALE_PRESETS: dict[str, float] = {
+    "90%": 0.90,
+    "100%": 1.00,
+    "110%": 1.10,
+    "125%": 1.25,
+    "140%": 1.40,
+    "150%": 1.50,
+}
+
+
 class SettingsView(ctk.CTkFrame):
     """Configuration panel persisted to ~/.ollama_gui/config.json."""
 
@@ -36,7 +46,7 @@ class SettingsView(ctk.CTkFrame):
         ctk.CTkLabel(
             self,
             text="Settings",
-            font=ctk.CTkFont(size=24, weight="bold"),
+            font=theme.font(theme.FONT_PAGE, "bold"),
             text_color=self.TEXT,
         ).grid(row=0, column=0, sticky="w", padx=24, pady=(24, 10))
 
@@ -46,7 +56,7 @@ class SettingsView(ctk.CTkFrame):
             scrollbar_button_color=theme.SURFACE,
             scrollbar_button_hover_color=theme.SURFACE_HOVER,
         )
-        self._scroll.grid(row=1, column=0, sticky="nsew", padx=12, pady=(0, 12))
+        self._scroll.grid(row=1, column=0, sticky="nsew", padx=24, pady=(0, 12))
         self._scroll.grid_columnconfigure(0, weight=1)
 
         # --- Server URL ---
@@ -54,13 +64,13 @@ class SettingsView(ctk.CTkFrame):
         ctk.CTkLabel(
             card1,
             text="Ollama Server URL",
-            font=ctk.CTkFont(size=14, weight="bold"),
+            font=theme.font(theme.FONT_BODY_LG, "bold"),
             text_color=self.TEXT,
         ).pack(anchor="w", padx=20, pady=(16, 4))
         ctk.CTkLabel(
             card1,
             text="The base URL where Ollama is running",
-            font=ctk.CTkFont(size=11),
+            font=theme.font(theme.FONT_CAPTION),
             text_color=self.TEXT_DIM,
         ).pack(anchor="w", padx=20, pady=(0, 8))
 
@@ -76,17 +86,23 @@ class SettingsView(ctk.CTkFrame):
             text_color=self.TEXT,
         ).pack(anchor="w", padx=20, pady=(0, 16))
 
-        # --- Appearance ---
+        # --- Appearance & Display Scale ---
         card2 = self._card(row=1)
         ctk.CTkLabel(
             card2,
             text="Appearance",
-            font=ctk.CTkFont(size=14, weight="bold"),
+            font=theme.font(theme.FONT_BODY_LG, "bold"),
             text_color=self.TEXT,
         ).pack(anchor="w", padx=20, pady=(16, 4))
+        ctk.CTkLabel(
+            card2,
+            text="Switch theme with live preview, or adjust UI scale for high-DPI displays.",
+            font=theme.font(theme.FONT_CAPTION),
+            text_color=self.TEXT_DIM,
+        ).pack(anchor="w", padx=20, pady=(0, 8))
 
         theme_frame = ctk.CTkFrame(card2, fg_color="transparent")
-        theme_frame.pack(anchor="w", padx=20, pady=(4, 16))
+        theme_frame.pack(anchor="w", padx=20, pady=(4, 14))
 
         self._theme_var = ctk.StringVar(value=config.get("theme"))
         for label in ["dark", "light", "system"]:
@@ -95,12 +111,53 @@ class SettingsView(ctk.CTkFrame):
                 text=label.capitalize(),
                 variable=self._theme_var,
                 value=label,
-                font=ctk.CTkFont(size=13),
+                font=theme.font(theme.FONT_BODY),
                 text_color=self.TEXT,
                 fg_color=self.BLUE,
                 hover_color=theme.BLUE_HOVER,
                 border_color=theme.BORDER_STRONG,
+                command=self._on_theme_preview,
             ).pack(side="left", padx=(0, 16))
+
+        ctk.CTkLabel(
+            card2,
+            text="Display & UI Scale",
+            font=theme.font(theme.FONT_BODY, "bold"),
+            text_color=self.TEXT,
+        ).pack(anchor="w", padx=20, pady=(4, 4))
+
+        scale_row = ctk.CTkFrame(card2, fg_color="transparent")
+        scale_row.pack(anchor="w", padx=20, pady=(2, 4))
+
+        self._ui_scale_seg = ctk.CTkSegmentedButton(
+            scale_row,
+            values=list(_SCALE_PRESETS.keys()),
+            font=theme.font(theme.FONT_CAPTION, "bold"),
+            fg_color=theme.SURFACE,
+            selected_color=theme.BLUE_BTN,
+            selected_hover_color=theme.BLUE_BTN_HOVER,
+            unselected_color=theme.SURFACE,
+            unselected_hover_color=theme.SURFACE_HOVER,
+            text_color=self.TEXT,
+            command=self._on_ui_scale_selected,
+        )
+        self._ui_scale_seg.pack(side="left")
+
+        self._ui_scale_readout = ctk.CTkLabel(
+            scale_row,
+            text="",
+            font=theme.font(theme.FONT_CAPTION, "bold"),
+            text_color=self.BLUE,
+        )
+        self._ui_scale_readout.pack(side="left", padx=(12, 0))
+        self.set_ui_scale_display(float(config.get("ui_scale") or 1.0))
+
+        ctk.CTkLabel(
+            card2,
+            text="Keyboard shortcuts: Ctrl+= / Ctrl+- / Ctrl+0",
+            font=theme.font(theme.FONT_CAPTION),
+            text_color=self.TEXT_DIM,
+        ).pack(anchor="w", padx=20, pady=(2, 16))
 
         # --- Refresh Interval ---
         card3 = self._card(row=2)
@@ -177,7 +234,7 @@ class SettingsView(ctk.CTkFrame):
         ctk.CTkLabel(
             card5,
             text="Automatically load a saved Workspace Profile when Ollama GUI detects an online server on launch.",
-            font=ctk.CTkFont(size=11),
+            font=theme.font(theme.FONT_CAPTION),
             text_color=self.TEXT_DIM,
         ).pack(anchor="w", padx=20, pady=(0, 8))
 
@@ -208,7 +265,7 @@ class SettingsView(ctk.CTkFrame):
         ctk.CTkLabel(
             card6,
             text="Keep Brainstorm hotkeys, Hands-Free voice, and the API gateway running in the background when you close the window.",
-            font=ctk.CTkFont(size=11),
+            font=theme.font(theme.FONT_CAPTION),
             text_color=self.TEXT_DIM,
         ).pack(anchor="w", padx=20, pady=(0, 8))
 
@@ -217,7 +274,7 @@ class SettingsView(ctk.CTkFrame):
             card6,
             text="Minimize to system tray when closing window",
             variable=self._tray_var,
-            font=ctk.CTkFont(size=12),
+            font=theme.font(theme.FONT_CAPTION),
             text_color=self.TEXT,
             progress_color=self.BLUE,
         ).pack(anchor="w", padx=20, pady=(0, 16))
@@ -233,7 +290,7 @@ class SettingsView(ctk.CTkFrame):
         ctk.CTkLabel(
             card7,
             text="Default Brainstorm agent permission mode on startup (can be overridden per session).",
-            font=ctk.CTkFont(size=11),
+            font=theme.font(theme.FONT_CAPTION),
             text_color=self.TEXT_DIM,
         ).pack(anchor="w", padx=20, pady=(0, 8))
 
@@ -275,7 +332,7 @@ class SettingsView(ctk.CTkFrame):
                 "alongside GPU VRAM (sends use_mmap: false when loading or chatting). "
                 "Reload active models for changes to take effect."
             ),
-            font=ctk.CTkFont(size=11),
+            font=theme.font(theme.FONT_CAPTION),
             text_color=self.TEXT_DIM,
             wraplength=680,
             justify="left",
@@ -286,14 +343,14 @@ class SettingsView(ctk.CTkFrame):
             card8,
             text="Disable mmap (save system RAM on Windows)",
             variable=self._disable_mmap_var,
-            font=ctk.CTkFont(size=12),
+            font=theme.font(theme.FONT_CAPTION),
             text_color=self.TEXT,
             progress_color=self.BLUE,
         ).pack(anchor="w", padx=20, pady=(0, 16))
 
         # --- Save button ---
         save_row = ctk.CTkFrame(self._scroll, fg_color="transparent")
-        save_row.grid(row=8, column=0, sticky="w", padx=12, pady=(12, 16))
+        save_row.grid(row=8, column=0, sticky="w", padx=0, pady=(12, 16))
 
         ctk.CTkButton(
             save_row,
@@ -301,16 +358,16 @@ class SettingsView(ctk.CTkFrame):
             width=160,
             height=40,
             corner_radius=8,
-            font=ctk.CTkFont(size=14, weight="bold"),
-            fg_color=self.BLUE,
-            hover_color=theme.BLUE_HOVER,
+            font=theme.font(theme.FONT_BODY_LG, "bold"),
+            fg_color=theme.BLUE_BTN,
+            hover_color=theme.BLUE_BTN_HOVER,
             command=self._save,
         ).pack(side="left")
 
         self._save_msg = ctk.CTkLabel(
             save_row,
             text="",
-            font=ctk.CTkFont(size=12),
+            font=theme.font(theme.FONT_CAPTION),
             text_color=self.GREEN,
         )
         self._save_msg.pack(side="left", padx=14)
@@ -323,8 +380,30 @@ class SettingsView(ctk.CTkFrame):
             border_width=1,
             border_color=self.BORDER,
         )
-        card.grid(row=row, column=0, sticky="ew", padx=12, pady=6)
+        card.grid(row=row, column=0, sticky="ew", padx=0, pady=6)
         return card
+
+    def set_ui_scale_display(self, scale: float) -> None:
+        """Sync the UI scale segmented button and readout label with *scale*."""
+        pct = round(float(scale) * 100)
+        matched = ""
+        for label, preset in _SCALE_PRESETS.items():
+            if abs(float(scale) - preset) < 0.015:
+                matched = label
+                break
+        if hasattr(self, "_ui_scale_seg"):
+            self._ui_scale_seg.set(matched)
+        if hasattr(self, "_ui_scale_readout"):
+            self._ui_scale_readout.configure(text=f"{pct}%")
+
+    def _on_ui_scale_selected(self, label: str) -> None:
+        scale = _SCALE_PRESETS.get(label)
+        if scale is not None and hasattr(self._app, "apply_ui_scale"):
+            self._app.apply_ui_scale(scale)
+
+    def _on_theme_preview(self) -> None:
+        ctk.set_appearance_mode(self._theme_var.get())
+        self._app.on_theme_changed()
 
     def refresh_profiles(self) -> None:
         """Reload available workspace profiles into the startup dropdown."""

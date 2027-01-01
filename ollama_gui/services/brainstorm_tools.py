@@ -1029,7 +1029,7 @@ class BrainstormToolRegistry:
                     "limit": limit,
                     "format": "json",
                 },
-                headers={"User-Agent": "OllamaGUI/2.1.2 (local-desktop-client)"},
+                headers={"User-Agent": "OllamaGUI/2.2.0 (local-desktop-client)"},
                 timeout=12,
             )
             status_code = getattr(wiki_resp, "status_code", 200)

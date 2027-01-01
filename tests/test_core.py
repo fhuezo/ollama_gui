@@ -385,9 +385,10 @@ class TestDataModels(unittest.TestCase):
                 modified_at="",
             )
             card = ModelCard(root, model=model)
-            self.assertEqual(card._copy_btn.cget("text"), "📋")
+            self.assertEqual(card._copy_btn.cget("text"), "")
+            self.assertIs(card._copy_btn.cget("image"), card._copy_icon)
             card._copy_model_name()
-            self.assertEqual(card._copy_btn.cget("text"), "✓")
+            self.assertIs(card._copy_btn.cget("image"), card._check_icon)
         finally:
             root.destroy()
 

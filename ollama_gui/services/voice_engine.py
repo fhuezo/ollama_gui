@@ -6,6 +6,7 @@ and non-voice installations continue to work without optional dependencies.
 
 from __future__ import annotations
 
+import inspect
 import logging
 from logging.handlers import RotatingFileHandler
 import os
@@ -15,9 +16,15 @@ import threading
 import time
 from pathlib import Path
 from typing import Any, Callable
+import weakref
 
 import requests
 
+from ollama_gui.services.pocket_tts import (
+    POCKET_MODEL_FILE,
+    POCKET_VOICES as POCKET_VOICES,
+    PocketTTSEngine,
+)
 from ollama_gui.services.smart_turn import SMART_TURN_MODEL_FILE, SmartTurnDetector
 
 VOICE_MODELS_DIR = Path.home() / ".ollama_gui" / "voice_models"
@@ -80,6 +87,20 @@ KOKORO_VOICES_URL = (
     "model-files-v1.0/voices-v1.0.bin"
 )
 
+TTS_ENGINES: tuple[str, ...] = ("kokoro", "pocket")
+
+KOKORO_BLENDED_VOICES: tuple[str, ...] = (
+    "af_heart+af_bella",
+    "af_bella+af_sarah",
+    "am_michael+bm_george",
+)
+
+_KOKORO_BLEND_DEFAULTS: dict[str, tuple[tuple[str, float], ...]] = {
+    "af_heart+af_bella": (("af_heart", 0.60), ("af_bella", 0.40)),
+    "af_bella+af_sarah": (("af_bella", 0.55), ("af_sarah", 0.45)),
+    "am_michael+bm_george": (("am_michael", 0.65), ("bm_george", 0.35)),
+}
+
 KOKORO_VOICES = [
     "af_heart",
     "af_bella",
@@ -89,6 +110,7 @@ KOKORO_VOICES = [
     "am_michael",
     "bf_emma",
     "bm_george",
+    *KOKORO_BLENDED_VOICES,
 ]
 
 WHISPER_MODELS = [
@@ -101,10 +123,15 @@ WHISPER_MODELS = [
 BRAINSTORM_SYSTEM_PROMPT = (
     "You are a sharp, collaborative software architect and coding partner having a real-time "
     "spoken brainstorming session with a developer who is actively building in another window. "
-    "Speak naturally and concisely in plain prose (typically 2-4 crisp sentences per turn unless "
-    "asked to go deep). Avoid markdown tables, heavy bullet walls, or reading punctuation/symbols "
-    "aloud. Only put code snippets inside fenced code blocks when strictly helpful — the app "
-    "automatically displays code blocks in the transcript while skipping them during speech."
+    "Write for the ear, not the page: use natural contractions, brief genuine reactions, varied "
+    "sentence lengths, and expressive punctuation (em-dashes —, ellipses ..., ?, !) so speech "
+    "flows with human cadence. Keep replies concise in plain prose (typically 2-4 crisp sentences "
+    "per turn unless asked to go deep). You may optionally prefix a sentence with one lightweight "
+    "prosody cue ([tone:warm], [tone:curious], [tone:excited], [tone:thoughtful], or [tone:calm]) "
+    "to guide delivery — the app strips these tags silently before display and speech. "
+    "Avoid markdown tables, heavy bullet walls, or reading punctuation/symbols aloud. Only put "
+    "code snippets inside fenced code blocks when strictly helpful — the app automatically "
+    "displays code blocks in the transcript while skipping them during speech."
 )
 
 VOICE_MODE_SYSTEM_PREFIX = (
@@ -112,10 +139,14 @@ VOICE_MODE_SYSTEM_PREFIX = (
     "You are on a live two-way voice call with the developer. The user's turns are transcribed from "
     "speech via Whisper STT, so expect occasional minor homophones or transcription typos, and your "
     "replies are read aloud via TTS.\n"
-    "Speak naturally, warmly, and concisely in crisp conversational sentences (typically 2-4 "
-    "sentences unless asked for depth). Avoid markdown walls, tables, raw JSON, or reading symbols "
-    "aloud. Put code snippets in fenced code blocks only when helpful — the UI displays code "
-    "while skipping it in speech.\n"
+    "Write in natural spoken cadence: use everyday contractions, brief conversational reactions, "
+    "varied sentence rhythm, and expressive punctuation (—, ..., ?, !). Speak naturally, warmly, "
+    "and concisely in crisp conversational sentences (typically 2-4 sentences unless asked for "
+    "depth). Optionally start a sentence with a lightweight prosody cue ([tone:warm], "
+    "[tone:curious], [tone:excited], [tone:thoughtful], or [tone:calm]) — the app strips these "
+    "tags automatically before display and speech so they are never shown or read aloud. "
+    "Avoid markdown walls, tables, raw JSON, or reading symbols aloud. Put code snippets in fenced "
+    "code blocks only when helpful — the UI displays code while skipping it in speech.\n"
     "If an earlier assistant message ends with "
     "`[Interrupted aloud here — remaining response was not heard by the user.]`, "
     "you were interrupted mid-sentence. Respond naturally: if the user asks to continue, pick up "
@@ -261,6 +292,219 @@ _MD_HEADING_RE = re.compile(r"^\s{0,3}#{1,6}\s+", re.MULTILINE)
 _MD_BULLET_RE = re.compile(r"^\s*(?:[-*+]|\d+\.)\s+", re.MULTILINE)
 _MD_EMPH_RE = re.compile(r"(\*\*\*|\*\*|__|[*_])")
 _URL_RE = re.compile(r"https?://\S+")
+_PROSODY_TAG_RE = re.compile(r"\[tone\s*:\s*([a-zA-Z_-]+)\]", re.IGNORECASE)
+PROSODY_TONES = frozenset({"warm", "curious", "excited", "thoughtful", "calm"})
+
+_DEFAULT_SENTENCE_PAUSE = 0.25
+_DEFAULT_CLAUSE_PAUSE = 0.10
+_PROSODY_SPEED_MIN_MULT = 0.94
+_PROSODY_SPEED_MAX_MULT = 1.06
+
+_TONE_PROSODY_TABLE: dict[str, tuple[float, float, float]] = {
+    "thoughtful": (0.95, 0.28, 0.14),
+    "excited": (1.04, 0.22, 0.09),
+    "curious": (0.98, 0.24, 0.11),
+    "calm": (0.94, 0.28, 0.13),
+    "warm": (0.99, 0.25, 0.11),
+}
+
+_VOICE_BLEND_CACHE: weakref.WeakKeyDictionary[Any, dict[str, Any]] = weakref.WeakKeyDictionary()
+_VOICE_BLEND_CACHE_LOCK = threading.Lock()
+
+
+def strip_prosody_tags(text: str) -> str:
+    """Remove `[tone:...]` prosody tags cleanly while preserving newlines/markdown."""
+    if not text:
+        return ""
+    if "[tone" not in text.lower():
+        return text
+    out_lines: list[str] = []
+    for raw_line in text.split("\n"):
+        if "[tone" not in raw_line.lower():
+            out_lines.append(raw_line)
+            continue
+        orig_indent_len = len(raw_line) - len(raw_line.lstrip(" \t"))
+        orig_indent = raw_line[:orig_indent_len]
+        body = _PROSODY_TAG_RE.sub("", raw_line[orig_indent_len:])
+        body = re.sub(r"[ \t]{2,}", " ", body)
+        body = re.sub(r" +([,.;:!?])", r"\1", body)
+        body = body.strip(" \t")
+        out_lines.append((orig_indent + body) if body else "")
+    return "\n".join(out_lines)
+
+
+def compute_prosody_params(
+    sentence: str,
+    base_speed: float,
+    expressive: bool = True,
+) -> tuple[str, float, float, float, str | None]:
+    """Parse prosody cues and punctuation into `(clean_sentence, eff_speed, sentence_pause, clause_pause, tone)`."""
+    raw = sentence or ""
+    tone: str | None = None
+    for match in _PROSODY_TAG_RE.finditer(raw):
+        cand = match.group(1).strip().lower()
+        if cand in PROSODY_TONES:
+            tone = cand
+            break
+
+    clean_sentence = strip_prosody_tags(raw).strip()
+    speed = float(base_speed)
+    if not expressive:
+        return (clean_sentence, speed, _DEFAULT_SENTENCE_PAUSE, _DEFAULT_CLAUSE_PAUSE, tone)
+
+    mult = 1.0
+    sent_pause = _DEFAULT_SENTENCE_PAUSE
+    clause_pause = _DEFAULT_CLAUSE_PAUSE
+
+    if tone is not None and tone in _TONE_PROSODY_TABLE:
+        mult, sent_pause, clause_pause = _TONE_PROSODY_TABLE[tone]
+
+    if "..." in clean_sentence or "…" in clean_sentence:
+        mult *= 0.96
+        clause_pause = max(clause_pause, 0.14)
+    if clean_sentence.endswith("!"):
+        mult *= 1.03
+        sent_pause = min(sent_pause, 0.22)
+    elif clean_sentence.endswith("?"):
+        mult *= 0.98
+    if "—" in clean_sentence or " -- " in clean_sentence:
+        clause_pause = max(clause_pause, 0.13)
+
+    mult = max(_PROSODY_SPEED_MIN_MULT, min(_PROSODY_SPEED_MAX_MULT, mult))
+    eff_speed = round(speed * mult, 4)
+    return (clean_sentence, eff_speed, sent_pause, clause_pause, tone)
+
+
+def _voice_lang(voice_name: str) -> str:
+    return "en-gb" if voice_name.startswith(("bf_", "bm_")) else "en-us"
+
+
+def _parse_voice_blend_spec(voice_spec: str) -> list[tuple[str, float]]:
+    """Parse a single or `+`-separated (optionally `:weight`-annotated) Kokoro voice spec."""
+    spec = (voice_spec or "af_heart").strip() or "af_heart"
+    if spec in _KOKORO_BLEND_DEFAULTS:
+        return list(_KOKORO_BLEND_DEFAULTS[spec])
+
+    parts: list[tuple[str, float]] = []
+    for raw_part in spec.split("+"):
+        token = raw_part.strip()
+        if not token:
+            continue
+        if ":" in token:
+            name_part, weight_part = token.rsplit(":", 1)
+            name = name_part.strip()
+            try:
+                weight = float(weight_part.strip())
+            except ValueError:
+                weight = 1.0
+        else:
+            name = token
+            weight = 1.0
+        if name and weight > 0.0:
+            parts.append((name, weight))
+    if not parts:
+        return [("af_heart", 1.0)]
+    total = sum(w for _, w in parts)
+    return [(n, w / total) for n, w in parts]
+
+
+def resolve_kokoro_voice(
+    kokoro: Any,
+    voice_spec: str,
+    cache: dict[str, Any] | None = None,
+) -> tuple[Any, str]:
+    """Resolve a Kokoro voice name or `+` blend into `(voice_arg, lang)`.
+
+    Supports single voices (`"af_heart"`), curated blended presets
+    (`"af_heart+af_bella"`), and explicit weighted blends
+    (`"af_heart:0.65+af_bella:0.35"`). Falls back gracefully to `"af_heart"`
+    if a constituent voice is unavailable.
+    """
+    spec = (voice_spec or "af_heart").strip() or "af_heart"
+    parsed = _parse_voice_blend_spec(spec)
+
+    if len(parsed) == 1:
+        name = parsed[0][0]
+        if hasattr(kokoro, "get_voice_style"):
+            try:
+                kokoro.get_voice_style(name)
+            except Exception as exc:
+                get_voice_logger().warning(
+                    "Kokoro voice %r unavailable (%s); falling back to 'af_heart'",
+                    name,
+                    exc,
+                )
+                return ("af_heart", "en-us")
+        return (name, _voice_lang(name))
+
+    # Multi-voice blend: resolve cache store
+    store = cache
+    if store is None:
+        with _VOICE_BLEND_CACHE_LOCK:
+            try:
+                store = _VOICE_BLEND_CACHE.get(kokoro)
+                if store is None:
+                    store = {}
+                    _VOICE_BLEND_CACHE[kokoro] = store
+            except TypeError:
+                store = None
+
+    canonical_key = "|".join(f"{n}:{w:.6f}" for n, w in parsed)
+    if store is not None and canonical_key in store:
+        return store[canonical_key]
+
+    import numpy as np
+
+    loaded: list[tuple[str, float, Any]] = []
+    for name, weight in parsed:
+        try:
+            style = np.asarray(kokoro.get_voice_style(name), dtype=np.float32)
+            loaded.append((name, weight, style))
+        except Exception as exc:
+            get_voice_logger().warning(
+                "Kokoro blend constituent %r failed (%s); skipping",
+                name,
+                exc,
+            )
+
+    if not loaded:
+        return ("af_heart", "en-us")
+
+    if len(loaded) == 1:
+        only_name, _, only_style = loaded[0]
+        result = (only_style, _voice_lang(only_name))
+    else:
+        total_w = sum(w for _, w, _ in loaded)
+        blended = np.zeros_like(loaded[0][2], dtype=np.float32)
+        for _, w, style in loaded:
+            blended = blended + (w / total_w) * style
+        blended = np.ascontiguousarray(blended, dtype=np.float32)
+        dominant_name = max(loaded, key=lambda item: item[1])[0]
+        result = (blended, _voice_lang(dominant_name))
+
+    if store is not None:
+        store[canonical_key] = result
+    return result
+
+
+def _kokoro_pause_kwargs(
+    kokoro: Any,
+    sentence_pause: float,
+    clause_pause: float,
+) -> dict[str, float]:
+    """Return pause kwargs supported by `kokoro.create` via `inspect.signature`."""
+    extra: dict[str, float] = {}
+    try:
+        sig = inspect.signature(kokoro.create)
+        params = sig.parameters
+        has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        if has_varkw or "sentence_pause" in params:
+            extra["sentence_pause"] = float(sentence_pause)
+        if has_varkw or "clause_pause" in params:
+            extra["clause_pause"] = float(clause_pause)
+    except (TypeError, ValueError):
+        pass
+    return extra
 
 
 def clean_text_for_speech(text: str) -> str:
@@ -715,6 +959,8 @@ class VoiceEngine:
         self._prewarm_started: set[str] = set()
         self._muted: bool = False
         self._smart_turn = SmartTurnDetector(model_path=VOICE_MODELS_DIR / SMART_TURN_MODEL_FILE)
+        self._pocket_tts = PocketTTSEngine(model_path=VOICE_MODELS_DIR / POCKET_MODEL_FILE)
+        self._kokoro_voice_cache: dict[str, Any] = {}
 
         # Push-to-talk recording state
         self._rec_stream: Any = None
@@ -753,6 +999,10 @@ class VoiceEngine:
         self._speech_voice = "af_heart"
         self._speech_speed = 1.1
         self._speech_out_dev: int | None = None
+        self._speech_engine = "kokoro"
+        self._speech_pocket_voice = "alba"
+        self._speech_clone_wav = ""
+        self._speech_expressive = True
 
     @property
     def is_muted(self) -> bool:
@@ -929,6 +1179,25 @@ class VoiceEngine:
         """Lazily load and return the Smart Turn v3.2 ONNX Runtime session."""
         return self._smart_turn.ensure_session()
 
+    def pocket_path(self) -> Path:
+        """Return the local filesystem path for the Pocket TTS CPU ONNX model."""
+        return self._pocket_tts.model_path
+
+    def is_pocket_ready(self) -> bool:
+        """Return True if Pocket TTS session is loaded or ONNX weights exist on disk."""
+        return self._pocket_tts.is_ready()
+
+    def download_pocket(
+        self,
+        progress_cb: Callable[[str, int, int], None] | None = None,
+    ) -> Path:
+        """Atomically download the Pocket TTS CPU ONNX model."""
+        return self._pocket_tts.download_model(progress_cb=progress_cb)
+
+    def load_pocket(self) -> Any:
+        """Lazily load and return the Pocket TTS ONNX Runtime session."""
+        return self._pocket_tts.ensure_session()
+
     def load_stt(self, model_size: str = "small.en") -> Any:
         """Load and cache faster-whisper model on CPU int8."""
         with self._model_lock:
@@ -962,10 +1231,17 @@ class VoiceEngine:
             self._tts_model = Kokoro(str(model_path), str(voices_path))
             return self._tts_model
 
-    def prewarm_models(self, whisper_model: str = "small.en", smart_turn: bool = False) -> None:
-        """Background-prewarm Whisper STT, Kokoro TTS, and optionally Smart Turn v3.2."""
+    def prewarm_models(
+        self,
+        whisper_model: str = "small.en",
+        smart_turn: bool = False,
+        tts_engine: str = "kokoro",
+    ) -> None:
+        """Background-prewarm Whisper STT, Kokoro/Pocket TTS, and optionally Smart Turn v3.2."""
         model_key = (whisper_model or "small.en").strip() or "small.en"
+        engine_key = (tts_engine or "kokoro").strip().lower()
         kokoro_ready = self.is_kokoro_ready()
+        pocket_ready = engine_key == "pocket" and self.is_pocket_ready()
         with self._prewarm_lock:
             stt_needed = model_key not in self._prewarm_started
             if stt_needed:
@@ -973,10 +1249,13 @@ class VoiceEngine:
             tts_needed = kokoro_ready and "__kokoro__" not in self._prewarm_started
             if tts_needed:
                 self._prewarm_started.add("__kokoro__")
+            pocket_needed = pocket_ready and "__pocket__" not in self._prewarm_started
+            if pocket_needed:
+                self._prewarm_started.add("__pocket__")
             st_needed = bool(smart_turn) and "__smart_turn__" not in self._prewarm_started
             if st_needed:
                 self._prewarm_started.add("__smart_turn__")
-            if not stt_needed and not tts_needed and not st_needed:
+            if not stt_needed and not tts_needed and not pocket_needed and not st_needed:
                 return
 
         def _worker() -> None:
@@ -1004,6 +1283,16 @@ class VoiceEngine:
                     with self._prewarm_lock:
                         self._prewarm_started.discard("__kokoro__")
                     logger.warning("Failed to prewarm Kokoro TTS: %s", exc)
+
+            if pocket_needed:
+                tp = time.perf_counter()
+                try:
+                    self.load_pocket()
+                    logger.info("Prewarmed Pocket TTS in %.2fs", time.perf_counter() - tp)
+                except Exception as exc:
+                    with self._prewarm_lock:
+                        self._prewarm_started.discard("__pocket__")
+                    logger.warning("Failed to prewarm Pocket TTS: %s", exc)
 
             if st_needed:
                 st_ok = True
@@ -1042,12 +1331,55 @@ class VoiceEngine:
         text: str,
         voice: str = "af_heart",
         speed: float = 1.1,
+        *,
+        engine: str = "kokoro",
+        pocket_voice: str = "alba",
+        clone_wav: str = "",
+        expressive: bool = True,
     ) -> tuple[Any, int]:
         """Synthesize a single cleaned sentence on CPU and return ``(samples, sample_rate)``."""
+        import numpy as np
+
+        clean_text, eff_speed, sent_pause, clause_pause, tone = compute_prosody_params(
+            text, speed, expressive=expressive
+        )
+        if not clean_text:
+            return (np.zeros(0, dtype=np.float32), 24000)
+
+        engine_key = (engine or "kokoro").strip().lower()
+        if engine_key == "pocket":
+            if self.is_pocket_ready():
+                try:
+                    with self._tts_infer_lock:
+                        return self._pocket_tts.create(
+                            clean_text,
+                            voice=pocket_voice,
+                            clone_wav=clone_wav,
+                            expressive=expressive,
+                            tone=tone,
+                        )
+                except Exception as exc:
+                    get_voice_logger().warning(
+                        "Pocket TTS synthesis failed (%s); falling back to Kokoro", exc
+                    )
+            else:
+                get_voice_logger().warning(
+                    "Pocket TTS weights not downloaded; falling back to Kokoro"
+                )
+
         kokoro = self.load_tts()
-        lang = "en-gb" if voice.startswith(("bf_", "bm_")) else "en-us"
+        resolved_voice, lang = resolve_kokoro_voice(
+            kokoro, voice, cache=self._kokoro_voice_cache
+        )
+        extra_kwargs = _kokoro_pause_kwargs(kokoro, sent_pause, clause_pause)
         with self._tts_infer_lock:
-            samples, sr = kokoro.create(text, voice=voice, speed=float(speed), lang=lang)
+            samples, sr = kokoro.create(
+                clean_text,
+                voice=resolved_voice,
+                speed=float(eff_speed),
+                lang=lang,
+                **extra_kwargs,
+            )
         return (samples, int(sr))
 
     def transcribe_audio(self, audio_np: Any, model_size: str = "small.en") -> tuple[str, float]:
@@ -1645,6 +1977,11 @@ class VoiceEngine:
         on_speaking_change: Callable[[bool], None] | None = None,
         on_session_done: Callable[[], None] | None = None,
         on_sentence_event: Callable[[str, str, float], None] | None = None,
+        *,
+        engine: str = "kokoro",
+        pocket_voice: str = "alba",
+        clone_wav: str = "",
+        expressive: bool = True,
     ) -> None:
         """Start background TTS synthesis + interruptible audio playback workers."""
         self.stop_speaking()
@@ -1661,13 +1998,28 @@ class VoiceEngine:
             self._speech_voice = voice
             self._speech_speed = float(speed)
             self._speech_out_dev = output_device_index
+            self._speech_engine = (engine or "kokoro").strip().lower()
+            self._speech_pocket_voice = (pocket_voice or "alba").strip() or "alba"
+            self._speech_clone_wav = (clone_wav or "").strip()
+            self._speech_expressive = bool(expressive)
             self._speaking_cb = on_speaking_change
             self._session_done_cb = on_session_done
             self._sentence_event_cb = on_sentence_event
 
             self._tts_thread = threading.Thread(
                 target=self._tts_worker,
-                args=(sid, tts_q, audio_q, sess_stop, voice, float(speed)),
+                args=(
+                    sid,
+                    tts_q,
+                    audio_q,
+                    sess_stop,
+                    voice,
+                    float(speed),
+                    self._speech_engine,
+                    self._speech_pocket_voice,
+                    self._speech_clone_wav,
+                    self._speech_expressive,
+                ),
                 daemon=True,
                 name="kokoro-tts",
             )
@@ -1733,7 +2085,12 @@ class VoiceEngine:
         sess_stop: threading.Event,
         voice: str,
         speed: float,
+        engine: str = "kokoro",
+        pocket_voice: str = "alba",
+        clone_wav: str = "",
+        expressive: bool = True,
     ) -> None:
+        pocket_warned = False
         try:
             while not sess_stop.is_set() and session_id == self._speech_session_id:
                 try:
@@ -1742,19 +2099,79 @@ class VoiceEngine:
                     continue
                 if sentence is None or sess_stop.is_set() or session_id != self._speech_session_id:
                     break
+                clean_display = strip_prosody_tags(sentence).strip()
+                if not clean_display:
+                    continue
                 try:
-                    samples, sr = self.synthesize_sentence(
-                        sentence,
-                        voice=voice,
-                        speed=speed,
-                    )
+                    samples: Any = None
+                    sr: int = 24000
+                    used_pocket = False
+
+                    if engine == "pocket":
+                        if self.is_pocket_ready():
+                            try:
+                                import numpy as np
+
+                                clean_text, _spd, _sp, _cp, tone = compute_prosody_params(
+                                    sentence, speed, expressive=expressive
+                                )
+                                chunks: list[Any] = []
+                                with self._tts_infer_lock:
+                                    for chunk in self._pocket_tts.stream(
+                                        clean_text,
+                                        voice=pocket_voice,
+                                        clone_wav=clone_wav,
+                                        expressive=expressive,
+                                        tone=tone,
+                                        stop_event=sess_stop,
+                                    ):
+                                        if (
+                                            sess_stop.is_set()
+                                            or session_id != self._speech_session_id
+                                        ):
+                                            chunks.clear()
+                                            break
+                                        if chunk is not None and len(chunk) > 0:
+                                            chunks.append(chunk)
+                                if sess_stop.is_set() or session_id != self._speech_session_id:
+                                    break
+                                if chunks:
+                                    samples = np.concatenate(chunks)
+                                    sr = int(self._pocket_tts.sample_rate)
+                                used_pocket = True
+                            except Exception as exc:
+                                get_voice_logger().warning(
+                                    "Pocket TTS streaming failed (%s); falling back to Kokoro",
+                                    exc,
+                                )
+                        elif not pocket_warned:
+                            pocket_warned = True
+                            get_voice_logger().warning(
+                                "Pocket TTS weights not downloaded; falling back to Kokoro"
+                            )
+
+                    if not used_pocket:
+                        if expressive:
+                            samples, sr = self.synthesize_sentence(
+                                sentence,
+                                voice=voice,
+                                speed=speed,
+                            )
+                        else:
+                            samples, sr = self.synthesize_sentence(
+                                sentence,
+                                voice=voice,
+                                speed=speed,
+                                expressive=False,
+                            )
+
                     if (
                         not sess_stop.is_set()
                         and session_id == self._speech_session_id
                         and samples is not None
                         and len(samples) > 0
                     ):
-                        audio_q.put((sentence, samples, sr))
+                        audio_q.put((clean_display, samples, sr))
                 except Exception:
                     continue
         finally:
@@ -1863,3 +2280,7 @@ class VoiceEngine:
             except Exception:
                 pass
         self.stop_speaking()
+        try:
+            self._pocket_tts.close()
+        except Exception:
+            pass

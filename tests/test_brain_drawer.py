@@ -411,6 +411,56 @@ class TestBrainDrawer(unittest.TestCase):
         finally:
             root.destroy()
 
+    def test_set_drawer_width_updates_wraplengths_and_image_thumbnail(self) -> None:
+        from ollama_gui.services.plan_tracker import PlanState, PlanStep
+
+        root = self._make_root()
+        try:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                tmp = Path(tmpdir)
+                wide_img = tmp / "wide_ref.png"
+                Image.new("RGB", (900, 700), "teal").save(wide_img)
+
+                drawer = ArtifactDrawer(root, width=380)
+                drawer.set_plan(
+                    PlanState(
+                        goal="Refactor drawer width responsiveness",
+                        steps=[PlanStep(title="Update label wraplength cleanly", status="pending")],
+                        raw_markdown="1. Update label wraplength cleanly",
+                    )
+                )
+                drawer.set_brain_assets(
+                    [
+                        {
+                            "id": "img_w",
+                            "kind": "image",
+                            "name": "wide_ref.png",
+                            "abs_path": str(wide_img),
+                        }
+                    ]
+                )
+                root.update()
+
+                self.assertEqual(drawer._plan_goal_lbl.cget("wraplength"), 380 - 64)
+                self.assertEqual(drawer._brain_meta_lbl.cget("wraplength"), 380 - 64)
+                self.assertEqual(drawer._brain_image_lbl.cget("wraplength"), 380 - 64)
+                self.assertEqual(drawer._plan_step_labels[0].cget("wraplength"), 380 - 64)
+
+                drawer.set_drawer_width(580)
+                root.update()
+
+                self.assertEqual(drawer._plan_goal_lbl.cget("wraplength"), 580 - 64)
+                self.assertEqual(drawer._brain_meta_lbl.cget("wraplength"), 580 - 64)
+                self.assertEqual(drawer._brain_image_lbl.cget("wraplength"), 580 - 64)
+                self.assertEqual(drawer._plan_step_labels[0].cget("wraplength"), 580 - 64)
+                self.assertIsNotNone(drawer._brain_preview_ctk_img)
+                tw, th = drawer._brain_preview_ctk_img.cget("size")
+                self.assertGreater(tw, 324)
+                self.assertLessEqual(tw, 580 - 56)
+                self.assertLessEqual(th, int((580 - 56) * 0.8))
+        finally:
+            root.destroy()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING
 import customtkinter as ctk
 
 from ollama_gui.services.api_proxy import ProxyLogEntry, get_local_ip_addresses
-from ollama_gui.utils import config, theme
+from ollama_gui.utils import config, icons, theme
 from ollama_gui.utils.threading_utils import run_in_thread
 
 if TYPE_CHECKING:
@@ -66,8 +66,10 @@ class RemoteView(ctk.CTkFrame):
 
         ctk.CTkLabel(
             title_col,
-            text="🌐  API Gateway & Remote / VM Access",
-            font=ctk.CTkFont(size=24, weight="bold"),
+            text="  API Gateway & Remote / VM Access",
+            image=icons.get_icon("remote", size=22, tone="blue"),
+            compound="left",
+            font=theme.font(theme.FONT_PAGE, "bold"),
             text_color=self.TEXT,
             anchor="w",
         ).pack(anchor="w")
@@ -75,7 +77,7 @@ class RemoteView(ctk.CTkFrame):
         ctk.CTkLabel(
             title_col,
             text="Expose local Ollama models safely to virtual machines or LAN devices with Bearer API key authentication.",
-            font=ctk.CTkFont(size=12),
+            font=theme.font(theme.FONT_CAPTION),
             text_color=self.TEXT_DIM,
             anchor="w",
         ).pack(anchor="w", pady=(2, 0))
@@ -95,19 +97,22 @@ class RemoteView(ctk.CTkFrame):
         self._status_lbl = ctk.CTkLabel(
             self._status_pill,
             text="●  Stopped",
-            font=ctk.CTkFont(size=12, weight="bold"),
+            font=theme.font(theme.FONT_CAPTION, "bold"),
             text_color=self.TEXT_DIM,
         )
         self._status_lbl.pack(padx=12, pady=5)
 
         self._toggle_btn = ctk.CTkButton(
             ctrl_col,
-            text="▶  Start Gateway",
-            width=145,
+            text="Start Gateway",
+            image=icons.get_icon("play", size=15, tone="on_accent"),
+            compound="left",
+            width=155,
             height=34,
-            fg_color=self.GREEN,
-            hover_color=theme.GREEN_HOVER,
-            font=ctk.CTkFont(size=13, weight="bold"),
+            fg_color=theme.GREEN_BTN,
+            hover_color=theme.GREEN_BTN_HOVER,
+            text_color="#ffffff",
+            font=theme.font(theme.FONT_BODY, "bold"),
             command=self._toggle_gateway,
         )
         self._toggle_btn.pack(side="left")
@@ -135,12 +140,12 @@ class RemoteView(ctk.CTkFrame):
         ctk.CTkLabel(
             card,
             text="Gateway Configuration",
-            font=ctk.CTkFont(size=15, weight="bold"),
+            font=theme.font(theme.FONT_SUBHEAD, "bold"),
             text_color=self.TEXT,
         ).grid(row=0, column=0, columnspan=4, sticky="w", padx=18, pady=(14, 10))
 
         # Row 1: Bind address & Port
-        ctk.CTkLabel(card, text="Bind Interface:", text_color=self.TEXT_DIM, font=ctk.CTkFont(size=12)).grid(
+        ctk.CTkLabel(card, text="Bind Interface:", text_color=self.TEXT_DIM, font=theme.font(theme.FONT_CAPTION)).grid(
             row=1, column=0, sticky="w", padx=(18, 10), pady=6
         )
 
@@ -155,13 +160,15 @@ class RemoteView(ctk.CTkFrame):
             width=260,
             fg_color=theme.SURFACE,
             button_color=theme.BORDER_STRONG,
+            font=theme.font(theme.FONT_CAPTION),
             command=lambda _: self._on_setting_changed(),
         )
         self._bind_menu.pack(side="left", padx=(0, 8))
 
         ctk.CTkButton(
             bind_row,
-            text="↻",
+            text="",
+            image=icons.get_icon("refresh", size=15, tone="default"),
             width=34,
             height=28,
             fg_color=theme.SURFACE,
@@ -170,7 +177,7 @@ class RemoteView(ctk.CTkFrame):
             command=self._refresh_ips,
         ).pack(side="left", padx=(0, 18))
 
-        ctk.CTkLabel(bind_row, text="Port:", text_color=self.TEXT_DIM, font=ctk.CTkFont(size=12)).pack(
+        ctk.CTkLabel(bind_row, text="Port:", text_color=self.TEXT_DIM, font=theme.font(theme.FONT_CAPTION)).pack(
             side="left", padx=(0, 8)
         )
 
@@ -181,6 +188,7 @@ class RemoteView(ctk.CTkFrame):
             width=90,
             fg_color=theme.INPUT_BG,
             border_color=theme.BORDER_STRONG,
+            font=theme.font(theme.FONT_CAPTION),
         )
         self._port_entry.pack(side="left", padx=(0, 18))
         self._port_entry.bind("<FocusOut>", lambda _: self._on_setting_changed())
@@ -191,7 +199,7 @@ class RemoteView(ctk.CTkFrame):
             bind_row,
             text="Require API Key",
             variable=self._require_auth_var,
-            font=ctk.CTkFont(size=12),
+            font=theme.font(theme.FONT_CAPTION),
             text_color=self.TEXT,
             command=self._on_auth_toggle,
         ).pack(side="left", padx=(0, 16))
@@ -201,13 +209,13 @@ class RemoteView(ctk.CTkFrame):
             bind_row,
             text="Auto-start on launch",
             variable=self._auto_start_var,
-            font=ctk.CTkFont(size=12),
+            font=theme.font(theme.FONT_CAPTION),
             text_color=self.TEXT,
             command=self._on_setting_changed,
         ).pack(side="left")
 
         # Row 2: API Key
-        ctk.CTkLabel(card, text="Bearer API Key:", text_color=self.TEXT_DIM, font=ctk.CTkFont(size=12)).grid(
+        ctk.CTkLabel(card, text="Bearer API Key:", text_color=self.TEXT_DIM, font=theme.font(theme.FONT_CAPTION)).grid(
             row=2, column=0, sticky="w", padx=(18, 10), pady=6
         )
 
@@ -221,7 +229,7 @@ class RemoteView(ctk.CTkFrame):
             textvariable=self._key_var,
             show="•",
             state="readonly",
-            font=ctk.CTkFont(family="Consolas", size=12),
+            font=theme.font(theme.FONT_CAPTION, mono=True),
             fg_color=theme.INPUT_BG,
             border_color=theme.BORDER_STRONG,
         )
@@ -229,40 +237,50 @@ class RemoteView(ctk.CTkFrame):
 
         self._eye_btn = ctk.CTkButton(
             key_row,
-            text="👁 Show",
-            width=80,
+            text="Show",
+            image=icons.get_icon("eye", size=15, tone="default"),
+            compound="left",
+            width=86,
             height=28,
             fg_color=theme.SURFACE,
             hover_color=theme.SURFACE_HOVER,
             text_color=self.TEXT,
+            font=theme.font(theme.FONT_CAPTION),
             command=self._toggle_key_visibility,
         )
         self._eye_btn.grid(row=0, column=1, padx=(0, 6))
 
         self._copy_key_btn = ctk.CTkButton(
             key_row,
-            text="📋 Copy Key",
-            width=105,
+            text="Copy Key",
+            image=icons.get_icon("copy", size=15, tone="on_accent"),
+            compound="left",
+            width=112,
             height=28,
-            fg_color=self.BLUE,
-            hover_color=theme.BLUE_HOVER,
+            fg_color=theme.BLUE_BTN,
+            hover_color=theme.BLUE_BTN_HOVER,
+            text_color="#ffffff",
+            font=theme.font(theme.FONT_CAPTION, "bold"),
             command=self._copy_api_key,
         )
         self._copy_key_btn.grid(row=0, column=2, padx=(0, 6))
 
         ctk.CTkButton(
             key_row,
-            text="🔄 Regenerate",
-            width=110,
+            text="Regenerate",
+            image=icons.get_icon("refresh", size=15, tone="default"),
+            compound="left",
+            width=116,
             height=28,
             fg_color=theme.SURFACE,
             hover_color=theme.SURFACE_HOVER,
             text_color=self.TEXT,
+            font=theme.font(theme.FONT_CAPTION),
             command=self._regenerate_key,
         ).grid(row=0, column=3)
 
         # Row 3: Host IP for VM snippets & feedback banner
-        ctk.CTkLabel(card, text="VM Target Host IP:", text_color=self.TEXT_DIM, font=ctk.CTkFont(size=12)).grid(
+        ctk.CTkLabel(card, text="VM Target Host IP:", text_color=self.TEXT_DIM, font=theme.font(theme.FONT_CAPTION)).grid(
             row=3, column=0, sticky="w", padx=(18, 10), pady=(6, 14)
         )
 
@@ -277,6 +295,7 @@ class RemoteView(ctk.CTkFrame):
             width=260,
             fg_color=theme.SURFACE,
             button_color=theme.BORDER_STRONG,
+            font=theme.font(theme.FONT_CAPTION),
             command=lambda _: self._update_snippets(),
         )
         self._snippet_host_menu.pack(side="left", padx=(0, 14))
@@ -284,7 +303,7 @@ class RemoteView(ctk.CTkFrame):
         self._error_lbl = ctk.CTkLabel(
             host_row,
             text="",
-            font=ctk.CTkFont(size=11),
+            font=theme.font(theme.FONT_CAPTION),
             text_color=self.AMBER,
             anchor="w",
         )
@@ -308,14 +327,14 @@ class RemoteView(ctk.CTkFrame):
         ctk.CTkLabel(
             top,
             text="VM & Remote Client Snippets",
-            font=ctk.CTkFont(size=15, weight="bold"),
+            font=theme.font(theme.FONT_SUBHEAD, "bold"),
             text_color=self.TEXT,
         ).grid(row=0, column=0, sticky="w")
 
         model_pick = ctk.CTkFrame(top, fg_color="transparent")
         model_pick.grid(row=0, column=1, sticky="e")
 
-        ctk.CTkLabel(model_pick, text="Model:", text_color=self.TEXT_DIM, font=ctk.CTkFont(size=12)).pack(
+        ctk.CTkLabel(model_pick, text="Model:", text_color=self.TEXT_DIM, font=theme.font(theme.FONT_CAPTION)).pack(
             side="left", padx=(0, 8)
         )
         self._model_var = ctk.StringVar(value="work_horse:dev")
@@ -326,6 +345,7 @@ class RemoteView(ctk.CTkFrame):
             width=260,
             fg_color=theme.SURFACE,
             button_color=theme.BORDER_STRONG,
+            font=theme.font(theme.FONT_CAPTION),
             command=lambda _: self._update_snippets(),
         )
         self._model_menu.pack(side="left")
@@ -355,7 +375,7 @@ class RemoteView(ctk.CTkFrame):
             box = ctk.CTkTextbox(
                 tab,
                 height=145,
-                font=ctk.CTkFont(family="Consolas", size=12),
+                font=theme.font(theme.FONT_CAPTION, mono=True),
                 fg_color=theme.INPUT_BG,
                 text_color=theme.CODE_TEXT,
                 border_width=1,
@@ -366,11 +386,15 @@ class RemoteView(ctk.CTkFrame):
 
             btn = ctk.CTkButton(
                 tab,
-                text="📋  Copy Snippet",
+                text="Copy Snippet",
+                image=icons.get_icon("copy", size=15, tone="on_accent"),
+                compound="left",
                 width=140,
                 height=28,
-                fg_color=self.BLUE,
-                hover_color=theme.BLUE_HOVER,
+                fg_color=theme.BLUE_BTN,
+                hover_color=theme.BLUE_BTN_HOVER,
+                text_color="#ffffff",
+                font=theme.font(theme.FONT_CAPTION, "bold"),
                 command=lambda k=key: self._copy_snippet(k),
             )
             btn.grid(row=1, column=0, sticky="e", padx=8, pady=(0, 6))
@@ -396,7 +420,7 @@ class RemoteView(ctk.CTkFrame):
         self._log_title_lbl = ctk.CTkLabel(
             top,
             text="Live Request Log (0 requests)",
-            font=ctk.CTkFont(size=14, weight="bold"),
+            font=theme.font(theme.FONT_BODY_LG, "bold"),
             text_color=self.TEXT,
         )
         self._log_title_lbl.grid(row=0, column=0, sticky="w")
@@ -409,13 +433,14 @@ class RemoteView(ctk.CTkFrame):
             fg_color=theme.SURFACE,
             hover_color=theme.SURFACE_HOVER,
             text_color=self.TEXT_DIM,
+            font=theme.font(theme.FONT_CAPTION),
             command=self._clear_log,
         ).grid(row=0, column=1, sticky="e")
 
         self._log_box = ctk.CTkTextbox(
             card,
             height=135,
-            font=ctk.CTkFont(family="Consolas", size=11),
+            font=theme.font(theme.FONT_CAPTION, mono=True),
             fg_color=theme.INPUT_BG,
             text_color=self.TEXT_DIM,
             border_width=1,
@@ -525,7 +550,7 @@ class RemoteView(ctk.CTkFrame):
     def _toggle_key_visibility(self) -> None:
         self._key_visible = not self._key_visible
         self._key_entry.configure(show="" if self._key_visible else "•")
-        self._eye_btn.configure(text="🙈 Hide" if self._key_visible else "👁 Show")
+        self._eye_btn.configure(text="Hide" if self._key_visible else "Show")
 
     def _copy_to_clipboard(self, text: str) -> None:
         try:
@@ -537,8 +562,22 @@ class RemoteView(ctk.CTkFrame):
 
     def _copy_api_key(self) -> None:
         self._copy_to_clipboard(self._api_key)
-        self._copy_key_btn.configure(text="✓ Copied!", fg_color=self.GREEN)
-        self.after(1500, lambda: self.winfo_exists() and self._copy_key_btn.configure(text="📋 Copy Key", fg_color=self.BLUE))
+        self._copy_key_btn.configure(
+            text="Copied!",
+            image=icons.get_icon("check", size=15, tone="on_accent"),
+            fg_color=theme.GREEN_BTN,
+            hover_color=theme.GREEN_BTN_HOVER,
+        )
+        self.after(
+            1500,
+            lambda: self.winfo_exists()
+            and self._copy_key_btn.configure(
+                text="Copy Key",
+                image=icons.get_icon("copy", size=15, tone="on_accent"),
+                fg_color=theme.BLUE_BTN,
+                hover_color=theme.BLUE_BTN_HOVER,
+            ),
+        )
 
     def _regenerate_key(self) -> None:
         self._api_key = config.generate_api_key()
@@ -553,8 +592,22 @@ class RemoteView(ctk.CTkFrame):
         if not box or not btn:
             return
         self._copy_to_clipboard(box.get("1.0", "end").strip())
-        btn.configure(text="✓ Copied!", fg_color=self.GREEN)
-        self.after(1500, lambda b=btn: b.winfo_exists() and b.configure(text="📋  Copy Snippet", fg_color=self.BLUE))
+        btn.configure(
+            text="Copied!",
+            image=icons.get_icon("check", size=15, tone="on_accent"),
+            fg_color=theme.GREEN_BTN,
+            hover_color=theme.GREEN_BTN_HOVER,
+        )
+        self.after(
+            1500,
+            lambda b=btn: b.winfo_exists()
+            and b.configure(
+                text="Copy Snippet",
+                image=icons.get_icon("copy", size=15, tone="on_accent"),
+                fg_color=theme.BLUE_BTN,
+                hover_color=theme.BLUE_BTN_HOVER,
+            ),
+        )
 
     def _update_snippets(self) -> None:
         ip = self._selected_snippet_ip()
@@ -635,7 +688,7 @@ class RemoteView(ctk.CTkFrame):
     def _toggle_gateway(self) -> None:
         proxy = self._app.api_proxy
         if proxy.is_running:
-            self._toggle_btn.configure(state="disabled", text="Stopping...")
+            self._toggle_btn.configure(state="disabled", text="Stopping...", image=None)
             run_in_thread(proxy.stop)
             return
 
@@ -652,7 +705,7 @@ class RemoteView(ctk.CTkFrame):
         })
 
         self._error_lbl.configure(text="")
-        self._toggle_btn.configure(state="disabled", text="Starting...")
+        self._toggle_btn.configure(state="disabled", text="Starting...", image=None)
         run_in_thread(
             lambda: proxy.start(host=host, port=port, require_auth=req_auth, api_key=self._api_key),
             on_error=lambda exc: self.winfo_exists() and self.on_proxy_state(False, str(exc)),
@@ -665,17 +718,19 @@ class RemoteView(ctk.CTkFrame):
             proxy = self._app.api_proxy
             self._status_lbl.configure(text=f"●  Running ({proxy.host}:{proxy.port})", text_color=self.GREEN)
             self._toggle_btn.configure(
-                text="⏹  Stop Gateway",
-                fg_color=self.RED,
-                hover_color=theme.RED_HOVER,
+                text="Stop Gateway",
+                image=icons.get_icon("stop", size=15, tone="on_accent"),
+                fg_color=theme.RED_BTN,
+                hover_color=theme.RED_BTN_HOVER,
             )
             self._error_lbl.configure(text="")
         else:
             self._status_lbl.configure(text="●  Stopped", text_color=self.TEXT_DIM)
             self._toggle_btn.configure(
-                text="▶  Start Gateway",
-                fg_color=self.GREEN,
-                hover_color=theme.GREEN_HOVER,
+                text="Start Gateway",
+                image=icons.get_icon("play", size=15, tone="on_accent"),
+                fg_color=theme.GREEN_BTN,
+                hover_color=theme.GREEN_BTN_HOVER,
             )
             if error:
                 self._error_lbl.configure(text=f"⚠ Failed to bind: {error}", text_color=self.RED)

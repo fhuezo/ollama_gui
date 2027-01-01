@@ -8,8 +8,9 @@ from typing import TYPE_CHECKING, Any
 
 import customtkinter as ctk
 
-from ollama_gui.utils import config, theme
+from ollama_gui.utils import config, icons, theme
 from ollama_gui.utils.threading_utils import run_in_thread
+from ollama_gui.views.components.tooltip import ToolTip
 
 if TYPE_CHECKING:
     from ollama_gui.app import OllamaGUI
@@ -42,8 +43,10 @@ class BenchmarkView(ctk.CTkFrame):
 
         ctk.CTkLabel(
             hdr,
-            text="⚖️  A/B Model & Effort Benchmark",
-            font=ctk.CTkFont(size=24, weight="bold"),
+            text="  A/B Model & Effort Benchmark",
+            image=icons.get_icon("benchmark", size=22, tone="blue"),
+            compound="left",
+            font=theme.font(theme.FONT_PAGE, "bold"),
             text_color=theme.TEXT,
             anchor="w",
         ).grid(row=0, column=0, sticky="w")
@@ -51,7 +54,7 @@ class BenchmarkView(ctk.CTkFrame):
         ctk.CTkLabel(
             hdr,
             text="Runs Model A then Model B sequentially (zero VRAM contention) and compares TTFT, tok/s, and output.",
-            font=ctk.CTkFont(size=11),
+            font=theme.font(theme.FONT_CAPTION),
             text_color=theme.TEXT_DIM,
             anchor="w",
         ).grid(row=1, column=0, sticky="w", pady=(2, 0))
@@ -68,7 +71,7 @@ class BenchmarkView(ctk.CTkFrame):
             border_color=theme.BORDER_STRONG,
             border_width=1,
             text_color=theme.TEXT,
-            font=ctk.CTkFont(family="Consolas", size=12),
+            font=theme.font(theme.FONT_BODY),
             wrap="word",
         )
         self._prompt_box.grid(row=0, column=0, padx=(12, 8), pady=10, sticky="ew")
@@ -77,15 +80,20 @@ class BenchmarkView(ctk.CTkFrame):
             "Write a thread-safe Python LRU cache class with O(1) get and put methods, plus type annotations.",
         )
 
+        self._play_icon = icons.get_icon("play", size=16, tone="on_accent")
+        self._stop_icon = icons.get_icon("stop", size=16, tone="on_accent")
         self._run_btn = ctk.CTkButton(
             prompt_card,
-            text="▶ Run A/B Benchmark",
-            width=170,
+            text="Run A/B Benchmark",
+            image=self._play_icon,
+            compound="left",
+            width=182,
             height=40,
             corner_radius=8,
-            font=ctk.CTkFont(size=13, weight="bold"),
-            fg_color=theme.BLUE,
-            hover_color=theme.BLUE_HOVER,
+            font=theme.font(theme.FONT_BODY, "bold"),
+            fg_color=theme.GREEN_BTN,
+            hover_color=theme.GREEN_BTN_HOVER,
+            text_color="#ffffff",
             command=self._on_run_or_stop,
         )
         self._run_btn.grid(row=0, column=1, padx=(4, 12), pady=10)
@@ -110,7 +118,7 @@ class BenchmarkView(ctk.CTkFrame):
         ctk.CTkLabel(
             ctrl,
             text=f"Model {side}:",
-            font=ctk.CTkFont(size=12, weight="bold"),
+            font=theme.font(theme.FONT_CAPTION, "bold"),
             text_color=theme.BLUE if side == "A" else theme.PURPLE,
         ).grid(row=0, column=0, padx=(10, 6), pady=(8, 4), sticky="w")
 
@@ -119,56 +127,84 @@ class BenchmarkView(ctk.CTkFrame):
             ctrl,
             variable=model_var,
             values=["Loading..."],
-            height=28,
+            height=30,
             fg_color=theme.INPUT_BG,
             button_color=theme.CARD_BG,
             text_color=theme.TEXT,
-            font=ctk.CTkFont(size=11),
+            font=theme.font(theme.FONT_CAPTION),
         )
-        model_menu.grid(row=0, column=1, columnspan=3, padx=(0, 10), pady=(8, 4), sticky="ew")
+        model_menu.grid(row=0, column=1, padx=(0, 10), pady=(8, 4), sticky="ew")
+        ToolTip(model_menu, f"Select the model to benchmark on Side {side}")
+
+        row1 = ctk.CTkFrame(ctrl, fg_color="transparent")
+        row1.grid(row=1, column=0, columnspan=2, sticky="ew", padx=10, pady=(2, 8))
 
         ctx_var = ctk.StringVar(value="Active / Saved")
-        ctk.CTkOptionMenu(
-            ctrl,
+        ctx_menu = ctk.CTkOptionMenu(
+            row1,
             variable=ctx_var,
             values=self.CTX_CHOICES,
-            width=115,
-            height=26,
+            width=126,
+            height=30,
             fg_color=theme.INPUT_BG,
             button_color=theme.CARD_BG,
             text_color=theme.TEXT,
-            font=ctk.CTkFont(size=10),
-        ).grid(row=1, column=0, columnspan=2, padx=(10, 4), pady=(2, 8), sticky="w")
+            font=theme.font(theme.FONT_CAPTION),
+        )
+        ctx_menu.pack(side="left", padx=(0, 10))
+        ToolTip(ctx_menu, "Context window (num_ctx) override for this benchmark side")
+
+        temp_lbl = ctk.CTkLabel(
+            row1,
+            text="Temp:",
+            font=theme.font(theme.FONT_CAPTION, "bold"),
+            text_color=theme.TEXT_DIM,
+        )
+        temp_lbl.pack(side="left", padx=(0, 4))
+        ToolTip(temp_lbl, "Sampling temperature (0.0 = deterministic, 1.0+ = creative)")
 
         temp_var = ctk.StringVar(value="0.2")
-        ctk.CTkEntry(
-            ctrl,
+        temp_entry = ctk.CTkEntry(
+            row1,
             textvariable=temp_var,
-            width=55,
-            height=26,
+            width=54,
+            height=30,
             fg_color=theme.INPUT_BG,
             border_color=theme.BORDER_STRONG,
             text_color=theme.TEXT,
-            font=ctk.CTkFont(size=10),
-        ).grid(row=1, column=2, padx=4, pady=(2, 8))
+            font=theme.font(theme.FONT_CAPTION),
+        )
+        temp_entry.pack(side="left", padx=(0, 10))
+        ToolTip(temp_entry, "Sampling temperature (0.0 = deterministic, 1.0+ = creative)")
 
         effort_var = ctk.StringVar(value="Off" if side == "A" else "High")
-        ctk.CTkOptionMenu(
-            ctrl,
+        effort_menu = ctk.CTkOptionMenu(
+            row1,
             variable=effort_var,
             values=self.EFFORT_CHOICES,
-            width=92,
-            height=26,
+            width=96,
+            height=30,
             fg_color=theme.INPUT_BG,
             button_color=theme.CARD_BG,
             text_color=theme.TEXT,
-            font=ctk.CTkFont(size=10),
-        ).grid(row=1, column=3, padx=(4, 10), pady=(2, 8), sticky="e")
+            font=theme.font(theme.FONT_CAPTION),
+        )
+        effort_menu.pack(side="right")
+        ToolTip(effort_menu, "Reasoning / thinking effort level for this side")
+
+        effort_lbl = ctk.CTkLabel(
+            row1,
+            text="Effort:",
+            font=theme.font(theme.FONT_CAPTION, "bold"),
+            text_color=theme.TEXT_DIM,
+        )
+        effort_lbl.pack(side="right", padx=(0, 4))
+        ToolTip(effort_lbl, "Reasoning / thinking effort level for this side")
 
         metrics_lbl = ctk.CTkLabel(
             card,
             text="Ready",
-            font=ctk.CTkFont(size=11, weight="bold"),
+            font=theme.font(theme.FONT_CAPTION, "bold"),
             text_color=theme.TEXT_DIM,
             anchor="w",
         )
@@ -180,7 +216,7 @@ class BenchmarkView(ctk.CTkFrame):
             border_color=theme.BORDER,
             border_width=1,
             text_color=theme.TEXT,
-            font=ctk.CTkFont(family="Consolas", size=12),
+            font=theme.font(theme.FONT_CAPTION, mono=True),
             wrap="word",
             state="disabled",
         )
@@ -198,10 +234,22 @@ class BenchmarkView(ctk.CTkFrame):
 
     def apply_theme_tags(self) -> None:
         for pane in self._panes.values():
-            box: ctk.CTkTextbox = pane["output_box"]
-            box.tag_config("thinking", foreground=theme.get_tk_color(theme.THINK_TEXT))
-            box.tag_config("thinking_hdr", foreground=theme.get_tk_color(theme.AMBER))
-            box.tag_config("answer_hdr", foreground=theme.get_tk_color(theme.GREEN))
+            tb = pane["output_box"]._textbox
+            tb.tag_configure(
+                "thinking",
+                foreground=theme.get_tk_color(theme.THINK_TEXT),
+                font=theme.tk_font(theme.FONT_CAPTION, mono=True, widget=tb),
+            )
+            tb.tag_configure(
+                "thinking_hdr",
+                foreground=theme.get_tk_color(theme.AMBER),
+                font=theme.tk_font(theme.FONT_CAPTION, "bold", widget=tb),
+            )
+            tb.tag_configure(
+                "answer_hdr",
+                foreground=theme.get_tk_color(theme.GREEN),
+                font=theme.tk_font(theme.FONT_CAPTION, "bold", widget=tb),
+            )
 
     def refresh_models(self) -> None:
         def _fetch():
@@ -217,7 +265,7 @@ class BenchmarkView(ctk.CTkFrame):
         self._display_to_model.clear()
         displays = []
         for m in models:
-            disp = f"🏷️ {m.nickname} ({m.name})" if m.nickname else m.name
+            disp = f"{m.nickname} ({m.name})" if m.nickname else m.name
             self._display_to_model[disp] = m.name
             displays.append(disp)
 
@@ -235,7 +283,7 @@ class BenchmarkView(ctk.CTkFrame):
     def _on_run_or_stop(self) -> None:
         if self._running:
             self._stop_event.set()
-            self._run_btn.configure(state="disabled", text="Stopping...")
+            self._run_btn.configure(state="disabled", text="Stopping...", image=None)
             return
 
         prompt = self._prompt_box.get("1.0", "end").strip()
@@ -281,7 +329,12 @@ class BenchmarkView(ctk.CTkFrame):
         self._running = True
         self._results.clear()
         self._stop_event.clear()
-        self._run_btn.configure(text="⏹ Stop Benchmark", fg_color=theme.RED, hover_color=theme.RED_HOVER)
+        self._run_btn.configure(
+            text="Stop Benchmark",
+            image=self._stop_icon,
+            fg_color=theme.RED_BTN,
+            hover_color=theme.RED_BTN_HOVER,
+        )
 
         def _worker():
             for side, model_name, opts, think in specs:
@@ -307,7 +360,7 @@ class BenchmarkView(ctk.CTkFrame):
             self.after(
                 0,
                 lambda: self.winfo_exists()
-                and self._panes[side]["metrics_lbl"].configure(text=f"⏳ Running {model_name}...", text_color=theme.BLUE),
+                and self._panes[side]["metrics_lbl"].configure(text=f"Running {model_name}...", text_color=theme.BLUE),
             )
 
         t0 = time.perf_counter()
@@ -331,7 +384,7 @@ class BenchmarkView(ctk.CTkFrame):
                 if thinking:
                     if not in_thinking:
                         in_thinking = True
-                        box.insert("end", "💭 Thinking:\n", "thinking_hdr")
+                        box.insert("end", "Thinking:\n", "thinking_hdr")
                     box.insert("end", thinking, "thinking")
                 if content:
                     if in_thinking:
@@ -376,7 +429,7 @@ class BenchmarkView(ctk.CTkFrame):
                 self.after(
                     0,
                     lambda msg=err_msg: self.winfo_exists()
-                    and self._panes[side]["metrics_lbl"].configure(text=f"❌ {msg}", text_color=theme.RED),
+                    and self._panes[side]["metrics_lbl"].configure(text=f"Error: {msg}", text_color=theme.RED),
                 )
 
     def _render_side_metrics(self, side: str) -> None:
@@ -385,7 +438,7 @@ class BenchmarkView(ctk.CTkFrame):
             return
         lbl: ctk.CTkLabel = self._panes[side]["metrics_lbl"]
         if r.get("aborted"):
-            lbl.configure(text=f"⏹ Stopped after {r['elapsed']:.1f}s", text_color=theme.AMBER)
+            lbl.configure(text=f"Stopped after {r['elapsed']:.1f}s", text_color=theme.AMBER)
             return
         lbl.configure(
             text=(
@@ -399,9 +452,10 @@ class BenchmarkView(ctk.CTkFrame):
         self._running = False
         self._run_btn.configure(
             state="normal",
-            text="▶ Run A/B Benchmark",
-            fg_color=theme.BLUE,
-            hover_color=theme.BLUE_HOVER,
+            text="Run A/B Benchmark",
+            image=self._play_icon,
+            fg_color=theme.GREEN_BTN,
+            hover_color=theme.GREEN_BTN_HOVER,
         )
         a = self._results.get("A")
         b = self._results.get("B")

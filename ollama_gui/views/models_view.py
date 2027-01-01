@@ -8,12 +8,13 @@ import customtkinter as ctk
 
 from ollama_gui.models.data_models import LocalModel
 from ollama_gui.services.model_manager import ModelManager
-from ollama_gui.utils import config, theme
+from ollama_gui.utils import config, icons, theme
 from ollama_gui.utils.threading_utils import run_in_thread
 from ollama_gui.views.components.confirmation_dialog import ConfirmationDialog
 from ollama_gui.views.components.launch_dialog import LaunchDialog
 from ollama_gui.views.components.model_card import ModelCard
 from ollama_gui.views.components.nickname_dialog import NicknameDialog
+from ollama_gui.views.components.tooltip import ToolTip
 from ollama_gui.views.pull_dialog import PullDialog
 
 if TYPE_CHECKING:
@@ -64,7 +65,7 @@ class ModelsView(ctk.CTkFrame):
         ctk.CTkLabel(
             top,
             text="Models",
-            font=ctk.CTkFont(size=24, weight="bold"),
+            font=theme.font(theme.FONT_PAGE, "bold"),
             text_color=self.TEXT,
         ).grid(row=0, column=0, sticky="w")
 
@@ -76,7 +77,7 @@ class ModelsView(ctk.CTkFrame):
         self._search_var.trace_add("write", lambda *_: self._on_filter_changed())
         search = ctk.CTkEntry(
             search_wrap,
-            placeholder_text="🔍 Filter by name or nickname...",
+            placeholder_text="Filter by name or nickname...",
             textvariable=self._search_var,
             height=36,
             corner_radius=8,
@@ -84,28 +85,34 @@ class ModelsView(ctk.CTkFrame):
             border_color=theme.BORDER,
             text_color=self.TEXT,
             placeholder_text_color=self.TEXT_DIM,
+            font=theme.font(theme.FONT_BODY),
         )
         search.grid(row=0, column=0, sticky="ew")
 
         self._clear_search_btn = ctk.CTkButton(
             search_wrap,
-            text="✕",
-            width=28,
+            text="",
+            image=icons.get_icon("close", size=14, tone="dim"),
+            width=30,
             height=30,
             corner_radius=6,
             fg_color="transparent",
             hover_color=theme.SURFACE_HOVER,
-            text_color=self.TEXT_DIM,
             command=lambda: self._search_var.set(""),
         )
+        ToolTip(self._clear_search_btn, "Clear search filter")
 
         right_ctrls = ctk.CTkFrame(top, fg_color="transparent")
         right_ctrls.grid(row=0, column=2, sticky="e")
 
+        self._star_off_icon = icons.get_icon("star", size=15, tone="dim")
+        self._star_on_icon = icons.get_icon("star_filled", size=15, tone="amber")
         self._fav_filter_btn = ctk.CTkButton(
             right_ctrls,
-            text="☆ Favorites",
-            width=102,
+            text="Favorites",
+            image=self._star_off_icon,
+            compound="left",
+            width=106,
             height=36,
             corner_radius=8,
             fg_color=theme.CARD_BG,
@@ -113,10 +120,11 @@ class ModelsView(ctk.CTkFrame):
             border_width=1,
             border_color=theme.BORDER,
             text_color=self.TEXT_DIM,
-            font=ctk.CTkFont(size=12),
+            font=theme.font(theme.FONT_CAPTION),
             command=self._toggle_favorites_filter,
         )
         self._fav_filter_btn.pack(side="left", padx=(0, 6))
+        ToolTip(self._fav_filter_btn, "Show starred favorites only")
 
         saved_sort = config.get("models_sort_order")
         initial_sort = saved_sort if saved_sort in self.SORT_OPTIONS else "Running First"
@@ -132,29 +140,33 @@ class ModelsView(ctk.CTkFrame):
             button_color=theme.SURFACE,
             button_hover_color=theme.SURFACE_HOVER,
             text_color=self.TEXT,
-            font=ctk.CTkFont(size=12),
+            font=theme.font(theme.FONT_CAPTION),
             command=self._on_sort_changed,
         ).pack(side="left", padx=(0, 6))
 
-        ctk.CTkButton(
+        refresh_btn = ctk.CTkButton(
             right_ctrls,
-            text="🔄",
+            text="",
+            image=icons.get_icon("refresh", size=16, tone="default"),
             width=36,
             height=36,
             corner_radius=8,
             fg_color=theme.SURFACE,
             hover_color=theme.SURFACE_HOVER,
-            text_color=self.TEXT,
             command=self.refresh,
-        ).pack(side="left", padx=(0, 6))
+        )
+        refresh_btn.pack(side="left", padx=(0, 6))
+        ToolTip(refresh_btn, "Refresh model list")
 
         ctk.CTkButton(
             right_ctrls,
-            text="🧬 Create Variant",
-            width=135,
+            text="Create Variant",
+            image=icons.get_icon("variant", size=16, tone="default"),
+            compound="left",
+            width=136,
             height=36,
             corner_radius=8,
-            font=ctk.CTkFont(size=12, weight="bold"),
+            font=theme.font(theme.FONT_CAPTION, "bold"),
             fg_color=theme.SURFACE,
             hover_color=theme.SURFACE_HOVER,
             text_color=self.TEXT,
@@ -163,13 +175,16 @@ class ModelsView(ctk.CTkFrame):
 
         ctk.CTkButton(
             right_ctrls,
-            text="📥 Pull Model",
+            text="Pull Model",
+            image=icons.get_icon("download", size=16, tone="on_accent"),
+            compound="left",
             width=120,
             height=36,
             corner_radius=8,
-            font=ctk.CTkFont(size=12, weight="bold"),
-            fg_color=self.BLUE,
-            hover_color=theme.BLUE_HOVER,
+            font=theme.font(theme.FONT_CAPTION, "bold"),
+            fg_color=theme.BLUE_BTN,
+            hover_color=theme.BLUE_BTN_HOVER,
+            text_color="#ffffff",
             command=self._open_pull_dialog,
         ).pack(side="left")
 
@@ -178,7 +193,7 @@ class ModelsView(ctk.CTkFrame):
         self._error_banner_lbl = ctk.CTkLabel(
             self._error_banner,
             text="",
-            font=ctk.CTkFont(size=12),
+            font=theme.font(theme.FONT_CAPTION),
             text_color=theme.RED,
         )
         self._error_banner_lbl.pack(side="left", padx=12, pady=6)
@@ -190,6 +205,7 @@ class ModelsView(ctk.CTkFrame):
             fg_color="transparent",
             hover_color=theme.SURFACE_HOVER,
             text_color=self.TEXT_DIM,
+            font=theme.font(theme.FONT_CAPTION),
             command=lambda: self._error_banner.grid_forget(),
         ).pack(side="right", padx=8, pady=6)
 
@@ -204,7 +220,7 @@ class ModelsView(ctk.CTkFrame):
         self._scroll.grid_columnconfigure(0, weight=1)
 
     def _show_action_error(self, msg: str) -> None:
-        self._error_banner_lbl.configure(text=f"❌ {msg}")
+        self._error_banner_lbl.configure(text=msg)
         self._error_banner.grid(row=1, column=0, sticky="ew", padx=24, pady=(0, 8))
 
     def _on_filter_changed(self) -> None:
@@ -254,14 +270,14 @@ class ModelsView(ctk.CTkFrame):
         self._favorites_only = not self._favorites_only
         if self._favorites_only:
             self._fav_filter_btn.configure(
-                text="★ Favorites",
+                image=self._star_on_icon,
                 fg_color=theme.SURFACE,
                 border_color=theme.AMBER,
                 text_color=theme.AMBER,
             )
         else:
             self._fav_filter_btn.configure(
-                text="☆ Favorites",
+                image=self._star_off_icon,
                 fg_color=theme.CARD_BG,
                 border_color=theme.BORDER,
                 text_color=self.TEXT_DIM,
@@ -303,7 +319,7 @@ class ModelsView(ctk.CTkFrame):
             ctk.CTkLabel(
                 self._scroll,
                 text="Loading models from Ollama...",
-                font=ctk.CTkFont(size=14),
+                font=theme.font(theme.FONT_BODY_LG),
                 text_color=self.TEXT_DIM,
             ).pack(pady=40)
             return
@@ -313,24 +329,28 @@ class ModelsView(ctk.CTkFrame):
             err_box.pack(pady=30, padx=24)
             ctk.CTkLabel(
                 err_box,
-                text="⚠️ Could not connect to Ollama",
-                font=ctk.CTkFont(size=15, weight="bold"),
+                text="Could not connect to Ollama",
+                font=theme.font(theme.FONT_SUBHEAD, "bold"),
                 text_color=theme.RED,
             ).pack(padx=24, pady=(18, 6))
             ctk.CTkLabel(
                 err_box,
                 text=self._load_error,
-                font=ctk.CTkFont(size=12),
+                font=theme.font(theme.FONT_CAPTION),
                 text_color=self.TEXT_DIM,
-                wraplength=420,
+                wraplength=460,
             ).pack(padx=24, pady=(0, 12))
             ctk.CTkButton(
                 err_box,
-                text="🔄 Retry",
+                text="Retry",
+                image=icons.get_icon("refresh", size=16, tone="on_accent"),
+                compound="left",
                 width=110,
                 height=34,
-                fg_color=self.BLUE,
-                hover_color=theme.BLUE_HOVER,
+                font=theme.font(theme.FONT_CAPTION, "bold"),
+                fg_color=theme.BLUE_BTN,
+                hover_color=theme.BLUE_BTN_HOVER,
+                text_color="#ffffff",
                 command=self.refresh,
             ).pack(pady=(0, 18))
             return
@@ -356,7 +376,7 @@ class ModelsView(ctk.CTkFrame):
                 msg = (
                     "No matching favorite models found."
                     if self._filter_text
-                    else "No favorite models yet. Click ☆ on any model to star it!"
+                    else "No favorite models yet. Star any model to pin it here!"
                 )
             elif self._filter_text:
                 msg = "No matching models found."
@@ -365,7 +385,7 @@ class ModelsView(ctk.CTkFrame):
             ctk.CTkLabel(
                 self._scroll,
                 text=msg,
-                font=ctk.CTkFont(size=14),
+                font=theme.font(theme.FONT_BODY_LG),
                 text_color=self.TEXT_DIM,
             ).pack(pady=40)
             return

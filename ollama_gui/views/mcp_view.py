@@ -10,7 +10,7 @@ from typing import Any
 import customtkinter as ctk
 
 from ollama_gui.services.mcp_manager import MCP_PRESETS, MCPManager, MCPServerConfig
-from ollama_gui.utils import theme
+from ollama_gui.utils import icons, theme
 from ollama_gui.utils.formatting import truncate
 from ollama_gui.utils.threading_utils import run_in_thread
 from ollama_gui.views.components.mcp_dialog import _AutoDetectMCPDialog, _ImportMCPJsonDialog
@@ -61,8 +61,10 @@ class MCPView(ctk.CTkFrame):
 
         ctk.CTkLabel(
             title_col,
-            text="🔌 MCP Servers",
-            font=ctk.CTkFont(size=24, weight="bold"),
+            text="  MCP Servers",
+            image=icons.get_icon("mcp", size=22, tone="blue"),
+            compound="left",
+            font=theme.font(theme.FONT_PAGE, "bold"),
             text_color=theme.TEXT,
             anchor="w",
         ).pack(anchor="w")
@@ -70,7 +72,7 @@ class MCPView(ctk.CTkFrame):
         ctk.CTkLabel(
             title_col,
             text="Manage external STDIO and HTTP Model Context Protocol tool servers for Brainstorm.",
-            font=ctk.CTkFont(size=12),
+            font=theme.font(theme.FONT_CAPTION),
             text_color=theme.TEXT_DIM,
             anchor="w",
             justify="left",
@@ -92,21 +94,23 @@ class MCPView(ctk.CTkFrame):
             button_color=theme.SURFACE,
             button_hover_color=theme.SURFACE_HOVER,
             text_color=theme.TEXT,
-            font=ctk.CTkFont(size=12),
+            font=theme.font(theme.FONT_CAPTION),
             command=self._on_preset_selected,
         )
         self._preset_menu.pack(side="left", padx=(0, 8))
 
         ctk.CTkButton(
             toolbar,
-            text="🔍 Auto-Detect",
-            width=118,
+            text="Auto-Detect",
+            image=icons.get_icon("search", size=15, tone="default"),
+            compound="left",
+            width=124,
             height=32,
             corner_radius=8,
             fg_color=theme.SURFACE,
             hover_color=theme.SURFACE_HOVER,
             text_color=theme.TEXT,
-            font=ctk.CTkFont(size=12),
+            font=theme.font(theme.FONT_CAPTION),
             command=self._open_autodetect_dialog,
         ).pack(side="left", padx=(0, 8))
 
@@ -119,33 +123,38 @@ class MCPView(ctk.CTkFrame):
             fg_color=theme.SURFACE,
             hover_color=theme.SURFACE_HOVER,
             text_color=theme.TEXT,
-            font=ctk.CTkFont(size=12),
+            font=theme.font(theme.FONT_CAPTION),
             command=self._open_import_dialog,
         ).pack(side="left", padx=(0, 8))
 
         self._toggle_form_btn = ctk.CTkButton(
             toolbar,
-            text="+ Add Server",
-            width=110,
+            text="Add Server",
+            image=icons.get_icon("plus", size=15, tone="on_accent"),
+            compound="left",
+            width=118,
             height=32,
             corner_radius=8,
-            fg_color=theme.BLUE,
-            hover_color=theme.BLUE_HOVER,
-            font=ctk.CTkFont(size=12, weight="bold"),
+            fg_color=theme.BLUE_BTN,
+            hover_color=theme.BLUE_BTN_HOVER,
+            text_color="#ffffff",
+            font=theme.font(theme.FONT_CAPTION, "bold"),
             command=self._toggle_add_form,
         )
         self._toggle_form_btn.pack(side="left", padx=(0, 8))
 
         ctk.CTkButton(
             toolbar,
-            text="↻ Refresh",
-            width=88,
+            text="Refresh",
+            image=icons.get_icon("refresh", size=15, tone="default"),
+            compound="left",
+            width=96,
             height=32,
             corner_radius=8,
             fg_color=theme.SURFACE,
             hover_color=theme.SURFACE_HOVER,
             text_color=theme.TEXT,
-            font=ctk.CTkFont(size=12),
+            font=theme.font(theme.FONT_CAPTION),
             command=self.refresh,
         ).pack(side="left")
 
@@ -167,7 +176,7 @@ class MCPView(ctk.CTkFrame):
         self._feedback_lbl = ctk.CTkLabel(
             status_row,
             text="Ready.",
-            font=ctk.CTkFont(size=11),
+            font=theme.font(theme.FONT_CAPTION),
             text_color=theme.TEXT_DIM,
             anchor="w",
         )
@@ -176,7 +185,7 @@ class MCPView(ctk.CTkFrame):
         ctk.CTkLabel(
             status_row,
             text=f"Config: {self._mcp.config_path}",
-            font=ctk.CTkFont(size=10),
+            font=theme.font(theme.FONT_MICRO),
             text_color=theme.TEXT_DIM,
             anchor="e",
         ).grid(row=0, column=1, sticky="e")
@@ -194,7 +203,7 @@ class MCPView(ctk.CTkFrame):
         self._form_frame.grid_columnconfigure((1, 3), weight=1)
 
         ctk.CTkLabel(
-            self._form_frame, text="Name", font=ctk.CTkFont(size=11), text_color=theme.TEXT_DIM
+            self._form_frame, text="Name", font=theme.font(theme.FONT_CAPTION), text_color=theme.TEXT_DIM
         ).grid(row=0, column=0, padx=(14, 6), pady=(12, 6), sticky="w")
         self._name_entry = ctk.CTkEntry(
             self._form_frame,
@@ -203,14 +212,14 @@ class MCPView(ctk.CTkFrame):
             fg_color=theme.INPUT_BG,
             border_color=theme.BORDER,
             text_color=theme.TEXT,
-            font=ctk.CTkFont(size=11),
+            font=theme.font(theme.FONT_CAPTION),
         )
         self._name_entry.grid(row=0, column=1, padx=(0, 12), pady=(12, 6), sticky="ew")
 
         ctk.CTkLabel(
             self._form_frame,
             text="Transport",
-            font=ctk.CTkFont(size=11),
+            font=theme.font(theme.FONT_CAPTION),
             text_color=theme.TEXT_DIM,
         ).grid(row=0, column=2, padx=(4, 6), pady=(12, 6), sticky="w")
         self._transport_var = ctk.StringVar(value="stdio")
@@ -223,11 +232,11 @@ class MCPView(ctk.CTkFrame):
             fg_color=theme.SURFACE,
             button_color=theme.SURFACE_HOVER,
             text_color=theme.TEXT,
-            font=ctk.CTkFont(size=11),
+            font=theme.font(theme.FONT_CAPTION),
         ).grid(row=0, column=3, padx=(0, 14), pady=(12, 6), sticky="w")
 
         ctk.CTkLabel(
-            self._form_frame, text="Command", font=ctk.CTkFont(size=11), text_color=theme.TEXT_DIM
+            self._form_frame, text="Command", font=theme.font(theme.FONT_CAPTION), text_color=theme.TEXT_DIM
         ).grid(row=1, column=0, padx=(14, 6), pady=6, sticky="w")
         self._cmd_entry = ctk.CTkEntry(
             self._form_frame,
@@ -236,12 +245,12 @@ class MCPView(ctk.CTkFrame):
             fg_color=theme.INPUT_BG,
             border_color=theme.BORDER,
             text_color=theme.TEXT,
-            font=ctk.CTkFont(size=11),
+            font=theme.font(theme.FONT_CAPTION),
         )
         self._cmd_entry.grid(row=1, column=1, padx=(0, 12), pady=6, sticky="ew")
 
         ctk.CTkLabel(
-            self._form_frame, text="Args", font=ctk.CTkFont(size=11), text_color=theme.TEXT_DIM
+            self._form_frame, text="Args", font=theme.font(theme.FONT_CAPTION), text_color=theme.TEXT_DIM
         ).grid(row=1, column=2, padx=(4, 6), pady=6, sticky="w")
         self._args_entry = ctk.CTkEntry(
             self._form_frame,
@@ -250,12 +259,12 @@ class MCPView(ctk.CTkFrame):
             fg_color=theme.INPUT_BG,
             border_color=theme.BORDER,
             text_color=theme.TEXT,
-            font=ctk.CTkFont(size=11),
+            font=theme.font(theme.FONT_CAPTION),
         )
         self._args_entry.grid(row=1, column=3, padx=(0, 14), pady=6, sticky="ew")
 
         ctk.CTkLabel(
-            self._form_frame, text="URL", font=ctk.CTkFont(size=11), text_color=theme.TEXT_DIM
+            self._form_frame, text="URL", font=theme.font(theme.FONT_CAPTION), text_color=theme.TEXT_DIM
         ).grid(row=2, column=0, padx=(14, 6), pady=(6, 12), sticky="w")
         self._url_entry = ctk.CTkEntry(
             self._form_frame,
@@ -264,7 +273,7 @@ class MCPView(ctk.CTkFrame):
             fg_color=theme.INPUT_BG,
             border_color=theme.BORDER,
             text_color=theme.TEXT,
-            font=ctk.CTkFont(size=11),
+            font=theme.font(theme.FONT_CAPTION),
         )
         self._url_entry.grid(
             row=2, column=1, columnspan=2, padx=(0, 12), pady=(6, 12), sticky="ew"
@@ -273,12 +282,15 @@ class MCPView(ctk.CTkFrame):
         ctk.CTkButton(
             self._form_frame,
             text="Save Server",
-            width=110,
+            image=icons.get_icon("check", size=15, tone="on_accent"),
+            compound="left",
+            width=124,
             height=30,
             corner_radius=8,
-            fg_color=theme.GREEN,
-            hover_color=theme.GREEN_HOVER,
-            font=ctk.CTkFont(size=11, weight="bold"),
+            fg_color=theme.GREEN_BTN,
+            hover_color=theme.GREEN_BTN_HOVER,
+            text_color="#ffffff",
+            font=theme.font(theme.FONT_CAPTION, "bold"),
             command=self._save_new_server,
         ).grid(row=2, column=3, padx=(0, 14), pady=(6, 12), sticky="e")
 
@@ -290,10 +302,16 @@ class MCPView(ctk.CTkFrame):
         self._form_visible = not self._form_visible
         if self._form_visible:
             self._form_frame.grid(row=1, column=0, sticky="ew", padx=28, pady=(0, 10))
-            self._toggle_form_btn.configure(text="Close Form")
+            self._toggle_form_btn.configure(
+                text="Close Form",
+                image=icons.get_icon("close", size=15, tone="on_accent"),
+            )
         else:
             self._form_frame.grid_forget()
-            self._toggle_form_btn.configure(text="+ Add Server")
+            self._toggle_form_btn.configure(
+                text="Add Server",
+                image=icons.get_icon("plus", size=15, tone="on_accent"),
+            )
 
     def _set_feedback(self, text: str, color: str | tuple[str, str] | None = None) -> None:
         if not self.winfo_exists():
@@ -413,9 +431,9 @@ class MCPView(ctk.CTkFrame):
                 empty,
                 text=(
                     "No MCP servers configured yet.\n"
-                    "Use '+ Add Server', 'Presets...', or 'Import JSON' above to add one."
+                    "Use 'Add Server', 'Presets...', or 'Import JSON' above to add one."
                 ),
-                font=ctk.CTkFont(size=13),
+                font=theme.font(theme.FONT_BODY),
                 text_color=theme.TEXT_DIM,
                 justify="center",
             ).pack(pady=42, padx=24)
@@ -455,14 +473,14 @@ class MCPView(ctk.CTkFrame):
         ctk.CTkLabel(
             title_row,
             text=cfg.name,
-            font=ctk.CTkFont(size=14, weight="bold"),
+            font=theme.font(theme.FONT_BODY_LG, "bold"),
             text_color=theme.TEXT,
         ).pack(side="left")
 
         ctk.CTkLabel(
             title_row,
             text=cfg.transport.upper(),
-            font=ctk.CTkFont(size=9, weight="bold"),
+            font=theme.font(theme.FONT_MICRO, "bold"),
             text_color=theme.BLUE,
             fg_color=theme.SURFACE,
             corner_radius=4,
@@ -487,7 +505,7 @@ class MCPView(ctk.CTkFrame):
         ctk.CTkLabel(
             title_row,
             text=status_text,
-            font=ctk.CTkFont(size=11),
+            font=theme.font(theme.FONT_CAPTION),
             text_color=status_color,
         ).pack(side="left", padx=(10, 0))
 
@@ -496,7 +514,7 @@ class MCPView(ctk.CTkFrame):
         ctk.CTkLabel(
             title_row,
             text=pill_text,
-            font=ctk.CTkFont(size=10, weight="bold"),
+            font=theme.font(theme.FONT_MICRO, "bold"),
             text_color=theme.GREEN if connected and tool_count > 0 else theme.TEXT_DIM,
             fg_color=theme.SURFACE,
             corner_radius=10,
@@ -512,7 +530,7 @@ class MCPView(ctk.CTkFrame):
         ctk.CTkLabel(
             info,
             text=truncate(endpoint or "(no command/url)", 96),
-            font=ctk.CTkFont(family="Consolas", size=11),
+            font=theme.font(theme.FONT_CAPTION, mono=True),
             text_color=theme.TEXT_DIM,
             anchor="w",
         ).pack(fill="x", pady=(4, 0))
@@ -536,13 +554,13 @@ class MCPView(ctk.CTkFrame):
         ctk.CTkButton(
             ctrl,
             text="Reconnect" if connected else "Connect / Test",
-            width=108,
+            width=114,
             height=28,
             corner_radius=7,
             fg_color=theme.SURFACE,
             hover_color=theme.SURFACE_HOVER,
             text_color=theme.TEXT,
-            font=ctk.CTkFont(size=11),
+            font=theme.font(theme.FONT_CAPTION),
             command=lambda n=cfg.name: self._on_connect_server(n),
         ).pack(side="left", padx=(0, 6))
 
@@ -550,13 +568,13 @@ class MCPView(ctk.CTkFrame):
         ctk.CTkButton(
             ctrl,
             text="Hide Tools" if tools_open else "Inspect Tools",
-            width=96,
+            width=102,
             height=28,
             corner_radius=7,
-            fg_color=theme.BLUE if tools_open else theme.SURFACE,
-            hover_color=theme.BLUE_HOVER if tools_open else theme.SURFACE_HOVER,
-            text_color=theme.TEXT,
-            font=ctk.CTkFont(size=11),
+            fg_color=theme.BLUE_BTN if tools_open else theme.SURFACE,
+            hover_color=theme.BLUE_BTN_HOVER if tools_open else theme.SURFACE_HOVER,
+            text_color="#ffffff" if tools_open else theme.TEXT,
+            font=theme.font(theme.FONT_CAPTION),
             command=lambda n=cfg.name: self._toggle_tools_panel(n),
         ).pack(side="left", padx=(0, 6))
 
@@ -564,25 +582,28 @@ class MCPView(ctk.CTkFrame):
         ctk.CTkButton(
             ctrl,
             text="Hide Logs" if logs_open else "Logs",
-            width=74,
+            width=80,
             height=28,
             corner_radius=7,
-            fg_color=theme.BLUE if logs_open else theme.SURFACE,
-            hover_color=theme.BLUE_HOVER if logs_open else theme.SURFACE_HOVER,
-            text_color=theme.TEXT,
-            font=ctk.CTkFont(size=11),
+            fg_color=theme.BLUE_BTN if logs_open else theme.SURFACE,
+            hover_color=theme.BLUE_BTN_HOVER if logs_open else theme.SURFACE_HOVER,
+            text_color="#ffffff" if logs_open else theme.TEXT,
+            font=theme.font(theme.FONT_CAPTION),
             command=lambda n=cfg.name: self._toggle_logs_panel(n),
         ).pack(side="left", padx=(0, 6))
 
         ctk.CTkButton(
             ctrl,
             text="Remove",
-            width=70,
+            image=icons.get_icon("trash", size=14, tone="on_accent"),
+            compound="left",
+            width=86,
             height=28,
             corner_radius=7,
-            fg_color=theme.RED,
-            hover_color=theme.RED_HOVER,
-            font=ctk.CTkFont(size=11, weight="bold"),
+            fg_color=theme.RED_BTN,
+            hover_color=theme.RED_BTN_HOVER,
+            text_color="#ffffff",
+            font=theme.font(theme.FONT_CAPTION, "bold"),
             command=lambda n=cfg.name: self._on_remove_server(n),
         ).pack(side="left")
 
@@ -604,7 +625,7 @@ class MCPView(ctk.CTkFrame):
                 ctk.CTkLabel(
                     tools_box,
                     text="Server is not connected. Click 'Connect / Test' to discover tools.",
-                    font=ctk.CTkFont(size=11),
+                    font=theme.font(theme.FONT_CAPTION),
                     text_color=theme.TEXT_DIM,
                     anchor="w",
                 ).pack(fill="x", padx=12, pady=8)
@@ -612,7 +633,7 @@ class MCPView(ctk.CTkFrame):
                 ctk.CTkLabel(
                     tools_box,
                     text="Connected, but this server exposed 0 tools.",
-                    font=ctk.CTkFont(size=11),
+                    font=theme.font(theme.FONT_CAPTION),
                     text_color=theme.TEXT_DIM,
                     anchor="w",
                 ).pack(fill="x", padx=12, pady=8)
@@ -620,7 +641,7 @@ class MCPView(ctk.CTkFrame):
                 ctk.CTkLabel(
                     tools_box,
                     text=f"Discovered Tools ({len(tools)})",
-                    font=ctk.CTkFont(size=11, weight="bold"),
+                    font=theme.font(theme.FONT_CAPTION, "bold"),
                     text_color=theme.TEXT,
                     anchor="w",
                 ).pack(fill="x", padx=12, pady=(8, 4))
@@ -632,14 +653,14 @@ class MCPView(ctk.CTkFrame):
                     ctk.CTkLabel(
                         t_row,
                         text=f"• {t_name}",
-                        font=ctk.CTkFont(family="Consolas", size=11, weight="bold"),
+                        font=theme.font(theme.FONT_CAPTION, "bold", mono=True),
                         text_color=theme.BLUE,
                         anchor="w",
                     ).pack(side="left", padx=(0, 8))
                     ctk.CTkLabel(
                         t_row,
                         text=truncate(t_desc, 110),
-                        font=ctk.CTkFont(size=11),
+                        font=theme.font(theme.FONT_CAPTION),
                         text_color=theme.TEXT_DIM,
                         anchor="w",
                     ).pack(side="left", fill="x", expand=True)
@@ -659,7 +680,7 @@ class MCPView(ctk.CTkFrame):
             ctk.CTkLabel(
                 logs_box,
                 text="Server stderr logs (tail)",
-                font=ctk.CTkFont(size=11, weight="bold"),
+                font=theme.font(theme.FONT_CAPTION, "bold"),
                 text_color=theme.TEXT,
                 anchor="w",
             ).pack(fill="x", padx=12, pady=(8, 4))
@@ -673,7 +694,7 @@ class MCPView(ctk.CTkFrame):
                 border_width=1,
                 corner_radius=6,
                 text_color=theme.TEXT_DIM,
-                font=ctk.CTkFont(family="Consolas", size=10),
+                font=theme.font(theme.FONT_CAPTION, mono=True),
                 wrap="word",
             )
             textbox.pack(fill="x", padx=12, pady=(0, 10))

@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Any
 import customtkinter as ctk
 
 from ollama_gui.models.data_models import LocalModel, ServerStatus
-from ollama_gui.utils import config, theme
+from ollama_gui.utils import config, icons, theme
 from ollama_gui.utils.formatting import format_bytes, format_ctx_short, format_time_until
 from ollama_gui.utils.threading_utils import run_in_thread
 from ollama_gui.views.components.model_card import _get_model_icon
@@ -49,15 +49,17 @@ class RunningView(ctk.CTkFrame):
 
         ctk.CTkLabel(
             title_frame,
-            text="Running Models",
-            font=ctk.CTkFont(size=24, weight="bold"),
+            text="  Running Models",
+            image=icons.get_icon("running", size=22, tone="green"),
+            compound="left",
+            font=theme.font(theme.FONT_PAGE, "bold"),
             text_color=self.TEXT,
         ).pack(side="left")
 
         self._stats_badge = ctk.CTkLabel(
             title_frame,
             text="",
-            font=ctk.CTkFont(size=12),
+            font=theme.font(theme.FONT_CAPTION),
             text_color=self.GREEN,
         )
         self._stats_badge.pack(side="left", padx=(16, 0))
@@ -67,11 +69,13 @@ class RunningView(ctk.CTkFrame):
 
         ctk.CTkButton(
             btn_row,
-            text="🔄 Refresh",
-            width=90,
-            height=36,
+            text="Refresh",
+            image=icons.get_icon("refresh", size=16, tone="default"),
+            compound="left",
+            width=100,
+            height=34,
             corner_radius=8,
-            font=ctk.CTkFont(size=12),
+            font=theme.font(theme.FONT_CAPTION),
             fg_color=theme.SURFACE,
             hover_color=theme.SURFACE_HOVER,
             text_color=self.TEXT,
@@ -80,19 +84,22 @@ class RunningView(ctk.CTkFrame):
 
         ctk.CTkButton(
             btn_row,
-            text="⏹  Stop All",
-            width=110,
-            height=36,
+            text="Stop All",
+            image=icons.get_icon("stop", size=16, tone="on_accent"),
+            compound="left",
+            width=108,
+            height=34,
             corner_radius=8,
-            font=ctk.CTkFont(size=12, weight="bold"),
-            fg_color=self.RED,
-            hover_color=theme.RED_HOVER,
+            font=theme.font(theme.FONT_CAPTION, "bold"),
+            fg_color=theme.RED_BTN,
+            hover_color=theme.RED_BTN_HOVER,
+            text_color="#ffffff",
             command=self._stop_all,
         ).pack(side="left")
 
         # Inline error banner
         self._err_banner = ctk.CTkFrame(self, fg_color=theme.SURFACE, corner_radius=8, border_width=1, border_color=self.RED)
-        self._err_lbl = ctk.CTkLabel(self._err_banner, text="", font=ctk.CTkFont(size=12), text_color=self.RED)
+        self._err_lbl = ctk.CTkLabel(self._err_banner, text="", font=theme.font(theme.FONT_CAPTION), text_color=self.RED)
         self._err_lbl.pack(side="left", padx=12, pady=6)
         ctk.CTkButton(
             self._err_banner,
@@ -102,6 +109,7 @@ class RunningView(ctk.CTkFrame):
             fg_color="transparent",
             hover_color=theme.SURFACE_HOVER,
             text_color=self.TEXT_DIM,
+            font=theme.font(theme.FONT_CAPTION),
             command=lambda: self._err_banner.grid_forget(),
         ).pack(side="right", padx=8, pady=6)
 
@@ -117,7 +125,7 @@ class RunningView(ctk.CTkFrame):
         ctk.CTkLabel(
             self._scroll,
             text="No models currently loaded in memory",
-            font=ctk.CTkFont(size=14),
+            font=theme.font(theme.FONT_BODY_LG),
             text_color=self.TEXT_DIM,
         ).pack(pady=40)
 
@@ -158,7 +166,7 @@ class RunningView(ctk.CTkFrame):
             ctk.CTkLabel(
                 self._scroll,
                 text="● Ollama server is offline",
-                font=ctk.CTkFont(size=14),
+                font=theme.font(theme.FONT_BODY_LG),
                 text_color=self.RED,
             ).pack(pady=40)
             return
@@ -172,8 +180,8 @@ class RunningView(ctk.CTkFrame):
                 tot_gb = gpu.vram_total_mb / 1024.0
                 ctk.CTkLabel(
                     gpu_card,
-                    text=f"🎮 {gpu.name} — {used_gb:.1f} / {tot_gb:.1f} GB VRAM used ({gpu.usage_percent:.0f}%)",
-                    font=ctk.CTkFont(size=12, weight="bold"),
+                    text=f"{gpu.name} — {used_gb:.1f} / {tot_gb:.1f} GB VRAM used ({gpu.usage_percent:.0f}%)",
+                    font=theme.font(theme.FONT_CAPTION, "bold"),
                     text_color=self.TEXT,
                 ).pack(anchor="w", padx=14, pady=(8, 4))
                 bar = ctk.CTkProgressBar(
@@ -191,7 +199,7 @@ class RunningView(ctk.CTkFrame):
             ctk.CTkLabel(
                 self._scroll,
                 text="No models currently loaded in memory.\nLaunch a model from the Models tab to preload it for VSCode.",
-                font=ctk.CTkFont(size=14),
+                font=theme.font(theme.FONT_BODY_LG),
                 text_color=self.TEXT_DIM,
                 justify="center",
             ).pack(pady=40)
@@ -203,23 +211,27 @@ class RunningView(ctk.CTkFrame):
         if total_ram > 0:
             if total_vram > 0:
                 self._stats_badge.configure(
-                    text=f"⚡ {count} active · {format_bytes(total_vram)} VRAM + {format_bytes(total_ram)} RAM"
+                    text=f"{count} active · {format_bytes(total_vram)} VRAM + {format_bytes(total_ram)} RAM"
                 )
             else:
                 self._stats_badge.configure(
-                    text=f"⚡ {count} active · {format_bytes(total_ram)} RAM"
+                    text=f"{count} active · {format_bytes(total_ram)} RAM"
                 )
         else:
             vram_str = format_bytes(total_vram) if total_vram else "0 B"
-            self._stats_badge.configure(text=f"⚡ {count} active · {vram_str} VRAM in use")
+            self._stats_badge.configure(text=f"{count} active · {vram_str} VRAM in use")
 
         info_card = ctk.CTkFrame(self._scroll, fg_color=theme.SURFACE, corner_radius=8)
         info_card.pack(fill="x", padx=4, pady=(0, 10))
         ctk.CTkLabel(
             info_card,
-            text="💡 The Active Context Window is the KV memory allocated in VRAM for this LLM. VSCode extensions (Continue, Cline) will utilize this exact window.",
-            font=ctk.CTkFont(size=11),
+            text="  The Active Context Window is the KV memory allocated in VRAM for this LLM. VSCode extensions (Continue, Cline) will utilize this exact window.",
+            image=icons.get_icon("running", size=16, tone="blue"),
+            compound="left",
+            font=theme.font(theme.FONT_CAPTION),
             text_color=self.BLUE,
+            wraplength=760,
+            justify="left",
         ).pack(padx=14, pady=8, anchor="w")
 
         # Unified single table container for guaranteed pixel-aligned columns
@@ -237,7 +249,7 @@ class RunningView(ctk.CTkFrame):
         table.grid_columnconfigure(2, weight=1, minsize=130)
         table.grid_columnconfigure(3, weight=1, minsize=110)
         table.grid_columnconfigure(4, weight=1, minsize=85)
-        table.grid_columnconfigure(5, weight=0, minsize=135)
+        table.grid_columnconfigure(5, weight=0, minsize=165)
 
         hdr_bg = ctk.CTkFrame(table, fg_color=theme.SURFACE, corner_radius=0, height=38)
         hdr_bg.grid(row=0, column=0, columnspan=6, sticky="nsew")
@@ -247,7 +259,7 @@ class RunningView(ctk.CTkFrame):
             ctk.CTkLabel(
                 table,
                 text=text,
-                font=ctk.CTkFont(size=12, weight="bold"),
+                font=theme.font(theme.FONT_CAPTION, "bold"),
                 text_color=self.TEXT_DIM,
                 anchor="w",
             ).grid(row=0, column=col, padx=14, pady=9, sticky="w")
@@ -274,7 +286,7 @@ class RunningView(ctk.CTkFrame):
         icon_lbl = ctk.CTkLabel(
             av,
             text=icon_sym,
-            font=ctk.CTkFont(size=16),
+            font=theme.font(16),
             width=32,
             height=32,
             anchor="center",
@@ -289,14 +301,14 @@ class RunningView(ctk.CTkFrame):
             ctk.CTkLabel(
                 info_box,
                 text=model.nickname,
-                font=ctk.CTkFont(size=13, weight="bold"),
+                font=theme.font(theme.FONT_BODY, "bold"),
                 text_color=self.TEXT,
                 anchor="w",
             ).pack(anchor="w")
             ctk.CTkLabel(
                 info_box,
                 text=model.name,
-                font=ctk.CTkFont(size=10),
+                font=theme.font(theme.FONT_MICRO),
                 text_color=self.TEXT_DIM,
                 anchor="w",
             ).pack(anchor="w")
@@ -304,7 +316,7 @@ class RunningView(ctk.CTkFrame):
             ctk.CTkLabel(
                 info_box,
                 text=model.name,
-                font=ctk.CTkFont(size=13, weight="bold"),
+                font=theme.font(theme.FONT_BODY, "bold"),
                 text_color=self.TEXT,
                 anchor="w",
             ).pack(anchor="w")
@@ -314,8 +326,8 @@ class RunningView(ctk.CTkFrame):
             eff_txt = ("On" if think_val else "Off") if isinstance(think_val, bool) else str(think_val).capitalize()
             ctk.CTkLabel(
                 info_box,
-                text=f"🧠 Default Effort: {eff_txt}",
-                font=ctk.CTkFont(size=10),
+                text=f"Default Effort: {eff_txt}",
+                font=theme.font(theme.FONT_MICRO),
                 text_color=self.YELLOW,
                 anchor="w",
             ).pack(anchor="w")
@@ -329,8 +341,8 @@ class RunningView(ctk.CTkFrame):
             ctx_k = format_ctx_short(ctx_val)
             ctk.CTkLabel(
                 ctx_col,
-                text=f"⚡ {ctx_val:,} tokens ({ctx_k})",
-                font=ctk.CTkFont(size=13, weight="bold"),
+                text=f"{ctx_val:,} tokens ({ctx_k})",
+                font=theme.font(theme.FONT_BODY, "bold"),
                 text_color=self.BLUE,
                 anchor="w",
             ).pack(anchor="w")
@@ -341,7 +353,7 @@ class RunningView(ctk.CTkFrame):
                 ctk.CTkLabel(
                     ctx_col,
                     text=f"{pct}% of {max_k} architecture capacity",
-                    font=ctk.CTkFont(size=10),
+                    font=theme.font(theme.FONT_MICRO),
                     text_color=self.TEXT_DIM,
                     anchor="w",
                 ).pack(anchor="w")
@@ -349,7 +361,7 @@ class RunningView(ctk.CTkFrame):
             ctk.CTkLabel(
                 ctx_col,
                 text="Default context (2,048 tokens)",
-                font=ctk.CTkFont(size=12),
+                font=theme.font(theme.FONT_CAPTION),
                 text_color=self.TEXT_DIM,
                 anchor="w",
             ).pack(anchor="w")
@@ -364,14 +376,14 @@ class RunningView(ctk.CTkFrame):
             ctk.CTkLabel(
                 mem_col,
                 text=f"{format_bytes(model.vram_size)} VRAM",
-                font=ctk.CTkFont(size=12, weight="bold"),
+                font=theme.font(theme.FONT_CAPTION, "bold"),
                 text_color=self.TEXT,
                 anchor="w",
             ).pack(anchor="w")
             ctk.CTkLabel(
                 mem_col,
                 text=f"+ {format_bytes(model.ram_size)} RAM",
-                font=ctk.CTkFont(size=11),
+                font=theme.font(theme.FONT_MICRO),
                 text_color=self.YELLOW,
                 anchor="w",
             ).pack(anchor="w")
@@ -379,7 +391,7 @@ class RunningView(ctk.CTkFrame):
             ctk.CTkLabel(
                 mem_col,
                 text=f"{format_bytes(model.vram_size)} VRAM",
-                font=ctk.CTkFont(size=12, weight="bold"),
+                font=theme.font(theme.FONT_CAPTION, "bold"),
                 text_color=self.TEXT,
                 anchor="w",
             ).pack(anchor="w")
@@ -387,7 +399,7 @@ class RunningView(ctk.CTkFrame):
             ctk.CTkLabel(
                 mem_col,
                 text=f"{format_bytes(model.ram_size)} RAM",
-                font=ctk.CTkFont(size=12, weight="bold"),
+                font=theme.font(theme.FONT_CAPTION, "bold"),
                 text_color=self.YELLOW,
                 anchor="w",
             ).pack(anchor="w")
@@ -395,7 +407,7 @@ class RunningView(ctk.CTkFrame):
             ctk.CTkLabel(
                 mem_col,
                 text="N/A",
-                font=ctk.CTkFont(size=12, weight="bold"),
+                font=theme.font(theme.FONT_CAPTION, "bold"),
                 text_color=self.TEXT_DIM,
                 anchor="w",
             ).pack(anchor="w")
@@ -404,7 +416,7 @@ class RunningView(ctk.CTkFrame):
         ctk.CTkLabel(
             table,
             text=model.processor or "—",
-            font=ctk.CTkFont(size=12),
+            font=theme.font(theme.FONT_CAPTION),
             text_color=self.TEXT_DIM,
             anchor="w",
         ).grid(row=grid_row, column=3, padx=14, pady=12, sticky="w")
@@ -414,7 +426,7 @@ class RunningView(ctk.CTkFrame):
         ctk.CTkLabel(
             table,
             text=exp_txt,
-            font=ctk.CTkFont(size=12),
+            font=theme.font(theme.FONT_CAPTION),
             text_color=self.GREEN if exp_txt == "Indefinite" else self.TEXT_DIM,
             anchor="w",
         ).grid(row=grid_row, column=4, padx=14, pady=12, sticky="w")
@@ -425,13 +437,16 @@ class RunningView(ctk.CTkFrame):
 
         ctk.CTkButton(
             act_box,
-            text="💬 Chat",
-            width=68,
-            height=28,
+            text="Chat",
+            image=icons.get_icon("chat", size=16, tone="on_accent"),
+            compound="left",
+            width=82,
+            height=32,
             corner_radius=6,
-            font=ctk.CTkFont(size=11, weight="bold"),
-            fg_color=self.BLUE,
-            hover_color=theme.BLUE_HOVER,
+            font=theme.font(theme.FONT_CAPTION, "bold"),
+            fg_color=theme.BLUE_BTN,
+            hover_color=theme.BLUE_BTN_HOVER,
+            text_color="#ffffff",
             command=lambda n=model.name: self._open_chat(n),
         ).pack(side="left", padx=(0, 6))
 
@@ -439,13 +454,15 @@ class RunningView(ctk.CTkFrame):
         stop_btn = ctk.CTkButton(
             act_box,
             text="..." if is_stopping else "Stop",
-            width=56,
-            height=28,
+            image=None if is_stopping else icons.get_icon("stop", size=16, tone="on_accent"),
+            compound="left",
+            width=76,
+            height=32,
             corner_radius=6,
-            font=ctk.CTkFont(size=11),
-            fg_color=theme.SURFACE,
-            hover_color=self.YELLOW,
-            text_color=self.TEXT,
+            font=theme.font(theme.FONT_CAPTION),
+            fg_color=theme.RED_BTN,
+            hover_color=theme.RED_BTN_HOVER,
+            text_color="#ffffff",
             state="disabled" if is_stopping else "normal",
         )
         stop_btn.configure(command=lambda n=model.name, b=stop_btn: self._stop_model(n, b))
@@ -460,7 +477,7 @@ class RunningView(ctk.CTkFrame):
     def _stop_model(self, name: str, btn: ctk.CTkButton | None = None) -> None:
         self._stopping_models.add(name)
         if btn is not None and btn.winfo_exists():
-            btn.configure(state="disabled", text="...")
+            btn.configure(state="disabled", text="...", image=None)
 
         def _stop():
             self._app.model_manager.stop_model(name)
@@ -477,7 +494,7 @@ class RunningView(ctk.CTkFrame):
         run_in_thread(_stop, on_success=_on_done, on_error=_on_error)
 
     def _show_error(self, msg: str) -> None:
-        self._err_lbl.configure(text=f"❌ {msg}")
+        self._err_lbl.configure(text=msg)
         self._err_banner.grid(row=1, column=0, sticky="ew", padx=24, pady=(0, 8))
         self._last_signature = None
 

@@ -28,6 +28,7 @@ from ollama_gui.views.chat_view import ChatView
 from ollama_gui.views.components.create_model_dialog import CreateModelDialog
 from ollama_gui.views.components.sidebar import Sidebar
 from ollama_gui.views.components.status_badge import StatusBadge
+from ollama_gui.views.components.tooltip import ToolTip
 from ollama_gui.views.dashboard_view import DashboardView
 from ollama_gui.views.mcp_view import MCPView
 from ollama_gui.views.model_detail_view import ModelDetailView
@@ -64,14 +65,16 @@ class OllamaGUI(ctk.CTk):
     TEXT_DIM = theme.TEXT_DIM
 
     def __init__(self) -> None:
+        cfg = config.load()
+        theme.configure_default_font()
         super().__init__()
         self._closing = False
 
-        cfg = config.load()
+        ctk.set_widget_scaling(float(cfg.get("ui_scale", 1.0)))
 
         self.title("Ollama GUI")
-        self.geometry(f"{cfg['window_width']}x{cfg['window_height']}")
         self.minsize(960, 620)
+        self._apply_startup_geometry(int(cfg["window_width"]), int(cfg["window_height"]))
         self.configure(fg_color=self.BG)
         ctk.set_appearance_mode(cfg.get("theme", "dark"))
         ctk.set_default_color_theme("blue")
@@ -130,7 +133,7 @@ class OllamaGUI(ctk.CTk):
         self._content.grid_columnconfigure(0, weight=1)
         self._content.grid_rowconfigure(0, weight=1)
 
-        self._status_bar = ctk.CTkFrame(self, height=34, fg_color=self.STATUS_BG, corner_radius=0)
+        self._status_bar = ctk.CTkFrame(self, height=36, fg_color=self.STATUS_BG, corner_radius=0)
         self._status_bar.grid(row=1, column=1, sticky="ew")
         self._status_bar.grid_propagate(False)
 
@@ -140,7 +143,7 @@ class OllamaGUI(ctk.CTk):
         self._status_context = ctk.CTkLabel(
             self._status_bar,
             text="",
-            font=ctk.CTkFont(size=11),
+            font=theme.font(theme.FONT_CAPTION),
             text_color=self.TEXT_DIM,
         )
         self._status_context.pack(side="left", padx=(14, 6))
@@ -148,10 +151,11 @@ class OllamaGUI(ctk.CTk):
         self._status_info = ctk.CTkLabel(
             self._status_bar,
             text="",
-            font=ctk.CTkFont(size=11),
+            font=theme.font(theme.FONT_CAPTION),
             text_color=self.TEXT_DIM,
         )
         self._status_info.pack(side="right", padx=12)
+        self._status_info_tooltip = ToolTip(self._status_info, "")
 
         self._views: dict[str, ctk.CTkFrame] = {}
         self._views["Dashboard"] = DashboardView(self._content, app=self)
@@ -168,6 +172,13 @@ class OllamaGUI(ctk.CTk):
 
         self._current_view: str = ""
         self.navigate("Dashboard")
+
+        self.bind("<Control-plus>", lambda _e: self._step_ui_scale(0.10))
+        self.bind("<Control-equal>", lambda _e: self._step_ui_scale(0.10))
+        self.bind("<Control-KP_Add>", lambda _e: self._step_ui_scale(0.10))
+        self.bind("<Control-minus>", lambda _e: self._step_ui_scale(-0.10))
+        self.bind("<Control-KP_Subtract>", lambda _e: self._step_ui_scale(-0.10))
+        self.bind("<Control-0>", lambda _e: self.apply_ui_scale(1.0))
 
         self.monitor.start()
         self.automation_runner.start()
@@ -322,7 +333,7 @@ class OllamaGUI(ctk.CTk):
             if self.api_proxy.is_running:
                 info = f"🌐 API :{self.api_proxy.port}   |   {info}"
 
-            self._status_info.configure(text=info)
+            self._set_status_info(info)
 
             if not self._startup_profile_applied:
                 self._startup_profile_applied = True
@@ -335,9 +346,9 @@ class OllamaGUI(ctk.CTk):
         else:
             self._status_badge.set_status("offline", "Offline")
             if self.api_proxy.is_running:
-                self._status_info.configure(text=f"🌐 API :{self.api_proxy.port}   |   Ollama server not reachable")
+                self._set_status_info(f"🌐 API :{self.api_proxy.port}   |   Ollama server not reachable")
             else:
-                self._status_info.configure(text="Ollama server not reachable")
+                self._set_status_info("Ollama server not reachable")
 
         if "Dashboard" in self._views:
             self._views["Dashboard"].update_status(status)
@@ -400,8 +411,54 @@ class OllamaGUI(ctk.CTk):
         self.monitor.force_refresh()
 
     # ------------------------------------------------------------------
-    # Settings callbacks
+    # Settings & scaling callbacks
     # ------------------------------------------------------------------
+
+    def _apply_startup_geometry(self, width: int, height: int) -> None:
+        """Clamp startup window geometry so it fits comfortably within the active monitor."""
+        try:
+            self.update_idletasks()
+            mon_left, mon_top, mon_right, mon_bottom = theme.get_monitor_work_area(
+                self, self.winfo_pointerx(), self.winfo_pointery()
+            )
+            win_scale = self._get_window_scaling() if hasattr(self, "_get_window_scaling") else 1.0
+            win_scale = max(0.5, float(win_scale))
+            max_w = max(960, int((mon_right - mon_left - 24) / win_scale))
+            max_h = max(620, int((mon_bottom - mon_top - 24) / win_scale))
+            w = max(960, min(int(width), max_w))
+            h = max(620, min(int(height), max_h))
+        except Exception:
+            w = max(960, int(width))
+            h = max(620, int(height))
+        self.geometry(f"{w}x{h}")
+
+    def _set_status_info(self, full_text: str) -> None:
+        """Display *full_text* in the status bar, truncating cleanly with a tooltip if long."""
+        if len(full_text) > 95:
+            display = full_text[:94] + "…"
+            self._status_info_tooltip.text = full_text
+        else:
+            display = full_text
+            self._status_info_tooltip.text = ""
+        self._status_info.configure(text=display)
+
+    def _step_ui_scale(self, delta: float) -> str:
+        """Increment/decrement UI scale by *delta* from a keyboard shortcut."""
+        if getattr(self, "_closing", False):
+            return "break"
+        current = float(config.get("ui_scale") or 1.0)
+        self.apply_ui_scale(current + delta)
+        return "break"
+
+    def apply_ui_scale(self, scale: float) -> float:
+        """Clamp, persist, and apply live UI scaling across CTk and raw Tk widgets."""
+        clamped = round(max(0.85, min(1.6, float(scale))), 2)
+        config.save({"ui_scale": clamped})
+        ctk.set_widget_scaling(clamped)
+        self.on_theme_changed()
+        if "Settings" in self._views and hasattr(self._views["Settings"], "set_ui_scale_display"):
+            self._views["Settings"].set_ui_scale_display(clamped)
+        return clamped
 
     def on_theme_changed(self) -> None:
         """Notify views with raw Tk text tags to refresh colors after appearance change."""
@@ -459,15 +516,24 @@ class OllamaGUI(ctk.CTk):
         self._post_ui(_apply)
 
     def _on_close(self) -> None:
-        """Persist window size and shut down cleanly."""
+        """Persist logical window size and shut down cleanly."""
         self._closing = True
         try:
-            w = self.winfo_width()
-            h = self.winfo_height()
+            geom = self.geometry()
+            size_part = geom.split("+", 1)[0].split("-", 1)[0]
+            w_str, h_str = size_part.split("x", 1)
+            w, h = int(w_str), int(h_str)
             if w > 200 and h > 200:
                 config.save({"window_width": w, "window_height": h})
         except Exception:
-            pass
+            try:
+                scale = self._get_window_scaling() if hasattr(self, "_get_window_scaling") else 1.0
+                w = round(self.winfo_width() / max(0.5, float(scale)))
+                h = round(self.winfo_height() / max(0.5, float(scale)))
+                if w > 200 and h > 200:
+                    config.save({"window_width": w, "window_height": h})
+            except Exception:
+                pass
         self._tray.stop()
         if "Brainstorm" in self._views:
             self._views["Brainstorm"].shutdown()

@@ -5,6 +5,8 @@ from __future__ import annotations
 import re
 import tkinter as tk
 
+from ollama_gui.utils import theme
+
 _INLINE_TOKEN_RE = re.compile(
     r"`([^`\n]+)`"
     r"|\*\*([^*\n]+)\*\*"
@@ -24,44 +26,44 @@ class MarkdownTranscriptHelper:
         tb.tag_configure(
             "md_h1",
             foreground="#60a5fa" if dark else "#1d4ed8",
-            font=("Segoe UI", 15, "bold"),
+            font=theme.tk_font(18, "bold", widget=tb),
             spacing1=6,
             spacing3=3,
         )
         tb.tag_configure(
             "md_h2",
             foreground="#38bdf8" if dark else "#0369a1",
-            font=("Segoe UI", 13, "bold"),
+            font=theme.tk_font(16, "bold", widget=tb),
             spacing1=5,
             spacing3=2,
         )
         tb.tag_configure(
             "md_h3",
             foreground="#93c5fd" if dark else "#2563eb",
-            font=("Segoe UI", 12, "bold"),
+            font=theme.tk_font(14, "bold", widget=tb),
             spacing1=4,
             spacing3=2,
         )
         tb.tag_configure(
             "md_bold",
             foreground="#f8fafc" if dark else "#0f172a",
-            font=("Segoe UI", 11, "bold"),
+            font=theme.tk_font(14, "bold", widget=tb),
         )
         tb.tag_configure(
             "md_italic",
-            font=("Segoe UI", 11, "italic"),
+            font=theme.tk_font(14, slant="italic", widget=tb),
         )
         tb.tag_configure(
             "md_code_inline",
             foreground="#38bdf8" if dark else "#0369a1",
             background="#1e293b" if dark else "#e2e8f0",
-            font=("Consolas", 10),
+            font=theme.tk_font(13, mono=True, widget=tb),
         )
         tb.tag_configure(
             "md_code_block",
             foreground="#e2e8f0" if dark else "#0f172a",
             background="#0f172a" if dark else "#f1f5f9",
-            font=("Consolas", 10),
+            font=theme.tk_font(13, mono=True, widget=tb),
             lmargin1=14,
             lmargin2=14,
             rmargin=14,
@@ -76,7 +78,7 @@ class MarkdownTranscriptHelper:
             "md_quote",
             foreground="#94a3b8" if dark else "#475569",
             background="#0f172a" if dark else "#f1f5f9",
-            font=("Segoe UI", 11, "italic"),
+            font=theme.tk_font(13, slant="italic", widget=tb),
             lmargin1=14,
             lmargin2=14,
         )

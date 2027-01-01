@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import secrets
 import sys
 import threading
@@ -19,8 +20,12 @@ _DEFAULTS: dict[str, Any] = {
     "refresh_interval": 5,  # seconds
     "connect_timeout": 5,  # seconds
     "read_timeout": 30,  # seconds
-    "window_width": 1100,
-    "window_height": 700,
+    "window_width": 1280,
+    "window_height": 800,
+    "ui_scale": 1.0,
+    "sidebar_collapsed": False,
+    "brainstorm_nav_width": 260,
+    "brainstorm_drawer_width": 380,
     "model_nicknames": {},        # model_name -> short nickname
     "model_context_windows": {},  # model_name -> preferred num_ctx
     "model_configs": {},          # model_name -> dict of default runtime/sampling settings
@@ -38,6 +43,10 @@ _DEFAULTS: dict[str, Any] = {
     "brainstorm_planner_model": "",
     "brainstorm_whisper_model": "small.en",
     "brainstorm_kokoro_voice": "af_heart",
+    "brainstorm_tts_engine": "kokoro",
+    "brainstorm_pocket_voice": "alba",
+    "brainstorm_pocket_clone_wav": "",
+    "brainstorm_expressive_voice": True,
     "brainstorm_speed": 1.1,
     "brainstorm_hotkey": "Ctrl+Alt+Space",
     "brainstorm_vad_threshold": 0.006,
@@ -150,7 +159,64 @@ def load() -> dict[str, Any]:
             _config["disable_mmap"] = sys.platform == "win32"
         raw_smart_turn = _config.get("brainstorm_smart_turn", True)
         _config["brainstorm_smart_turn"] = raw_smart_turn if isinstance(raw_smart_turn, bool) else True
+        raw_barge_in = _config.get("brainstorm_barge_in", True)
+        _config["brainstorm_barge_in"] = raw_barge_in if isinstance(raw_barge_in, bool) else True
+
+        _config["ui_scale"] = _clamp_float(_config.get("ui_scale"), 0.85, 1.6, 1.0)
+        _config["brainstorm_nav_width"] = _clamp_int(_config.get("brainstorm_nav_width"), 200, 560, 260)
+        _config["brainstorm_drawer_width"] = _clamp_int(_config.get("brainstorm_drawer_width"), 280, 620, 380)
+        _config["window_width"] = _clamp_int(_config.get("window_width"), 400, 10000, 1280)
+        _config["window_height"] = _clamp_int(_config.get("window_height"), 300, 10000, 800)
+
+        raw_sc = _config.get("sidebar_collapsed", False)
+        _config["sidebar_collapsed"] = raw_sc if isinstance(raw_sc, bool) else False
+
+        raw_ev = _config.get("brainstorm_expressive_voice", True)
+        _config["brainstorm_expressive_voice"] = raw_ev if isinstance(raw_ev, bool) else True
+
+        raw_tts = _config.get("brainstorm_tts_engine")
+        tts_norm = raw_tts.strip().lower() if isinstance(raw_tts, str) else ""
+        _config["brainstorm_tts_engine"] = tts_norm if tts_norm in ("kokoro", "pocket") else "kokoro"
+
+        raw_pv = _config.get("brainstorm_pocket_voice")
+        pv_norm = raw_pv.strip().lower() if isinstance(raw_pv, str) else ""
+        _config["brainstorm_pocket_voice"] = (
+            pv_norm if pv_norm in ("alba", "cosette", "javert", "male1", "custom") else "alba"
+        )
+
+        raw_cw = _config.get("brainstorm_pocket_clone_wav")
+        _config["brainstorm_pocket_clone_wav"] = raw_cw if isinstance(raw_cw, str) else ""
+
         return _config.copy()
+
+
+def _clamp_float(value: Any, lo: float, hi: float, default: float) -> float:
+    """Coerce *value* to float and clamp to [lo, hi], falling back to *default*."""
+    if isinstance(value, bool):
+        return default
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(num):
+        return default
+    return max(lo, min(hi, num))
+
+
+def _clamp_int(value: Any, lo: int, hi: int, default: int) -> int:
+    """Coerce *value* to int and clamp to [lo, hi], falling back to *default*."""
+    if isinstance(value, bool):
+        return default
+    try:
+        if isinstance(value, float):
+            if not math.isfinite(value):
+                return default
+            num = int(round(value))
+        else:
+            num = int(value)
+    except (TypeError, ValueError):
+        return default
+    return max(lo, min(hi, num))
 
 
 def save(updates: dict[str, Any] | None = None) -> None:

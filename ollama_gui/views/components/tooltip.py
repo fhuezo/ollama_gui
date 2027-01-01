@@ -39,7 +39,7 @@ class ToolTip:
             self.id = None
             
     def _show(self) -> None:
-        if self.tip_window:
+        if self.tip_window or not self.text:
             return
             
         # Create toplevel window
@@ -63,16 +63,17 @@ class ToolTip:
         )
         frame.pack(fill="both", expand=True)
         
+        scale = theme.get_effective_text_scale(tw)
         label = tk.Label(
             frame,
             text=self.text,
             justify="left",
             background=bg_color,
             foreground=fg_color,
-            font=("Segoe UI", 9),
+            font=theme.tk_font(12, widget=tw),
             padx=10,
             pady=8,
-            wraplength=280
+            wraplength=max(200, round(320 * scale)),
         )
         label.pack()
         
@@ -219,12 +220,12 @@ SETTING_TOOLTIPS: dict[str, str] = {
 }
 
 
-def create_help_icon(parent, tooltip_text: str, font_size: int = 11) -> ctk.CTkLabel:
+def create_help_icon(parent, tooltip_text: str, font_size: int = 13) -> ctk.CTkLabel:
     """Create an inline ⓘ help icon with an attached hover ToolTip."""
     lbl = ctk.CTkLabel(
         parent,
         text="ⓘ",
-        font=ctk.CTkFont(size=font_size),
+        font=theme.font(font_size),
         text_color=theme.BLUE,
         cursor="hand2",
     )

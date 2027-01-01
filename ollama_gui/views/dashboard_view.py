@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Any
 import customtkinter as ctk
 
 from ollama_gui.models.data_models import ServerStatus
-from ollama_gui.utils import config, theme
+from ollama_gui.utils import config, icons, theme
 from ollama_gui.utils.formatting import format_bytes, format_ctx_short
 from ollama_gui.utils.threading_utils import run_in_thread
 
@@ -44,19 +44,23 @@ class DashboardView(ctk.CTkFrame):
 
         ctk.CTkLabel(
             header_frame,
-            text="Dashboard",
-            font=ctk.CTkFont(size=24, weight="bold"),
+            text="  Dashboard",
+            image=icons.get_icon("dashboard", size=22, tone="blue"),
+            compound="left",
+            font=theme.font(theme.FONT_PAGE, "bold"),
             text_color=self.TEXT,
             anchor="w",
         ).pack(side="left")
 
         ctk.CTkButton(
             header_frame,
-            text="🔄  Refresh Status",
-            width=130,
-            height=32,
+            text="Refresh Status",
+            image=icons.get_icon("refresh", size=16, tone="default"),
+            compound="left",
+            width=140,
+            height=34,
             corner_radius=8,
-            font=ctk.CTkFont(size=12),
+            font=theme.font(theme.FONT_CAPTION),
             fg_color=theme.SURFACE,
             hover_color=theme.SURFACE_HOVER,
             text_color=self.TEXT,
@@ -87,83 +91,80 @@ class DashboardView(ctk.CTkFrame):
         for w in card.winfo_children():
             w.destroy()
 
+    def _card_title(self, card: ctk.CTkFrame, title: str, icon_name: str, tone: str = "blue") -> None:
+        ctk.CTkLabel(
+            card,
+            text=f"  {title}",
+            image=icons.get_icon(icon_name, size=18, tone=tone),
+            compound="left",
+            font=theme.font(theme.FONT_SUBHEAD, "bold"),
+            text_color=self.TEXT,
+        ).pack(anchor="w", padx=20, pady=(18, 6))
+
     def _populate_offline(self) -> None:
         self._clear_card(self._server_card)
-        ctk.CTkLabel(
-            self._server_card,
-            text="🖥️  Server Status",
-            font=ctk.CTkFont(size=16, weight="bold"),
-            text_color=self.TEXT,
-        ).pack(anchor="w", padx=20, pady=(18, 4))
+        self._card_title(self._server_card, "Server Status", "remote", "blue")
         ctk.CTkLabel(
             self._server_card,
             text="●  Offline",
-            font=ctk.CTkFont(size=14, weight="bold"),
+            font=theme.font(theme.FONT_BODY_LG, "bold"),
             text_color=self.RED,
         ).pack(anchor="w", padx=20, pady=(0, 4))
         ctk.CTkLabel(
             self._server_card,
             text=f"Target: {config.get('server_url')}\nMake sure Ollama is running (`ollama serve`).",
-            font=ctk.CTkFont(size=12),
+            font=theme.font(theme.FONT_CAPTION),
             text_color=self.TEXT_DIM,
-            wraplength=320,
+            wraplength=460,
             justify="left",
         ).pack(anchor="w", padx=20, pady=(0, 18))
 
         self._clear_card(self._models_card)
-        ctk.CTkLabel(
-            self._models_card,
-            text="📦  Installed Models",
-            font=ctk.CTkFont(size=16, weight="bold"),
-            text_color=self.TEXT,
-        ).pack(anchor="w", padx=20, pady=(18, 4))
+        self._card_title(self._models_card, "Installed Models", "models", "blue")
         ctk.CTkLabel(
             self._models_card,
             text="—",
-            font=ctk.CTkFont(size=14),
+            font=theme.font(theme.FONT_BODY_LG),
             text_color=self.TEXT_DIM,
         ).pack(anchor="w", padx=20, pady=(0, 18))
 
         self._clear_card(self._running_card)
-        ctk.CTkLabel(
-            self._running_card,
-            text="⚡  Memory & Running Models",
-            font=ctk.CTkFont(size=16, weight="bold"),
-            text_color=self.TEXT,
-        ).pack(anchor="w", padx=20, pady=(18, 4))
+        self._card_title(self._running_card, "Memory & Running Models", "running", "green")
         ctk.CTkLabel(
             self._running_card,
             text="No models loaded in memory",
-            font=ctk.CTkFont(size=12),
+            font=theme.font(theme.FONT_CAPTION),
             text_color=self.TEXT_DIM,
+            wraplength=460,
+            justify="left",
         ).pack(anchor="w", padx=20, pady=(0, 18))
 
     def _populate_quick_actions(self) -> None:
         self._clear_card(self._actions_card)
-        ctk.CTkLabel(
-            self._actions_card,
-            text="⚡  Quick Actions & Profiles",
-            font=ctk.CTkFont(size=16, weight="bold"),
-            text_color=self.TEXT,
-        ).pack(anchor="w", padx=20, pady=(18, 10))
+        self._card_title(self._actions_card, "Quick Actions & Profiles", "automations", "amber")
 
         ctk.CTkButton(
             self._actions_card,
-            text="📦  Manage Models (Launch & Nicknames)",
-            height=34,
+            text="Manage Models (Launch & Nicknames)",
+            image=icons.get_icon("models", size=18, tone="on_accent"),
+            compound="left",
+            height=36,
             corner_radius=8,
-            font=ctk.CTkFont(size=12, weight="bold"),
-            fg_color=self.BLUE,
-            hover_color=theme.BLUE_HOVER,
+            font=theme.font(theme.FONT_CAPTION, "bold"),
+            fg_color=theme.BLUE_BTN,
+            hover_color=theme.BLUE_BTN_HOVER,
+            text_color="#ffffff",
             command=lambda: self._app.navigate("Models"),
         ).pack(fill="x", padx=20, pady=3)
 
         ctk.CTkButton(
             self._actions_card,
-            text="🧬  Create Custom Model Variant",
-            height=34,
+            text="Create Custom Model Variant",
+            image=icons.get_icon("variant", size=18, tone="default"),
+            compound="left",
+            height=36,
             corner_radius=8,
-            font=ctk.CTkFont(size=12),
+            font=theme.font(theme.FONT_CAPTION),
             fg_color=theme.SURFACE,
             hover_color=theme.SURFACE_HOVER,
             text_color=self.TEXT,
@@ -177,10 +178,12 @@ class DashboardView(ctk.CTkFrame):
 
         ctk.CTkButton(
             row_btns,
-            text="💬  Test in Chat",
-            height=32,
+            text="Test in Chat",
+            image=icons.get_icon("chat", size=18, tone="default"),
+            compound="left",
+            height=34,
             corner_radius=8,
-            font=ctk.CTkFont(size=12),
+            font=theme.font(theme.FONT_CAPTION),
             fg_color=theme.SURFACE,
             hover_color=theme.SURFACE_HOVER,
             text_color=self.TEXT,
@@ -189,10 +192,12 @@ class DashboardView(ctk.CTkFrame):
 
         ctk.CTkButton(
             row_btns,
-            text="⚖️  A/B Benchmark",
-            height=32,
+            text="A/B Benchmark",
+            image=icons.get_icon("benchmark", size=18, tone="default"),
+            compound="left",
+            height=34,
             corner_radius=8,
-            font=ctk.CTkFont(size=12),
+            font=theme.font(theme.FONT_CAPTION),
             fg_color=theme.SURFACE,
             hover_color=theme.SURFACE_HOVER,
             text_color=self.TEXT,
@@ -208,17 +213,17 @@ class DashboardView(ctk.CTkFrame):
         ctk.CTkLabel(
             prof_hdr,
             text="Workspace Profiles",
-            font=ctk.CTkFont(size=12, weight="bold"),
+            font=theme.font(theme.FONT_CAPTION, "bold"),
             text_color=self.TEXT,
         ).pack(side="left")
 
         ctk.CTkButton(
             prof_hdr,
             text="Manage...",
-            width=82,
-            height=24,
+            width=86,
+            height=26,
             corner_radius=6,
-            font=ctk.CTkFont(size=11),
+            font=theme.font(theme.FONT_MICRO),
             fg_color=theme.SURFACE,
             hover_color=theme.SURFACE_HOVER,
             text_color=self.TEXT,
@@ -229,16 +234,16 @@ class DashboardView(ctk.CTkFrame):
         self._profile_status_lbl = ctk.CTkLabel(
             self._actions_card,
             text="",
-            font=ctk.CTkFont(size=10),
+            font=theme.font(theme.FONT_MICRO),
             text_color=self.GREEN,
         )
         if not profiles:
             ctk.CTkLabel(
                 self._actions_card,
                 text="No profiles yet. Save model + num_ctx combos for one-click preload.",
-                font=ctk.CTkFont(size=11),
+                font=theme.font(theme.FONT_CAPTION),
                 text_color=self.TEXT_DIM,
-                wraplength=320,
+                wraplength=460,
                 justify="left",
             ).pack(anchor="w", padx=20, pady=(0, 14))
         else:
@@ -247,13 +252,15 @@ class DashboardView(ctk.CTkFrame):
             for pname in list(profiles.keys())[:4]:
                 ctk.CTkButton(
                     p_row,
-                    text=f"🚀 {pname}",
-                    height=28,
+                    text=pname,
+                    image=icons.get_icon("play", size=14, tone="on_accent"),
+                    compound="left",
+                    height=30,
                     corner_radius=6,
-                    font=ctk.CTkFont(size=11, weight="bold"),
-                    fg_color=theme.SURFACE,
-                    hover_color=self.BLUE,
-                    text_color=self.TEXT,
+                    font=theme.font(theme.FONT_CAPTION, "bold"),
+                    fg_color=theme.GREEN_BTN,
+                    hover_color=theme.GREEN_BTN_HOVER,
+                    text_color="#ffffff",
                     command=lambda n=pname: self._activate_profile(n),
                 ).pack(side="left", padx=(0, 6), pady=2)
             self._profile_status_lbl.pack(anchor="w", padx=20, pady=(0, 10))
@@ -277,7 +284,7 @@ class DashboardView(ctk.CTkFrame):
 
     def _activate_profile(self, name: str) -> None:
         if hasattr(self, "_profile_status_lbl") and self._profile_status_lbl.winfo_exists():
-            self._profile_status_lbl.configure(text=f"⚡ Loading profile '{name}'...", text_color=self.BLUE)
+            self._profile_status_lbl.configure(text=f"Loading profile '{name}'...", text_color=self.BLUE)
 
         def _work():
             self._app.model_manager.apply_profile(name)
@@ -292,14 +299,14 @@ class DashboardView(ctk.CTkFrame):
                     0,
                     lambda: hasattr(self, "_profile_status_lbl")
                     and self._profile_status_lbl.winfo_exists()
-                    and self._profile_status_lbl.configure(text=f"❌ {exc}", text_color=self.RED),
+                    and self._profile_status_lbl.configure(text=f"Error: {exc}", text_color=self.RED),
                 )
 
         run_in_thread(_work, on_success=_done, on_error=_err)
 
     def _on_profile_done(self, name: str) -> None:
         if hasattr(self, "_profile_status_lbl") and self._profile_status_lbl.winfo_exists():
-            self._profile_status_lbl.configure(text=f"✅ Profile '{name}' loaded!", text_color=self.GREEN)
+            self._profile_status_lbl.configure(text=f"Profile '{name}' loaded!", text_color=self.GREEN)
         self._app.refresh_status()
 
     def _compute_signature(self, status: ServerStatus) -> tuple:
@@ -330,12 +337,7 @@ class DashboardView(ctk.CTkFrame):
 
         # --- 1. Server Card ---
         self._clear_card(self._server_card)
-        ctk.CTkLabel(
-            self._server_card,
-            text="🖥️  Server Status",
-            font=ctk.CTkFont(size=16, weight="bold"),
-            text_color=self.TEXT,
-        ).pack(anchor="w", padx=20, pady=(18, 4))
+        self._card_title(self._server_card, "Server Status", "remote", "blue")
 
         if status.is_online:
             row_on = ctk.CTkFrame(self._server_card, fg_color="transparent")
@@ -344,7 +346,7 @@ class DashboardView(ctk.CTkFrame):
             ctk.CTkLabel(
                 row_on,
                 text="●  Online",
-                font=ctk.CTkFont(size=15, weight="bold"),
+                font=theme.font(theme.FONT_SUBHEAD, "bold"),
                 text_color=self.GREEN,
             ).pack(side="left")
 
@@ -353,72 +355,65 @@ class DashboardView(ctk.CTkFrame):
                 ctk.CTkLabel(
                     row_on,
                     text=f"({ver})",
-                    font=ctk.CTkFont(size=12),
+                    font=theme.font(theme.FONT_CAPTION),
                     text_color=self.TEXT_DIM,
                 ).pack(side="left", padx=8)
 
             ctk.CTkLabel(
                 self._server_card,
                 text=f"Endpoint: {config.get('server_url')}\nReady for local, VSCode, and CLI requests.",
-                font=ctk.CTkFont(size=12),
+                font=theme.font(theme.FONT_CAPTION),
                 text_color=self.TEXT_DIM,
+                wraplength=460,
                 justify="left",
             ).pack(anchor="w", padx=20, pady=(0, 18))
         else:
             ctk.CTkLabel(
                 self._server_card,
                 text="●  Offline",
-                font=ctk.CTkFont(size=14, weight="bold"),
+                font=theme.font(theme.FONT_BODY_LG, "bold"),
                 text_color=self.RED,
             ).pack(anchor="w", padx=20, pady=(0, 4))
             ctk.CTkLabel(
                 self._server_card,
                 text=f"Target: {config.get('server_url')}\nServer unreachable. Start Ollama with `ollama serve`.",
-                font=ctk.CTkFont(size=12),
+                font=theme.font(theme.FONT_CAPTION),
                 text_color=self.TEXT_DIM,
-                wraplength=320,
+                wraplength=460,
                 justify="left",
             ).pack(anchor="w", padx=20, pady=(0, 18))
 
         # --- 2. Models Summary Card ---
         self._clear_card(self._models_card)
-        ctk.CTkLabel(
-            self._models_card,
-            text="📦  Installed Models",
-            font=ctk.CTkFont(size=16, weight="bold"),
-            text_color=self.TEXT,
-        ).pack(anchor="w", padx=20, pady=(18, 4))
+        self._card_title(self._models_card, "Installed Models", "models", "blue")
 
         if status.is_online:
             count_text = f"{status.model_count} model{'s' if status.model_count != 1 else ''} available"
             ctk.CTkLabel(
                 self._models_card,
                 text=count_text,
-                font=ctk.CTkFont(size=18, weight="bold"),
+                font=theme.font(18, "bold"),
                 text_color=self.TEXT,
             ).pack(anchor="w", padx=20, pady=(0, 4))
             ctk.CTkLabel(
                 self._models_card,
                 text=f"Total disk storage: {status.total_disk_usage}",
-                font=ctk.CTkFont(size=12),
+                font=theme.font(theme.FONT_CAPTION),
                 text_color=self.TEXT_DIM,
+                wraplength=460,
+                justify="left",
             ).pack(anchor="w", padx=20, pady=(0, 18))
         else:
             ctk.CTkLabel(
                 self._models_card,
                 text="—",
-                font=ctk.CTkFont(size=14),
+                font=theme.font(theme.FONT_BODY_LG),
                 text_color=self.TEXT_DIM,
             ).pack(anchor="w", padx=20, pady=(0, 18))
 
         # --- 3. Running Models & Memory Card ---
         self._clear_card(self._running_card)
-        ctk.CTkLabel(
-            self._running_card,
-            text="⚡  Memory & Running Models",
-            font=ctk.CTkFont(size=16, weight="bold"),
-            text_color=self.TEXT,
-        ).pack(anchor="w", padx=20, pady=(18, 6))
+        self._card_title(self._running_card, "Memory & Running Models", "running", "green")
 
         # Optional Live GPU VRAM telemetry bar
         if status.gpu_info:
@@ -429,8 +424,8 @@ class DashboardView(ctk.CTkFrame):
                 tot_gb = gpu.vram_total_mb / 1024.0
                 ctk.CTkLabel(
                     gpu_box,
-                    text=f"🎮 {gpu.name}: {used_gb:.1f} / {tot_gb:.1f} GB ({gpu.usage_percent:.0f}%)",
-                    font=ctk.CTkFont(size=11, weight="bold"),
+                    text=f"{gpu.name}: {used_gb:.1f} / {tot_gb:.1f} GB ({gpu.usage_percent:.0f}%)",
+                    font=theme.font(theme.FONT_MICRO, "bold"),
                     text_color=self.TEXT,
                 ).pack(anchor="w", padx=10, pady=(6, 2))
                 bar = ctk.CTkProgressBar(
@@ -449,7 +444,7 @@ class DashboardView(ctk.CTkFrame):
             ctk.CTkLabel(
                 self._running_card,
                 text=f"{len(status.running_models)} loaded  ·  {vram_txt} VRAM",
-                font=ctk.CTkFont(size=13, weight="bold"),
+                font=theme.font(theme.FONT_BODY, "bold"),
                 text_color=self.GREEN,
             ).pack(anchor="w", padx=20, pady=(0, 6))
 
@@ -465,20 +460,24 @@ class DashboardView(ctk.CTkFrame):
 
                 ctk.CTkLabel(
                     row,
-                    text=f"⚡ {disp_name}{ctx_info}",
-                    font=ctk.CTkFont(size=11, weight="bold"),
+                    text=f"  {disp_name}{ctx_info}",
+                    image=icons.get_icon("running", size=14, tone="green"),
+                    compound="left",
+                    font=theme.font(theme.FONT_CAPTION, "bold"),
                     text_color=self.TEXT,
                 ).pack(side="left", padx=8, pady=4)
 
                 ctk.CTkButton(
                     row,
                     text="Stop",
-                    width=46,
-                    height=22,
-                    corner_radius=4,
-                    font=ctk.CTkFont(size=10),
+                    image=icons.get_icon("stop", size=14, tone="default"),
+                    compound="left",
+                    width=70,
+                    height=28,
+                    corner_radius=6,
+                    font=theme.font(theme.FONT_CAPTION),
                     fg_color=theme.SURFACE_HOVER,
-                    hover_color=self.RED,
+                    hover_color=theme.RED_BTN,
                     text_color=self.TEXT,
                     command=lambda n=rm.name: self._stop_model(n),
                 ).pack(side="right", padx=6, pady=4)
@@ -488,11 +487,11 @@ class DashboardView(ctk.CTkFrame):
                 ctk.CTkButton(
                     self._running_card,
                     text=f"+{extra} more → View all",
-                    height=24,
+                    height=26,
                     fg_color="transparent",
                     hover_color=theme.SURFACE,
                     text_color=self.BLUE,
-                    font=ctk.CTkFont(size=11, weight="bold"),
+                    font=theme.font(theme.FONT_CAPTION, "bold"),
                     anchor="w",
                     command=lambda: self._app.navigate("Running"),
                 ).pack(anchor="w", padx=16, pady=(4, 12))
@@ -502,15 +501,17 @@ class DashboardView(ctk.CTkFrame):
             ctk.CTkLabel(
                 self._running_card,
                 text="No models currently loaded in memory",
-                font=ctk.CTkFont(size=12),
+                font=theme.font(theme.FONT_CAPTION),
                 text_color=self.TEXT_DIM,
+                wraplength=460,
+                justify="left",
             ).pack(anchor="w", padx=20, pady=(0, 4))
             ctk.CTkLabel(
                 self._running_card,
                 text="Tip: Launch a model from Models or activate a Profile to preload it for VSCode.",
-                font=ctk.CTkFont(size=11),
+                font=theme.font(theme.FONT_CAPTION),
                 text_color=self.BLUE,
-                wraplength=320,
+                wraplength=460,
                 justify="left",
             ).pack(anchor="w", padx=20, pady=(0, 18))
 

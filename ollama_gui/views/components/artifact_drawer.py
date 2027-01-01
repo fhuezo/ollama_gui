@@ -11,7 +11,7 @@ from typing import Any, Callable
 import customtkinter as ctk
 
 from ollama_gui.services.plan_tracker import PlanState, PlanStep
-from ollama_gui.utils import theme
+from ollama_gui.utils import icons, theme
 from ollama_gui.utils.formatting import format_bytes
 
 try:
@@ -68,11 +68,22 @@ class ArtifactDrawer(ctk.CTkFrame):
         self._brain_label_map: dict[str, dict[str, Any]] = {}
         self._brain_preview_ctk_img: ctk.CTkImage | None = None
         self._brain_copy_after_id: str | None = None
+        self._drawer_width: int = max(180, int(kwargs.get("width") or 300))
+        self._plan_step_labels: list[ctk.CTkLabel] = []
+        self._plan_empty_lbl: ctk.CTkLabel | None = None
 
         self._diff_var = ctk.StringVar(value="(no diffs)")
         self._artifact_var = ctk.StringVar(value="(no artifacts)")
         self._brain_filter_var = ctk.StringVar(value="All")
         self._brain_asset_var = ctk.StringVar(value="(no brain assets)")
+
+        try:
+            tk_root = self._root()
+            if getattr(tk_root, "_ogui_icon_cache_bound", False) is not True:
+                icons.clear_cache()
+                setattr(tk_root, "_ogui_icon_cache_bound", True)
+        except Exception:
+            pass
 
         self._build()
         self.apply_theme_tags()
@@ -89,20 +100,20 @@ class ArtifactDrawer(ctk.CTkFrame):
         ctk.CTkLabel(
             header,
             text="Inspector",
-            font=ctk.CTkFont(size=14, weight="bold"),
+            font=theme.font(theme.FONT_SUBHEAD, "bold"),
             text_color=theme.TEXT,
         ).grid(row=0, column=0, sticky="w")
 
         ctk.CTkButton(
             header,
-            text="✕",
-            width=26,
-            height=26,
+            text="",
+            image=icons.get_icon("close", 16, "dim"),
+            width=30,
+            height=30,
             corner_radius=6,
             fg_color="transparent",
             hover_color=theme.SURFACE_HOVER,
             text_color=theme.TEXT_DIM,
-            font=ctk.CTkFont(size=13, weight="bold"),
             command=self._handle_close,
         ).grid(row=0, column=1, sticky="e")
 
@@ -139,14 +150,15 @@ class ArtifactDrawer(ctk.CTkFrame):
         tab.grid_columnconfigure(0, weight=1)
         tab.grid_rowconfigure(1, weight=1)
 
+        wrap_w = max(180, self._drawer_width - 64)
         self._plan_goal_lbl = ctk.CTkLabel(
             tab,
             text="No active plan yet.",
-            font=ctk.CTkFont(size=12, weight="bold"),
+            font=theme.font(theme.FONT_BODY, "bold"),
             text_color=theme.TEXT_DIM,
             anchor="w",
             justify="left",
-            wraplength=280,
+            wraplength=wrap_w,
         )
         self._plan_goal_lbl.grid(row=0, column=0, sticky="ew", padx=6, pady=(6, 6))
 
@@ -156,21 +168,27 @@ class ArtifactDrawer(ctk.CTkFrame):
 
         self._proceed_btn = ctk.CTkButton(
             tab,
-            text="▶ Proceed / Execute Plan",
+            text="Proceed / Execute Plan",
+            image=icons.get_icon("play", 15, "on_accent"),
+            compound="left",
             height=34,
             corner_radius=8,
-            fg_color=theme.GREEN,
-            hover_color=theme.GREEN_HOVER,
-            font=ctk.CTkFont(size=12, weight="bold"),
+            fg_color=theme.GREEN_BTN,
+            hover_color=theme.GREEN_BTN_HOVER,
+            text_color="#ffffff",
+            font=theme.font(theme.FONT_BODY, "bold"),
             state="disabled",
             command=self._handle_proceed,
         )
         self._proceed_btn.grid(row=2, column=0, sticky="ew", padx=6, pady=(0, 6))
 
     def _render_plan(self) -> None:
+        self._plan_step_labels.clear()
+        self._plan_empty_lbl = None
         for child in self._plan_scroll.winfo_children():
             child.destroy()
 
+        wrap_w = max(180, self._drawer_width - 64)
         goal_text = (self._plan.goal or "").strip()
         if goal_text:
             self._plan_goal_lbl.configure(text=f"Goal: {goal_text}", text_color=theme.TEXT)
@@ -180,14 +198,15 @@ class ArtifactDrawer(ctk.CTkFrame):
             self._plan_goal_lbl.configure(text="No active plan yet.", text_color=theme.TEXT_DIM)
 
         if not self._plan.steps:
-            ctk.CTkLabel(
+            self._plan_empty_lbl = ctk.CTkLabel(
                 self._plan_scroll,
                 text="Switch on Plan Mode or ask for a step-by-step plan to populate this checklist.",
-                font=ctk.CTkFont(size=11),
+                font=theme.font(theme.FONT_CAPTION),
                 text_color=theme.TEXT_DIM,
-                wraplength=260,
+                wraplength=wrap_w,
                 justify="left",
-            ).pack(anchor="w", padx=6, pady=12)
+            )
+            self._plan_empty_lbl.pack(anchor="w", padx=6, pady=12)
             self._proceed_btn.configure(
                 state="normal" if self._plan.raw_markdown.strip() else "disabled"
             )
@@ -208,13 +227,13 @@ class ArtifactDrawer(ctk.CTkFrame):
             toggle_btn = ctk.CTkButton(
                 row,
                 text=icon,
-                width=30,
-                height=26,
+                width=32,
+                height=30,
                 corner_radius=6,
                 fg_color=theme.SURFACE,
                 hover_color=theme.SURFACE_HOVER,
                 text_color=color,
-                font=ctk.CTkFont(family="Consolas", size=12, weight="bold"),
+                font=theme.font(theme.FONT_CAPTION, "bold", mono=True),
                 command=lambda s=step: self._toggle_step(s),
             )
             toggle_btn.grid(row=0, column=0, sticky="nw", padx=(6, 6), pady=6)
@@ -222,14 +241,15 @@ class ArtifactDrawer(ctk.CTkFrame):
             title_lbl = ctk.CTkLabel(
                 row,
                 text=step.title,
-                font=ctk.CTkFont(size=12),
+                font=theme.font(theme.FONT_BODY),
                 text_color=theme.TEXT_DIM if step.status == "done" else theme.TEXT,
                 anchor="w",
                 justify="left",
-                wraplength=230,
+                wraplength=wrap_w,
             )
             title_lbl.grid(row=0, column=1, sticky="ew", padx=(0, 8), pady=6)
             title_lbl.bind("<Button-1>", lambda _e, s=step: self._toggle_step(s))
+            self._plan_step_labels.append(title_lbl)
 
         self._proceed_btn.configure(state="normal")
 
@@ -265,24 +285,27 @@ class ArtifactDrawer(ctk.CTkFrame):
             values=["(no diffs)"],
             variable=self._diff_var,
             command=self._on_diff_selected,
-            height=28,
+            height=30,
             fg_color=theme.SURFACE,
             button_color=theme.SURFACE_HOVER,
             button_hover_color=theme.BLUE,
             text_color=theme.TEXT,
+            font=theme.font(theme.FONT_CAPTION),
         )
         self._diff_menu.grid(row=0, column=0, sticky="ew", padx=(0, 6))
 
         self._undo_btn = ctk.CTkButton(
             top,
-            text="↩ Undo",
-            width=74,
-            height=28,
+            text="Undo",
+            image=icons.get_icon("undo", 15, "default"),
+            compound="left",
+            width=82,
+            height=30,
             corner_radius=6,
             fg_color=theme.SURFACE,
-            hover_color=theme.RED,
+            hover_color=theme.RED_BTN,
             text_color=theme.TEXT,
-            font=ctk.CTkFont(size=11, weight="bold"),
+            font=theme.font(theme.FONT_CAPTION, "bold"),
             state="disabled",
             command=self._handle_undo,
         )
@@ -294,7 +317,7 @@ class ArtifactDrawer(ctk.CTkFrame):
             border_color=theme.BORDER,
             border_width=1,
             text_color=theme.TEXT,
-            font=ctk.CTkFont(family="Consolas", size=11),
+            font=theme.font(theme.FONT_CAPTION, mono=True),
             wrap="none",
         )
         self._diff_box.grid(row=1, column=0, sticky="nsew", padx=6, pady=(0, 6))
@@ -348,24 +371,27 @@ class ArtifactDrawer(ctk.CTkFrame):
             values=["(no artifacts)"],
             variable=self._artifact_var,
             command=self._on_artifact_selected,
-            height=28,
+            height=30,
             fg_color=theme.SURFACE,
             button_color=theme.SURFACE_HOVER,
             button_hover_color=theme.BLUE,
             text_color=theme.TEXT,
+            font=theme.font(theme.FONT_CAPTION),
         )
         self._artifact_menu.grid(row=0, column=0, sticky="ew", padx=(0, 6))
 
         self._copy_btn = ctk.CTkButton(
             top,
             text="Copy",
-            width=54,
-            height=28,
+            image=icons.get_icon("copy", 15, "default"),
+            compound="left",
+            width=74,
+            height=30,
             corner_radius=6,
             fg_color=theme.SURFACE,
             hover_color=theme.SURFACE_HOVER,
             text_color=theme.TEXT,
-            font=ctk.CTkFont(size=11),
+            font=theme.font(theme.FONT_CAPTION),
             state="disabled",
             command=self._copy_artifact,
         )
@@ -374,12 +400,15 @@ class ArtifactDrawer(ctk.CTkFrame):
         self._save_btn = ctk.CTkButton(
             top,
             text="Save .md",
-            width=72,
-            height=28,
+            image=icons.get_icon("download", 15, "on_accent"),
+            compound="left",
+            width=92,
+            height=30,
             corner_radius=6,
-            fg_color=theme.BLUE,
-            hover_color=theme.BLUE_HOVER,
-            font=ctk.CTkFont(size=11, weight="bold"),
+            fg_color=theme.BLUE_BTN,
+            hover_color=theme.BLUE_BTN_HOVER,
+            text_color="#ffffff",
+            font=theme.font(theme.FONT_CAPTION, "bold"),
             state="disabled",
             command=self._save_artifact,
         )
@@ -391,7 +420,7 @@ class ArtifactDrawer(ctk.CTkFrame):
             border_color=theme.BORDER,
             border_width=1,
             text_color=theme.TEXT,
-            font=ctk.CTkFont(size=12),
+            font=theme.font(theme.FONT_BODY),
             wrap="word",
         )
         self._artifact_box.grid(row=1, column=0, sticky="nsew", padx=6, pady=(0, 6))
@@ -482,19 +511,20 @@ class ArtifactDrawer(ctk.CTkFrame):
         tab.grid_columnconfigure(0, weight=1)
         tab.grid_rowconfigure(3, weight=1)
 
+        wrap_w = max(180, self._drawer_width - 64)
         self._brain_filter_seg = ctk.CTkSegmentedButton(
             tab,
             values=["All", "Images", "Files", "Artifacts"],
             variable=self._brain_filter_var,
             command=self._on_brain_filter_changed,
-            height=26,
+            height=30,
             fg_color=theme.SURFACE,
             selected_color=theme.BLUE,
             selected_hover_color=theme.BLUE_HOVER,
             unselected_color=theme.SURFACE,
             unselected_hover_color=theme.SURFACE_HOVER,
             text_color=theme.TEXT,
-            font=ctk.CTkFont(size=11),
+            font=theme.font(theme.FONT_CAPTION),
         )
         self._brain_filter_seg.grid(row=0, column=0, sticky="ew", padx=6, pady=(6, 4))
 
@@ -503,22 +533,23 @@ class ArtifactDrawer(ctk.CTkFrame):
             values=["(no brain assets)"],
             variable=self._brain_asset_var,
             command=self._on_brain_asset_selected,
-            height=28,
+            height=30,
             fg_color=theme.SURFACE,
             button_color=theme.SURFACE_HOVER,
             button_hover_color=theme.BLUE,
             text_color=theme.TEXT,
+            font=theme.font(theme.FONT_CAPTION),
         )
         self._brain_menu.grid(row=1, column=0, sticky="ew", padx=6, pady=(0, 4))
 
         self._brain_meta_lbl = ctk.CTkLabel(
             tab,
             text="",
-            font=ctk.CTkFont(size=11),
+            font=theme.font(theme.FONT_CAPTION),
             text_color=theme.TEXT_DIM,
             anchor="w",
             justify="left",
-            wraplength=280,
+            wraplength=wrap_w,
         )
         self._brain_meta_lbl.grid(row=2, column=0, sticky="ew", padx=8, pady=(0, 4))
 
@@ -536,9 +567,9 @@ class ArtifactDrawer(ctk.CTkFrame):
         self._brain_image_lbl = ctk.CTkLabel(
             self._brain_preview_frame,
             text="",
-            font=ctk.CTkFont(size=11),
+            font=theme.font(theme.FONT_CAPTION),
             text_color=theme.TEXT_DIM,
-            wraplength=260,
+            wraplength=wrap_w,
             justify="center",
         )
         self._brain_image_lbl.grid(row=0, column=0, sticky="nsew", padx=8, pady=8)
@@ -549,7 +580,7 @@ class ArtifactDrawer(ctk.CTkFrame):
             border_color=theme.BORDER,
             border_width=0,
             text_color=theme.TEXT,
-            font=ctk.CTkFont(family="Consolas", size=11),
+            font=theme.font(theme.FONT_CAPTION, mono=True),
             wrap="word",
         )
         self._brain_text_box.grid(row=0, column=0, sticky="nsew", padx=4, pady=4)
@@ -564,13 +595,15 @@ class ArtifactDrawer(ctk.CTkFrame):
 
         self._brain_copy_btn = ctk.CTkButton(
             actions,
-            text="📋 Copy Path",
-            height=28,
+            text="Copy Path",
+            image=icons.get_icon("copy", 15, "default"),
+            compound="left",
+            height=30,
             corner_radius=6,
             fg_color=theme.SURFACE,
             hover_color=theme.SURFACE_HOVER,
             text_color=theme.TEXT,
-            font=ctk.CTkFont(size=11),
+            font=theme.font(theme.FONT_CAPTION),
             state="disabled",
             command=self._copy_brain_path,
         )
@@ -578,26 +611,30 @@ class ArtifactDrawer(ctk.CTkFrame):
 
         self._brain_folder_btn = ctk.CTkButton(
             actions,
-            text="📂 Folder",
-            height=28,
+            text="Folder",
+            image=icons.get_icon("folder_open", 15, "default"),
+            compound="left",
+            height=30,
             corner_radius=6,
             fg_color=theme.SURFACE,
             hover_color=theme.SURFACE_HOVER,
             text_color=theme.TEXT,
-            font=ctk.CTkFont(size=11),
+            font=theme.font(theme.FONT_CAPTION),
             command=self._handle_open_brain_folder,
         )
         self._brain_folder_btn.grid(row=0, column=1, sticky="ew", padx=3)
 
         self._brain_remove_btn = ctk.CTkButton(
             actions,
-            text="🗑 Remove",
-            height=28,
+            text="Remove",
+            image=icons.get_icon("trash", 15, "default"),
+            compound="left",
+            height=30,
             corner_radius=6,
             fg_color=theme.SURFACE,
-            hover_color=theme.RED,
+            hover_color=theme.RED_BTN,
             text_color=theme.TEXT,
-            font=ctk.CTkFont(size=11, weight="bold"),
+            font=theme.font(theme.FONT_CAPTION, "bold"),
             state="disabled",
             command=self._handle_delete_brain_asset,
         )
@@ -606,7 +643,7 @@ class ArtifactDrawer(ctk.CTkFrame):
         self._brain_status_lbl = ctk.CTkLabel(
             actions,
             text="",
-            font=ctk.CTkFont(size=10),
+            font=theme.font(theme.FONT_MICRO),
             text_color=theme.GREEN,
             height=14,
         )
@@ -742,6 +779,8 @@ class ArtifactDrawer(ctk.CTkFrame):
                 )
                 return
             try:
+                thumb_w = max(220, int(self._drawer_width) - 56)
+                thumb_h = max(200, int((int(self._drawer_width) - 56) * 0.8))
                 with Image.open(file_path) as opened:
                     w, h = opened.size
                     if w <= 0 or h <= 0 or (w * h) > max_pixels:
@@ -750,13 +789,13 @@ class ArtifactDrawer(ctk.CTkFrame):
                         )
                         return
                     try:
-                        opened.draft("RGB", (260, 220))
+                        opened.draft("RGB", (thumb_w, thumb_h))
                     except Exception:
                         pass
                     thumb = opened.copy()
                 if thumb.mode not in ("RGB", "RGBA"):
                     thumb = thumb.convert("RGBA")
-                thumb.thumbnail((260, 220))
+                thumb.thumbnail((thumb_w, thumb_h))
                 ctk_img = ctk.CTkImage(light_image=thumb, dark_image=thumb, size=thumb.size)
                 self._brain_preview_ctk_img = ctk_img
                 self._brain_image_lbl.configure(image=ctk_img, text="")
@@ -831,6 +870,27 @@ class ArtifactDrawer(ctk.CTkFrame):
     # ------------------------------------------------------------------
     # Public API & Callbacks
     # ------------------------------------------------------------------
+
+    def set_drawer_width(self, width: int) -> None:
+        """Update drawer width-dependent wraplengths and re-scale any active Brain preview image."""
+        self._drawer_width = max(180, int(width))
+        wrap_w = max(180, self._drawer_width - 64)
+        for lbl in (
+            getattr(self, "_plan_goal_lbl", None),
+            getattr(self, "_brain_meta_lbl", None),
+            getattr(self, "_brain_image_lbl", None),
+            getattr(self, "_plan_empty_lbl", None),
+            *list(getattr(self, "_plan_step_labels", [])),
+        ):
+            if lbl is not None:
+                try:
+                    if lbl.winfo_exists():
+                        lbl.configure(wraplength=wrap_w)
+                except Exception:
+                    pass
+        asset = self._get_selected_brain_asset()
+        if asset is not None and asset.get("kind") == "image":
+            self._render_selected_brain_asset()
 
     def set_brain_assets(self, assets: list[Any]) -> None:
         """Normalize *assets*, apply the active filter, and refresh the Brain tab."""

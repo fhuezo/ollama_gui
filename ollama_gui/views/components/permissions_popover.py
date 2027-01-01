@@ -8,7 +8,7 @@ from typing import Callable
 import customtkinter as ctk
 
 from ollama_gui.services.terminal_runner import normalize_permission_mode
-from ollama_gui.utils import theme
+from ollama_gui.utils import icons, theme
 
 _PERMISSION_PILLS: dict[str, tuple[str, str | tuple[str, str]]] = {
     "request_review": ("🔒 Request Review ▾", theme.BLUE),
@@ -16,22 +16,25 @@ _PERMISSION_PILLS: dict[str, tuple[str, str | tuple[str, str]]] = {
     "turbo": ("⚡ Turbo ▾", theme.AMBER),
 }
 
-_PERMISSION_OPTIONS: tuple[tuple[str, str, str, str], ...] = (
+_PERMISSION_OPTIONS: tuple[tuple[str, str, str, str, str], ...] = (
     (
         "request_review",
-        "🔒",
+        "lock",
+        "blue",
         "Request Review",
         "Ask before running commands or sensitive operations.",
     ),
     (
         "auto",
-        "🛡",
+        "shield",
+        "dim",
         "Auto",
         "Automatically decide if commands and edits run.",
     ),
     (
         "turbo",
-        "⚡",
+        "automations",
+        "amber",
         "Turbo",
         "Run all commands and tools without restrictions.",
     ),
@@ -80,13 +83,13 @@ class LocalPermissionsPopover(ctk.CTkToplevel):
         ctk.CTkLabel(
             header,
             text="Local Permissions",
-            font=ctk.CTkFont(size=13, weight="bold"),
+            font=theme.font(theme.FONT_BODY, "bold"),
             text_color=theme.TEXT,
             anchor="w",
         ).pack(side="left")
 
-        for mode_key, icon, title, subtitle in _PERMISSION_OPTIONS:
-            self._build_option_row(container, mode_key, icon, title, subtitle)
+        for mode_key, icon_name, icon_tone, title, subtitle in _PERMISSION_OPTIONS:
+            self._build_option_row(container, mode_key, icon_name, icon_tone, title, subtitle)
 
         # Bottom padding
         ctk.CTkFrame(container, fg_color="transparent", height=6).pack(fill="x")
@@ -101,7 +104,8 @@ class LocalPermissionsPopover(ctk.CTkToplevel):
         self,
         parent: ctk.CTkFrame,
         mode_key: str,
-        icon: str,
+        icon_name: str,
+        icon_tone: str,
         title: str,
         subtitle: str,
     ) -> None:
@@ -122,12 +126,11 @@ class LocalPermissionsPopover(ctk.CTkToplevel):
 
         icon_lbl = ctk.CTkLabel(
             row,
-            text=icon,
-            font=ctk.CTkFont(size=15),
-            text_color=theme.TEXT,
+            text="",
+            image=icons.get_icon(icon_name, size=16, tone=icon_tone),
             width=26,
         )
-        icon_lbl.grid(row=0, column=0, rowspan=2, padx=(10, 8), pady=8, sticky="n")
+        icon_lbl.grid(row=0, column=0, rowspan=2, padx=(10, 8), pady=10, sticky="n")
 
         title_row = ctk.CTkFrame(row, fg_color="transparent")
         title_row.grid(row=0, column=1, sticky="ew", pady=(8, 0))
@@ -135,7 +138,7 @@ class LocalPermissionsPopover(ctk.CTkToplevel):
         title_lbl = ctk.CTkLabel(
             title_row,
             text=title,
-            font=ctk.CTkFont(size=12, weight="bold"),
+            font=theme.font(theme.FONT_CAPTION, "bold"),
             text_color=theme.TEXT,
             anchor="w",
         )
@@ -146,7 +149,7 @@ class LocalPermissionsPopover(ctk.CTkToplevel):
             badge_lbl = ctk.CTkLabel(
                 title_row,
                 text="From settings",
-                font=ctk.CTkFont(size=10),
+                font=theme.font(theme.FONT_MICRO),
                 text_color=theme.TEXT_DIM,
                 fg_color=theme.SURFACE,
                 corner_radius=6,
@@ -158,19 +161,18 @@ class LocalPermissionsPopover(ctk.CTkToplevel):
         sub_lbl = ctk.CTkLabel(
             row,
             text=subtitle,
-            font=ctk.CTkFont(size=11),
+            font=theme.font(theme.FONT_CAPTION),
             text_color=theme.TEXT_DIM,
             anchor="w",
             justify="left",
-            wraplength=245,
+            wraplength=260,
         )
-        sub_lbl.grid(row=1, column=1, sticky="ew", pady=(1, 8))
+        sub_lbl.grid(row=1, column=1, sticky="ew", pady=(2, 8))
 
         check_lbl = ctk.CTkLabel(
             row,
-            text="✓" if is_selected else "",
-            font=ctk.CTkFont(size=13, weight="bold"),
-            text_color=theme.BLUE,
+            text="",
+            image=icons.get_icon("check", size=15, tone="blue") if is_selected else None,
             width=24,
         )
         check_lbl.grid(row=0, column=2, rowspan=2, padx=(6, 10), sticky="e")
@@ -200,8 +202,8 @@ class LocalPermissionsPopover(ctk.CTkToplevel):
     def _position_above(self, anchor_widget) -> None:
         try:
             self.update_idletasks()
-            base_w = int(round(self._apply_window_scaling(340)))
-            base_h = int(round(self._apply_window_scaling(210)))
+            base_w = int(round(self._apply_window_scaling(360)))
+            base_h = int(round(self._apply_window_scaling(220)))
             width = max(base_w, self.winfo_reqwidth())
             height = max(base_h, self.winfo_reqheight())
             ax = anchor_widget.winfo_rootx()

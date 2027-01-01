@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import inspect
+from tkinter import filedialog
 from typing import Any, Callable
 
 import customtkinter as ctk
 
-from ollama_gui.utils import theme
-from ollama_gui.views.components.tooltip import ToolTip
+from ollama_gui.utils import icons, theme
+from ollama_gui.utils.formatting import truncate_path_smart
+from ollama_gui.views.components.tooltip import ToolTip, create_help_icon
 
 
 class BrainstormSettingsDialog(ctk.CTkToplevel):
@@ -37,6 +40,14 @@ class BrainstormSettingsDialog(ctk.CTkToplevel):
         self._closing = False
         self._key_status_after_id: str | None = None
         self._last_saved_api_key = str(self._state.get("web_search_api_key") or "").strip()
+
+        try:
+            tk_root = self._root()
+            if getattr(tk_root, "_ogui_icon_cache_bound", False) is not True:
+                icons.clear_cache()
+                setattr(tk_root, "_ogui_icon_cache_bound", True)
+        except Exception:
+            pass
 
         self._build()
         theme.center_window(self, master, 680, 620)
@@ -112,29 +123,36 @@ class BrainstormSettingsDialog(ctk.CTkToplevel):
 
         title_col = ctk.CTkFrame(header, fg_color="transparent")
         title_col.grid(row=0, column=0, sticky="w")
+        title_row = ctk.CTkFrame(title_col, fg_color="transparent")
+        title_row.pack(anchor="w")
         ctk.CTkLabel(
-            title_col,
-            text="⚙ Studio Settings",
-            font=ctk.CTkFont(size=18, weight="bold"),
+            title_row,
+            text="",
+            image=icons.get_icon("settings", 20, "default"),
+        ).pack(side="left", padx=(0, 8))
+        ctk.CTkLabel(
+            title_row,
+            text="Studio Settings",
+            font=theme.font(theme.FONT_TITLE, "bold"),
             text_color=theme.TEXT,
-        ).pack(anchor="w")
+        ).pack(side="left")
         ctk.CTkLabel(
             title_col,
             text="Configure CPU voice pipeline, agent models, and studio actions.",
-            font=ctk.CTkFont(size=12),
+            font=theme.font(theme.FONT_CAPTION),
             text_color=theme.TEXT_DIM,
         ).pack(anchor="w", pady=(2, 0))
 
         self._close_btn = ctk.CTkButton(
             header,
             text="Close",
-            width=76,
-            height=30,
+            width=80,
+            height=32,
             corner_radius=8,
             fg_color=theme.SURFACE,
             hover_color=theme.SURFACE_HOVER,
             text_color=theme.TEXT,
-            font=ctk.CTkFont(size=12, weight="bold"),
+            font=theme.font(theme.FONT_CAPTION, "bold"),
             command=self._close,
         )
         self._close_btn.grid(row=0, column=1, sticky="e")
@@ -176,7 +194,7 @@ class BrainstormSettingsDialog(ctk.CTkToplevel):
         ctk.CTkLabel(
             card,
             text=title,
-            font=ctk.CTkFont(size=13, weight="bold"),
+            font=theme.font(theme.FONT_BODY_LG, "bold"),
             text_color=theme.TEXT,
         ).grid(row=0, column=0, columnspan=3, sticky="w", padx=14, pady=(10, 6))
         return card
@@ -192,22 +210,27 @@ class BrainstormSettingsDialog(ctk.CTkToplevel):
         default: bool,
         tooltip: str,
         progress_color: str | tuple[str, str] = theme.GREEN,
+        help_icon_text: str | None = None,
     ) -> ctk.CTkSwitch:
         var = ctk.BooleanVar(value=bool(self._state.get(state_key, default)))
         self._vars[state_key] = var
 
         text_box = ctk.CTkFrame(card, fg_color="transparent")
         text_box.grid(row=row, column=0, columnspan=2, sticky="ew", padx=(14, 10), pady=6)
+        lbl_row = ctk.CTkFrame(text_box, fg_color="transparent")
+        lbl_row.pack(anchor="w")
         ctk.CTkLabel(
-            text_box,
+            lbl_row,
             text=label,
-            font=ctk.CTkFont(size=12, weight="bold"),
+            font=theme.font(theme.FONT_BODY, "bold"),
             text_color=theme.TEXT,
-        ).pack(anchor="w")
+        ).pack(side="left")
+        if help_icon_text:
+            create_help_icon(lbl_row, help_icon_text).pack(side="left", padx=(6, 0))
         ctk.CTkLabel(
             text_box,
             text=description,
-            font=ctk.CTkFont(size=11),
+            font=theme.font(theme.FONT_CAPTION),
             text_color=theme.TEXT_DIM,
         ).pack(anchor="w")
 
@@ -246,7 +269,7 @@ class BrainstormSettingsDialog(ctk.CTkToplevel):
         ctk.CTkLabel(
             card,
             text=label,
-            font=ctk.CTkFont(size=12, weight="bold"),
+            font=theme.font(theme.FONT_BODY, "bold"),
             text_color=theme.TEXT,
         ).grid(row=row, column=0, sticky="w", padx=(14, 10), pady=6)
 
@@ -258,7 +281,7 @@ class BrainstormSettingsDialog(ctk.CTkToplevel):
             status_lbl = ctk.CTkLabel(
                 right,
                 text=status_text,
-                font=ctk.CTkFont(size=11),
+                font=theme.font(theme.FONT_MICRO),
                 text_color=self._status_color(status_text),
             )
             status_lbl.pack(side="left", padx=(0, 8))
@@ -268,14 +291,14 @@ class BrainstormSettingsDialog(ctk.CTkToplevel):
             right,
             variable=var,
             values=opts,
-            width=210,
-            height=28,
+            width=216,
+            height=30,
             corner_radius=6,
             fg_color=theme.CARD_BG,
             button_color=theme.SURFACE_HOVER,
             button_hover_color=theme.BLUE,
             text_color=theme.TEXT,
-            font=ctk.CTkFont(size=11),
+            font=theme.font(theme.FONT_CAPTION),
             command=lambda val, k=callback_key, sk=status_key: self._on_option_selected(k, val, sk),
         )
         menu.pack(side="right")
@@ -364,7 +387,133 @@ class BrainstormSettingsDialog(ctk.CTkToplevel):
             progress_color=theme.GREEN,
         )
 
-        # 2. Devices & TTS
+        # 2. Expressive Voice & TTS Engine
+        expr_card = self._make_section_card(scroll, "Expressive Voice & TTS Engine")
+        engine_raw = str(self._state.get("tts_engine") or "kokoro").strip().lower()
+        engine_display = "Pocket TTS (Expressive)" if engine_raw == "pocket" else "Kokoro (Fast)"
+        engine_var = ctk.StringVar(value=engine_display)
+        self._vars["tts_engine"] = engine_var
+
+        ctk.CTkLabel(
+            expr_card,
+            text="TTS Engine",
+            font=theme.font(theme.FONT_BODY, "bold"),
+            text_color=theme.TEXT,
+        ).grid(row=1, column=0, sticky="w", padx=(14, 10), pady=6)
+
+        engine_menu = ctk.CTkOptionMenu(
+            expr_card,
+            variable=engine_var,
+            values=["Kokoro (Fast)", "Pocket TTS (Expressive)"],
+            width=216,
+            height=30,
+            corner_radius=6,
+            fg_color=theme.CARD_BG,
+            button_color=theme.SURFACE_HOVER,
+            button_hover_color=theme.BLUE,
+            text_color=theme.TEXT,
+            font=theme.font(theme.FONT_CAPTION),
+            command=self._on_tts_engine_selected,
+        )
+        engine_menu.grid(row=1, column=1, columnspan=2, sticky="e", padx=14, pady=6)
+        self._widgets["tts_engine"] = engine_menu
+        ToolTip(
+            engine_menu,
+            "Text-to-Speech CPU Engine\n\n"
+            "• Kokoro (Fast): Ultra-fast ONNX CPU TTS with voice presets and blended voices.\n"
+            "• Pocket TTS (Expressive): Kyutai CPU ONNX TTS with natural expressive delivery & 5s WAV cloning.",
+        )
+
+        prosody_tip = (
+            "Expressive Prosody\n\n"
+            "Modulates pacing, clause/sentence pauses, and cadence from ellipses (…), "
+            "em-dashes (—), exclamation/question inflection, and optional [tone:...] cues "
+            "(tags are stripped automatically before display and speech)."
+        )
+        self._add_switch_row(
+            expr_card,
+            row=2,
+            label="Expressive Prosody",
+            description="Modulate cadence, pauses, and tone cues from conversational punctuation.",
+            state_key="expressive_voice",
+            callback_key="on_expressive_voice_change",
+            default=True,
+            tooltip=prosody_tip,
+            progress_color=theme.BLUE,
+            help_icon_text=prosody_tip,
+        )
+
+        self._add_option_row(
+            expr_card,
+            row=3,
+            label="Pocket Voice",
+            state_key="pocket_voice",
+            values_key="pocket_voice_values",
+            callback_key="on_pocket_voice_change",
+            default_values=["alba", "cosette", "javert", "male1", "custom"],
+            tooltip="Kyutai Pocket TTS built-in voices, or 'custom' to clone from a 5-second WAV sample.",
+        )
+
+        ctk.CTkLabel(
+            expr_card,
+            text="Clone Voice WAV",
+            font=theme.font(theme.FONT_BODY, "bold"),
+            text_color=theme.TEXT,
+        ).grid(row=4, column=0, sticky="w", padx=(14, 10), pady=6)
+
+        clone_wrap = ctk.CTkFrame(expr_card, fg_color="transparent")
+        clone_wrap.grid(row=4, column=1, columnspan=2, sticky="e", padx=14, pady=6)
+
+        init_wav = str(self._state.get("pocket_clone_wav") or "").strip()
+        self._vars["pocket_clone_wav"] = ctk.StringVar(value=init_wav)
+        clone_lbl = ctk.CTkLabel(
+            clone_wrap,
+            text=truncate_path_smart(init_wav, 24) if init_wav else "None (preset voice)",
+            font=theme.font(theme.FONT_CAPTION),
+            text_color=theme.TEXT if init_wav else theme.TEXT_DIM,
+            anchor="e",
+        )
+        clone_lbl.pack(side="left", padx=(0, 8))
+        self._widgets["pocket_clone_wav_lbl"] = clone_lbl
+        ToolTip(clone_lbl, init_wav or "Optional 5-second mono/stereo WAV sample for Pocket TTS voice cloning.")
+
+        browse_btn = ctk.CTkButton(
+            clone_wrap,
+            text="Browse",
+            image=icons.get_icon("folder_open", 14, "default"),
+            compound="left",
+            width=84,
+            height=30,
+            corner_radius=6,
+            fg_color=theme.CARD_BG,
+            hover_color=theme.SURFACE_HOVER,
+            border_color=theme.BORDER,
+            border_width=1,
+            text_color=theme.TEXT,
+            font=theme.font(theme.FONT_CAPTION),
+            command=self._browse_pocket_clone_wav,
+        )
+        browse_btn.pack(side="left", padx=(0, 4))
+        self._widgets["pocket_clone_wav_browse"] = browse_btn
+
+        clear_btn = ctk.CTkButton(
+            clone_wrap,
+            text="",
+            image=icons.get_icon("close", 14, "dim"),
+            width=30,
+            height=30,
+            corner_radius=6,
+            fg_color=theme.CARD_BG,
+            hover_color=theme.SURFACE_HOVER,
+            border_color=theme.BORDER,
+            border_width=1,
+            command=self._clear_pocket_clone_wav,
+        )
+        clear_btn.pack(side="left")
+        self._widgets["pocket_clone_wav_clear"] = clear_btn
+        ToolTip(clear_btn, "Clear custom clone WAV and use preset Pocket voice.")
+
+        # 3. Devices & TTS
         dev_card = self._make_section_card(scroll, "Devices & TTS Voice")
         self._add_option_row(
             dev_card,
@@ -384,7 +533,7 @@ class BrainstormSettingsDialog(ctk.CTkToplevel):
             values_key="spk_values",
             callback_key="on_spk",
             default_values=["System Default"],
-            tooltip="Speaker Output Device for Kokoro TTS playback.",
+            tooltip="Speaker Output Device for TTS playback.",
         )
         self._add_option_row(
             dev_card,
@@ -393,8 +542,20 @@ class BrainstormSettingsDialog(ctk.CTkToplevel):
             state_key="voice",
             values_key="voice_values",
             callback_key="on_voice",
-            default_values=["af_heart", "af_bella", "am_adam", "bf_emma", "bm_george"],
-            tooltip="Kokoro CPU TTS voice preset (af_/am_ US English, bf_/bm_ UK English).",
+            default_values=[
+                "af_heart",
+                "af_bella",
+                "af_sarah",
+                "af_nicole",
+                "am_adam",
+                "am_michael",
+                "bf_emma",
+                "bm_george",
+                "af_heart+af_bella",
+                "af_bella+af_sarah",
+                "am_michael+bm_george",
+            ],
+            tooltip="Kokoro CPU TTS voice preset or expressive blend (af_/am_ US English, bf_/bm_ UK English).",
         )
         self._add_option_row(
             dev_card,
@@ -407,7 +568,7 @@ class BrainstormSettingsDialog(ctk.CTkToplevel):
             tooltip="Playback speed multiplier for Kokoro TTS.",
         )
 
-        # 3. STT, VAD & Hotkeys
+        # 4. STT, VAD & Hotkeys
         rec_card = self._make_section_card(scroll, "Speech Recognition, VAD & Hotkeys")
         self._add_option_row(
             rec_card,
@@ -436,7 +597,7 @@ class BrainstormSettingsDialog(ctk.CTkToplevel):
         ctk.CTkLabel(
             rec_card,
             text="VAD Sensitivity",
-            font=ctk.CTkFont(size=12, weight="bold"),
+            font=theme.font(theme.FONT_BODY, "bold"),
             text_color=theme.TEXT,
         ).grid(row=3, column=0, sticky="w", padx=(14, 10), pady=6)
 
@@ -446,9 +607,9 @@ class BrainstormSettingsDialog(ctk.CTkToplevel):
         self._vad_lbl = ctk.CTkLabel(
             vad_wrap,
             text=f"VAD {vad_prob:.2f}",
-            font=ctk.CTkFont(size=11, weight="bold"),
+            font=theme.font(theme.FONT_CAPTION, "bold"),
             text_color=theme.TEXT_DIM,
-            width=68,
+            width=76,
             anchor="e",
         )
         self._vad_lbl.pack(side="right", padx=(8, 0))
@@ -496,6 +657,38 @@ class BrainstormSettingsDialog(ctk.CTkToplevel):
             tooltip="Global microphone mute toggle hotkey.",
             status_key="mute_hotkey_status",
         )
+
+    def _on_tts_engine_selected(self, value: str) -> None:
+        low = str(value or "").strip().lower()
+        engine = "pocket" if "pocket" in low else "kokoro"
+        expected_disp = "Pocket TTS (Expressive)" if engine == "pocket" else "Kokoro (Fast)"
+        var = self._vars.get("tts_engine")
+        if var is not None and var.get() != expected_disp:
+            var.set(expected_disp)
+        self._invoke("on_tts_engine_change", engine)
+
+    def _browse_pocket_clone_wav(self) -> None:
+        chosen = filedialog.askopenfilename(
+            parent=self,
+            title="Select Reference Voice WAV (~5 seconds)",
+            filetypes=[("WAV audio", "*.wav"), ("All files", "*.*")],
+        )
+        if not chosen:
+            return
+        self._vars["pocket_clone_wav"].set(chosen)
+        lbl = self._widgets.get("pocket_clone_wav_lbl")
+        if lbl is not None and lbl.winfo_exists():
+            lbl.configure(text=truncate_path_smart(chosen, 24), text_color=theme.TEXT)
+            ToolTip(lbl, chosen)
+        self._invoke("on_pocket_clone_wav_change", chosen)
+
+    def _clear_pocket_clone_wav(self) -> None:
+        self._vars["pocket_clone_wav"].set("")
+        lbl = self._widgets.get("pocket_clone_wav_lbl")
+        if lbl is not None and lbl.winfo_exists():
+            lbl.configure(text="None (preset voice)", text_color=theme.TEXT_DIM)
+            ToolTip(lbl, "Optional 5-second mono/stereo WAV sample for Pocket TTS voice cloning.")
+        self._invoke("on_pocket_clone_wav_change", "")
 
     def _on_vad_changed(self, value: float) -> None:
         val = round(max(0.20, min(0.85, float(value))), 2)
@@ -591,7 +784,7 @@ class BrainstormSettingsDialog(ctk.CTkToplevel):
         ctk.CTkLabel(
             search_card,
             text="API Key (optional)",
-            font=ctk.CTkFont(size=12, weight="bold"),
+            font=theme.font(theme.FONT_BODY, "bold"),
             text_color=theme.TEXT,
         ).grid(row=2, column=0, sticky="w", padx=(14, 10), pady=6)
 
@@ -601,7 +794,7 @@ class BrainstormSettingsDialog(ctk.CTkToplevel):
         status_lbl = ctk.CTkLabel(
             key_wrap,
             text="",
-            font=ctk.CTkFont(size=11, weight="bold"),
+            font=theme.font(theme.FONT_MICRO, "bold"),
             text_color=theme.GREEN,
         )
         status_lbl.pack(side="left", padx=(0, 8))
@@ -614,12 +807,12 @@ class BrainstormSettingsDialog(ctk.CTkToplevel):
             textvariable=key_var,
             show="•",
             width=185,
-            height=28,
+            height=30,
             corner_radius=6,
             fg_color=theme.CARD_BG,
             border_color=theme.BORDER,
             text_color=theme.TEXT,
-            font=ctk.CTkFont(size=11),
+            font=theme.font(theme.FONT_CAPTION),
         )
         key_entry.pack(side="left")
         key_entry.bind("<Return>", lambda _e: self._save_web_search_api_key(only_if_changed=False))
@@ -633,16 +826,16 @@ class BrainstormSettingsDialog(ctk.CTkToplevel):
 
         reveal_btn = ctk.CTkButton(
             key_wrap,
-            text="👁",
-            width=30,
-            height=28,
+            text="",
+            image=icons.get_icon("eye", 15, "default"),
+            width=32,
+            height=30,
             corner_radius=6,
             fg_color=theme.CARD_BG,
             hover_color=theme.SURFACE_HOVER,
             border_color=theme.BORDER,
             border_width=1,
             text_color=theme.TEXT,
-            font=ctk.CTkFont(size=12),
             command=self._toggle_web_search_key_visibility,
         )
         reveal_btn.pack(side="left", padx=(6, 0))
@@ -652,13 +845,13 @@ class BrainstormSettingsDialog(ctk.CTkToplevel):
         save_btn = ctk.CTkButton(
             key_wrap,
             text="Save",
-            width=58,
-            height=28,
+            width=62,
+            height=30,
             corner_radius=6,
-            fg_color=theme.BLUE,
-            hover_color=theme.BLUE_HOVER,
+            fg_color=theme.BLUE_BTN,
+            hover_color=theme.BLUE_BTN_HOVER,
             text_color="#ffffff",
-            font=ctk.CTkFont(size=11, weight="bold"),
+            font=theme.font(theme.FONT_CAPTION, "bold"),
             command=lambda: self._save_web_search_api_key(only_if_changed=False),
         )
         save_btn.pack(side="left", padx=(6, 0))
@@ -667,7 +860,7 @@ class BrainstormSettingsDialog(ctk.CTkToplevel):
         hint_lbl = ctk.CTkLabel(
             search_card,
             text=self._web_search_hint_for(str(self._vars["web_search_provider"].get() or "Auto (Free)")),
-            font=ctk.CTkFont(size=11),
+            font=theme.font(theme.FONT_CAPTION),
             text_color=theme.TEXT_DIM,
             wraplength=540,
             justify="left",
@@ -680,23 +873,26 @@ class BrainstormSettingsDialog(ctk.CTkToplevel):
         ext_card = self._make_section_card(scroll, "Persona, Integrations & Memory")
         launch_items = [
             (
-                "🎭 Skills & Personas...",
+                "Skills & Personas...",
                 "Choose a persona preset, toggle Markdown skills, and view project rules.",
                 "on_open_skills",
+                "star",
             ),
             (
-                "🔌 MCP Servers...",
+                "MCP Servers...",
                 "Inspect connected Model Context Protocol servers and toggle active tools.",
                 "on_open_mcp",
+                "mcp",
             ),
             (
-                "🧠 Project Memory...",
+                "Project Memory...",
                 "View or edit BRAINSTORM_MEMORY.md persisted for the active workspace.",
                 "on_open_memory",
+                "brainstorm",
             ),
         ]
-        for idx, (btn_text, desc, cb_key) in enumerate(launch_items, start=1):
-            self._add_action_row(ext_card, idx, btn_text, desc, cb_key)
+        for idx, (btn_text, desc, cb_key, icon_name) in enumerate(launch_items, start=1):
+            self._add_action_row(ext_card, idx, btn_text, desc, cb_key, icon_name=icon_name)
 
     _WEB_SEARCH_HINTS: dict[str, str] = {
         "Auto (Free)": "Zero-config free cascade: Bing (with anti-poison filter) → DuckDuckGo → Wikipedia.",
@@ -770,32 +966,36 @@ class BrainstormSettingsDialog(ctk.CTkToplevel):
         act_card = self._make_section_card(scroll, "Thread Actions & Export")
         action_items = [
             (
-                "📋 Generate Spec Doc",
+                "Generate Spec Doc",
                 "Distill this brainstorm thread into a structured Markdown spec file.",
                 "on_generate_spec",
                 False,
+                "file",
             ),
             (
-                "📋 Copy Notes",
+                "Copy Notes",
                 "Copy the current conversation as clean Markdown to your clipboard.",
                 "on_copy_notes",
                 False,
+                "copy",
             ),
             (
-                "💾 Export .md",
+                "Export .md",
                 "Save the active brainstorm conversation to a Markdown file on disk.",
                 "on_export_notes",
                 False,
+                "download",
             ),
             (
-                "🗑 Clear Thread",
+                "Clear Thread",
                 "Remove all messages from the active brainstorm thread.",
                 "on_clear_thread",
                 True,
+                "trash",
             ),
         ]
-        for idx, (btn_text, desc, cb_key, danger) in enumerate(action_items, start=1):
-            self._add_action_row(act_card, idx, btn_text, desc, cb_key, danger=danger)
+        for idx, (btn_text, desc, cb_key, danger, icon_name) in enumerate(action_items, start=1):
+            self._add_action_row(act_card, idx, btn_text, desc, cb_key, danger=danger, icon_name=icon_name)
 
         # 2. Local Voice Models
         weights_card = self._make_section_card(scroll, "Local Voice Weights")
@@ -809,26 +1009,28 @@ class BrainstormSettingsDialog(ctk.CTkToplevel):
             ctk.CTkLabel(
                 weights_card,
                 text=status_txt,
-                font=ctk.CTkFont(size=11),
+                font=theme.font(theme.FONT_CAPTION),
                 text_color=theme.TEXT_DIM,
-                wraplength=360,
+                wraplength=340,
                 justify="left",
                 anchor="w",
-            ).grid(row=1, column=0, columnspan=2, sticky="w", padx=14, pady=(2, 12))
+            ).grid(row=1, column=0, columnspan=2, sticky="w", padx=14, pady=(2, 10))
 
             dl_btn = ctk.CTkButton(
                 weights_card,
-                text="⬇ Download Voice Models (~340 MB)",
-                width=230,
-                height=32,
+                text="Download Voice Models (~340 MB)",
+                image=icons.get_icon("download", 15, "on_accent"),
+                compound="left",
+                width=246,
+                height=34,
                 corner_radius=8,
-                fg_color=theme.BLUE,
-                hover_color=theme.BLUE_HOVER,
+                fg_color=theme.BLUE_BTN,
+                hover_color=theme.BLUE_BTN_HOVER,
                 text_color="#ffffff",
-                font=ctk.CTkFont(size=12, weight="bold"),
+                font=theme.font(theme.FONT_CAPTION, "bold"),
                 command=lambda: self._invoke_action_and_close("on_download_models"),
             )
-            dl_btn.grid(row=1, column=2, sticky="e", padx=14, pady=(2, 12))
+            dl_btn.grid(row=1, column=2, sticky="e", padx=14, pady=(2, 10))
             self._widgets["on_download_models"] = dl_btn
             ToolTip(
                 dl_btn,
@@ -843,7 +1045,7 @@ class BrainstormSettingsDialog(ctk.CTkToplevel):
             badge = ctk.CTkLabel(
                 weights_card,
                 text=badge_text,
-                font=ctk.CTkFont(size=12, weight="bold"),
+                font=theme.font(theme.FONT_CAPTION, "bold"),
                 fg_color=theme.GREEN_PILL_BG,
                 text_color=theme.GREEN_PILL_FG,
                 corner_radius=8,
@@ -852,8 +1054,148 @@ class BrainstormSettingsDialog(ctk.CTkToplevel):
                 wraplength=540,
                 justify="left",
             )
-            badge.grid(row=1, column=0, columnspan=3, sticky="w", padx=14, pady=(2, 12))
+            badge.grid(row=1, column=0, columnspan=3, sticky="w", padx=14, pady=(2, 10))
             self._widgets["kokoro_ready_badge"] = badge
+
+        # Pocket TTS (~228 MB) weights row
+        pocket_ready = bool(self._state.get("pocket_ready", False))
+        if pocket_ready:
+            pocket_badge = ctk.CTkLabel(
+                weights_card,
+                text="✓ Pocket TTS ready (~228 MB · Kyutai expressive + 5s WAV cloning)",
+                font=theme.font(theme.FONT_CAPTION, "bold"),
+                fg_color=theme.GREEN_PILL_BG,
+                text_color=theme.GREEN_PILL_FG,
+                corner_radius=8,
+                padx=12,
+                pady=6,
+                wraplength=540,
+                justify="left",
+            )
+            pocket_badge.grid(row=2, column=0, columnspan=3, sticky="w", padx=14, pady=(0, 12))
+            self._widgets["pocket_ready_badge"] = pocket_badge
+        else:
+            pocket_status_txt = str(
+                self._state.get("pocket_status")
+                or "Pocket TTS (~228 MB) not downloaded yet — optional expressive CPU voice & 5s WAV cloning."
+            )
+            pocket_status_lbl = ctk.CTkLabel(
+                weights_card,
+                text=pocket_status_txt,
+                font=theme.font(theme.FONT_CAPTION),
+                text_color=theme.TEXT_DIM,
+                wraplength=340,
+                justify="left",
+                anchor="w",
+            )
+            pocket_status_lbl.grid(row=2, column=0, columnspan=2, sticky="w", padx=14, pady=(0, 8))
+            self._widgets["pocket_status_lbl"] = pocket_status_lbl
+
+            pocket_dl_btn = ctk.CTkButton(
+                weights_card,
+                text="Download Pocket TTS (~228 MB)",
+                image=icons.get_icon("download", 15, "on_accent"),
+                compound="left",
+                width=246,
+                height=34,
+                corner_radius=8,
+                fg_color=theme.BLUE_BTN,
+                hover_color=theme.BLUE_BTN_HOVER,
+                text_color="#ffffff",
+                font=theme.font(theme.FONT_CAPTION, "bold"),
+                command=self._handle_download_pocket,
+            )
+            pocket_dl_btn.grid(row=2, column=2, sticky="e", padx=14, pady=(0, 8))
+            self._widgets["on_download_pocket"] = pocket_dl_btn
+            ToolTip(
+                pocket_dl_btn,
+                "Downloads Kyutai Pocket TTS English ONNX (~228 MB) into ~/.ollama_gui/voice_models/.",
+            )
+
+            pocket_progress = ctk.CTkProgressBar(
+                weights_card,
+                height=8,
+                progress_color=theme.GREEN,
+            )
+            pocket_progress.set(0.0)
+            self._widgets["pocket_progress"] = pocket_progress
+
+    def _handle_download_pocket(self) -> None:
+        cb = self._callbacks.get("on_download_pocket")
+        if cb is None:
+            return
+        dl_btn = self._widgets.get("on_download_pocket")
+        status_lbl = self._widgets.get("pocket_status_lbl")
+        progress_bar = self._widgets.get("pocket_progress")
+
+        if dl_btn is not None and dl_btn.winfo_exists():
+            dl_btn.configure(state="disabled", text="Downloading...")
+        if progress_bar is not None and progress_bar.winfo_exists():
+            progress_bar.set(0.0)
+            progress_bar.grid(row=3, column=0, columnspan=3, sticky="ew", padx=14, pady=(0, 12))
+
+        def _on_progress(fname: str, done: int, total: int) -> None:
+            pct = (done / total) if total > 0 else 0.0
+            mb_done = done / (1024 * 1024)
+            mb_tot = total / (1024 * 1024)
+            msg = f"Downloading {fname}: {mb_done:.1f} / {mb_tot:.1f} MB" if total > 0 else f"Downloading {fname}: {mb_done:.1f} MB"
+
+            def _ui() -> None:
+                if self._closing or not self.winfo_exists():
+                    return
+                if status_lbl is not None and status_lbl.winfo_exists():
+                    status_lbl.configure(text=msg, text_color=theme.TEXT)
+                if progress_bar is not None and progress_bar.winfo_exists():
+                    progress_bar.set(pct)
+
+            try:
+                self.after(0, _ui)
+            except Exception:
+                pass
+
+        def _on_done(ok: bool, err: str = "") -> None:
+            def _ui() -> None:
+                if self._closing or not self.winfo_exists():
+                    return
+                if progress_bar is not None and progress_bar.winfo_exists():
+                    progress_bar.grid_forget()
+                if ok:
+                    if status_lbl is not None and status_lbl.winfo_exists():
+                        status_lbl.configure(
+                            text="✓ Pocket TTS ready (~228 MB)",
+                            text_color=theme.GREEN,
+                        )
+                    if dl_btn is not None and dl_btn.winfo_exists():
+                        dl_btn.configure(state="disabled", text="Downloaded")
+                else:
+                    if status_lbl is not None and status_lbl.winfo_exists():
+                        status_lbl.configure(
+                            text=f"Download failed: {err or 'unknown error'}",
+                            text_color=theme.RED,
+                        )
+                    if dl_btn is not None and dl_btn.winfo_exists():
+                        dl_btn.configure(state="normal", text="Retry Pocket TTS")
+
+            try:
+                self.after(0, _ui)
+            except Exception:
+                pass
+
+        try:
+            sig = inspect.signature(cb)
+            params = [
+                p for p in sig.parameters.values()
+                if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+            ]
+            has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+            if has_varkw or len(params) >= 2:
+                cb(_on_progress, _on_done)
+            elif len(params) == 1:
+                cb(_on_progress)
+            else:
+                cb()
+        except (TypeError, ValueError):
+            cb()
 
     def _add_action_row(
         self,
@@ -863,33 +1205,41 @@ class BrainstormSettingsDialog(ctk.CTkToplevel):
         description: str,
         callback_key: str,
         danger: bool = False,
+        icon_name: str | None = None,
     ) -> ctk.CTkButton:
         ctk.CTkLabel(
             card,
             text=description,
-            font=ctk.CTkFont(size=11),
+            font=theme.font(theme.FONT_CAPTION),
             text_color=theme.TEXT_DIM,
-            wraplength=360,
+            wraplength=350,
             justify="left",
             anchor="w",
         ).grid(row=row, column=0, columnspan=2, sticky="w", padx=(14, 10), pady=6)
 
-        fg = theme.RED if danger else theme.CARD_BG
-        hover = theme.RED_HOVER if danger else theme.SURFACE_HOVER
+        fg = theme.RED_BTN if danger else theme.CARD_BG
+        hover = theme.RED_BTN_HOVER if danger else theme.SURFACE_HOVER
         txt_col = "#ffffff" if danger else theme.TEXT
+        btn_img = (
+            icons.get_icon(icon_name, 15, "on_accent" if danger else "default")
+            if icon_name
+            else None
+        )
 
         btn = ctk.CTkButton(
             card,
             text=button_text,
-            width=190,
-            height=30,
+            image=btn_img,
+            compound="left",
+            width=200,
+            height=32,
             corner_radius=8,
             fg_color=fg,
             hover_color=hover,
-            border_color=theme.BORDER if not danger else theme.RED,
+            border_color=theme.BORDER if not danger else theme.RED_BTN,
             border_width=1 if not danger else 0,
             text_color=txt_col,
-            font=ctk.CTkFont(size=12, weight="bold"),
+            font=theme.font(theme.FONT_CAPTION, "bold"),
             command=lambda k=callback_key: self._invoke_action_and_close(k),
         )
         btn.grid(row=row, column=2, sticky="e", padx=14, pady=6)

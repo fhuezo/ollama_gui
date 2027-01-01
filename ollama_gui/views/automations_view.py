@@ -14,7 +14,7 @@ from ollama_gui.services.automation_runner import (
     AutomationRunRecord,
     AutomationRunner,
 )
-from ollama_gui.utils import theme
+from ollama_gui.utils import icons, theme
 from ollama_gui.utils.formatting import truncate
 from ollama_gui.utils.threading_utils import run_in_thread
 
@@ -75,8 +75,10 @@ class AutomationsView(ctk.CTkFrame):
 
         ctk.CTkLabel(
             title_col,
-            text="⏰ Automations",
-            font=ctk.CTkFont(size=24, weight="bold"),
+            text="  Automations",
+            image=icons.get_icon("automations", size=22, tone="blue"),
+            compound="left",
+            font=theme.font(theme.FONT_PAGE, "bold"),
             text_color=theme.TEXT,
             anchor="w",
         ).pack(anchor="w")
@@ -84,7 +86,7 @@ class AutomationsView(ctk.CTkFrame):
         ctk.CTkLabel(
             title_col,
             text="Schedule recurring local LLM tasks and read-only project audits.",
-            font=ctk.CTkFont(size=12),
+            font=theme.font(theme.FONT_CAPTION),
             text_color=theme.TEXT_DIM,
             anchor="w",
         ).pack(anchor="w", pady=(2, 0))
@@ -104,34 +106,39 @@ class AutomationsView(ctk.CTkFrame):
             button_color=theme.SURFACE,
             button_hover_color=theme.SURFACE_HOVER,
             text_color=theme.TEXT,
-            font=ctk.CTkFont(size=12),
+            font=theme.font(theme.FONT_CAPTION),
             command=self._on_template_selected,
         )
         self._template_menu.pack(side="left", padx=(0, 8))
 
         self._toggle_form_btn = ctk.CTkButton(
             toolbar,
-            text="+ New Automation",
-            width=136,
+            text="New Automation",
+            image=icons.get_icon("plus", size=15, tone="on_accent"),
+            compound="left",
+            width=146,
             height=32,
             corner_radius=8,
-            fg_color=theme.BLUE,
-            hover_color=theme.BLUE_HOVER,
-            font=ctk.CTkFont(size=12, weight="bold"),
+            fg_color=theme.BLUE_BTN,
+            hover_color=theme.BLUE_BTN_HOVER,
+            text_color="#ffffff",
+            font=theme.font(theme.FONT_CAPTION, "bold"),
             command=self._toggle_add_form,
         )
         self._toggle_form_btn.pack(side="left", padx=(0, 8))
 
         ctk.CTkButton(
             toolbar,
-            text="↻ Refresh",
-            width=88,
+            text="Refresh",
+            image=icons.get_icon("refresh", size=15, tone="default"),
+            compound="left",
+            width=96,
             height=32,
             corner_radius=8,
             fg_color=theme.SURFACE,
             hover_color=theme.SURFACE_HOVER,
             text_color=theme.TEXT,
-            font=ctk.CTkFont(size=12),
+            font=theme.font(theme.FONT_CAPTION),
             command=self.refresh,
         ).pack(side="left")
 
@@ -153,7 +160,7 @@ class AutomationsView(ctk.CTkFrame):
         self._feedback_lbl = ctk.CTkLabel(
             status_row,
             text="Ready.",
-            font=ctk.CTkFont(size=11),
+            font=theme.font(theme.FONT_CAPTION),
             text_color=theme.TEXT_DIM,
             anchor="w",
         )
@@ -162,7 +169,7 @@ class AutomationsView(ctk.CTkFrame):
         ctk.CTkLabel(
             status_row,
             text=f"Store: {self._runner.store_path}",
-            font=ctk.CTkFont(size=10),
+            font=theme.font(theme.FONT_MICRO),
             text_color=theme.TEXT_DIM,
             anchor="e",
         ).grid(row=0, column=1, sticky="e")
@@ -183,7 +190,7 @@ class AutomationsView(ctk.CTkFrame):
         ctk.CTkLabel(
             self._form_frame,
             text="Name",
-            font=ctk.CTkFont(size=11),
+            font=theme.font(theme.FONT_CAPTION),
             text_color=theme.TEXT_DIM,
         ).grid(row=0, column=0, padx=(14, 6), pady=(12, 6), sticky="w")
         self._name_entry = ctk.CTkEntry(
@@ -193,14 +200,14 @@ class AutomationsView(ctk.CTkFrame):
             fg_color=theme.INPUT_BG,
             border_color=theme.BORDER,
             text_color=theme.TEXT,
-            font=ctk.CTkFont(size=11),
+            font=theme.font(theme.FONT_CAPTION),
         )
         self._name_entry.grid(row=0, column=1, padx=(0, 12), pady=(12, 6), sticky="ew")
 
         ctk.CTkLabel(
             self._form_frame,
             text="Model",
-            font=ctk.CTkFont(size=11),
+            font=theme.font(theme.FONT_CAPTION),
             text_color=theme.TEXT_DIM,
         ).grid(row=0, column=2, padx=(4, 6), pady=(12, 6), sticky="w")
         self._model_combo = ctk.CTkComboBox(
@@ -212,7 +219,7 @@ class AutomationsView(ctk.CTkFrame):
             button_color=theme.SURFACE,
             button_hover_color=theme.SURFACE_HOVER,
             text_color=theme.TEXT,
-            font=ctk.CTkFont(size=11),
+            font=theme.font(theme.FONT_CAPTION),
         )
         self._model_combo.set("")
         self._model_combo.grid(row=0, column=3, padx=(0, 14), pady=(12, 6), sticky="ew")
@@ -221,7 +228,7 @@ class AutomationsView(ctk.CTkFrame):
         ctk.CTkLabel(
             self._form_frame,
             text="Project",
-            font=ctk.CTkFont(size=11),
+            font=theme.font(theme.FONT_CAPTION),
             text_color=theme.TEXT_DIM,
         ).grid(row=1, column=0, padx=(14, 6), pady=6, sticky="w")
 
@@ -236,7 +243,7 @@ class AutomationsView(ctk.CTkFrame):
             fg_color=theme.INPUT_BG,
             border_color=theme.BORDER,
             text_color=theme.TEXT,
-            font=ctk.CTkFont(size=11),
+            font=theme.font(theme.FONT_CAPTION),
         )
         self._project_entry.grid(row=0, column=0, sticky="ew", padx=(0, 6))
 
@@ -249,14 +256,14 @@ class AutomationsView(ctk.CTkFrame):
             fg_color=theme.SURFACE,
             hover_color=theme.SURFACE_HOVER,
             text_color=theme.TEXT,
-            font=ctk.CTkFont(size=11),
+            font=theme.font(theme.FONT_CAPTION),
             command=self._browse_project_dir,
         ).grid(row=0, column=1)
 
         ctk.CTkLabel(
             self._form_frame,
             text="Schedule",
-            font=ctk.CTkFont(size=11),
+            font=theme.font(theme.FONT_CAPTION),
             text_color=theme.TEXT_DIM,
         ).grid(row=1, column=2, padx=(4, 6), pady=6, sticky="w")
 
@@ -274,14 +281,14 @@ class AutomationsView(ctk.CTkFrame):
             fg_color=theme.SURFACE,
             button_color=theme.SURFACE_HOVER,
             text_color=theme.TEXT,
-            font=ctk.CTkFont(size=11),
+            font=theme.font(theme.FONT_CAPTION),
             command=self._on_schedule_type_changed,
         ).grid(row=0, column=0, padx=(0, 8))
 
         self._sched_value_lbl = ctk.CTkLabel(
             sched_row,
             text="Time (HH:MM)",
-            font=ctk.CTkFont(size=11),
+            font=theme.font(theme.FONT_CAPTION),
             text_color=theme.TEXT_DIM,
         )
         self._sched_value_lbl.grid(row=0, column=1, padx=(0, 6))
@@ -293,7 +300,7 @@ class AutomationsView(ctk.CTkFrame):
             fg_color=theme.INPUT_BG,
             border_color=theme.BORDER,
             text_color=theme.TEXT,
-            font=ctk.CTkFont(size=11),
+            font=theme.font(theme.FONT_CAPTION),
         )
         self._sched_value_entry.insert(0, "02:00")
         self._sched_value_entry.grid(row=0, column=2, sticky="w")
@@ -302,7 +309,7 @@ class AutomationsView(ctk.CTkFrame):
         ctk.CTkLabel(
             self._form_frame,
             text="Prompt",
-            font=ctk.CTkFont(size=11),
+            font=theme.font(theme.FONT_CAPTION),
             text_color=theme.TEXT_DIM,
         ).grid(row=2, column=0, padx=(14, 6), pady=6, sticky="nw")
 
@@ -313,7 +320,7 @@ class AutomationsView(ctk.CTkFrame):
             border_color=theme.BORDER,
             border_width=1,
             text_color=theme.TEXT,
-            font=ctk.CTkFont(size=11),
+            font=theme.font(theme.FONT_CAPTION),
         )
         self._prompt_box.grid(
             row=2, column=1, columnspan=3, padx=(0, 14), pady=6, sticky="ew"
@@ -331,18 +338,21 @@ class AutomationsView(ctk.CTkFrame):
             variable=self._use_tools_var,
             progress_color=theme.GREEN,
             text_color=theme.TEXT,
-            font=ctk.CTkFont(size=11),
+            font=theme.font(theme.FONT_CAPTION),
         ).grid(row=0, column=0, sticky="w")
 
         ctk.CTkButton(
             footer,
             text="Save Automation",
-            width=130,
+            image=icons.get_icon("check", size=15, tone="on_accent"),
+            compound="left",
+            width=146,
             height=30,
             corner_radius=8,
-            fg_color=theme.GREEN,
-            hover_color=theme.GREEN_HOVER,
-            font=ctk.CTkFont(size=11, weight="bold"),
+            fg_color=theme.GREEN_BTN,
+            hover_color=theme.GREEN_BTN_HOVER,
+            text_color="#ffffff",
+            font=theme.font(theme.FONT_CAPTION, "bold"),
             command=self._save_new_job,
         ).grid(row=0, column=1, sticky="e")
 
@@ -354,11 +364,17 @@ class AutomationsView(ctk.CTkFrame):
         self._form_visible = (not self._form_visible) if force is None else force
         if self._form_visible:
             self._form_frame.grid(row=1, column=0, sticky="ew", padx=28, pady=(0, 10))
-            self._toggle_form_btn.configure(text="Close Form")
+            self._toggle_form_btn.configure(
+                text="Close Form",
+                image=icons.get_icon("close", size=15, tone="on_accent"),
+            )
             self._refresh_model_choices()
         else:
             self._form_frame.grid_forget()
-            self._toggle_form_btn.configure(text="+ New Automation")
+            self._toggle_form_btn.configure(
+                text="New Automation",
+                image=icons.get_icon("plus", size=15, tone="on_accent"),
+            )
 
     def _set_feedback(self, text: str, color: str | tuple[str, str] | None = None) -> None:
         if not self.winfo_exists():
@@ -528,9 +544,9 @@ class AutomationsView(ctk.CTkFrame):
                 empty,
                 text=(
                     "No automations configured yet.\n"
-                    "Use '+ New Automation' or 'Templates...' above to schedule a task."
+                    "Use 'New Automation' or 'Templates...' above to schedule a task."
                 ),
-                font=ctk.CTkFont(size=13),
+                font=theme.font(theme.FONT_BODY),
                 text_color=theme.TEXT_DIM,
                 justify="center",
             ).pack(pady=42, padx=24)
@@ -565,14 +581,14 @@ class AutomationsView(ctk.CTkFrame):
         ctk.CTkLabel(
             title_row,
             text=job.name,
-            font=ctk.CTkFont(size=14, weight="bold"),
+            font=theme.font(theme.FONT_BODY_LG, "bold"),
             text_color=theme.TEXT,
         ).pack(side="left")
 
         ctk.CTkLabel(
             title_row,
             text=truncate(job.model or "(no model)", 36),
-            font=ctk.CTkFont(size=10, weight="bold"),
+            font=theme.font(theme.FONT_MICRO, "bold"),
             text_color=theme.BLUE,
             fg_color=theme.SURFACE,
             corner_radius=4,
@@ -603,7 +619,7 @@ class AutomationsView(ctk.CTkFrame):
         ctk.CTkLabel(
             title_row,
             text=pill_text,
-            font=ctk.CTkFont(size=10, weight="bold"),
+            font=theme.font(theme.FONT_MICRO, "bold"),
             text_color=pill_fg,
             fg_color=theme.SURFACE,
             corner_radius=10,
@@ -625,7 +641,7 @@ class AutomationsView(ctk.CTkFrame):
         ctk.CTkLabel(
             info,
             text="  •  ".join(meta_parts),
-            font=ctk.CTkFont(size=11),
+            font=theme.font(theme.FONT_CAPTION),
             text_color=theme.TEXT_DIM,
             anchor="w",
         ).pack(fill="x", pady=(4, 0))
@@ -648,14 +664,16 @@ class AutomationsView(ctk.CTkFrame):
 
         ctk.CTkButton(
             ctrl,
-            text="Running..." if running else "▶ Run Now",
-            width=96,
+            text="Running..." if running else "Run Now",
+            image=None if running else icons.get_icon("play", size=15, tone="on_accent"),
+            compound="left",
+            width=102,
             height=28,
             corner_radius=7,
-            fg_color=theme.BLUE if not running else theme.SURFACE,
-            hover_color=theme.BLUE_HOVER,
+            fg_color=theme.BLUE_BTN if not running else theme.SURFACE,
+            hover_color=theme.BLUE_BTN_HOVER,
             text_color="#ffffff" if not running else theme.TEXT_DIM,
-            font=ctk.CTkFont(size=11, weight="bold"),
+            font=theme.font(theme.FONT_CAPTION, "bold"),
             state="disabled" if running else "normal",
             command=lambda jid=job.id: self._on_run_now(jid),
         ).pack(side="left", padx=(0, 6))
@@ -663,27 +681,31 @@ class AutomationsView(ctk.CTkFrame):
         output_open = job.id in self._expanded_outputs
         ctk.CTkButton(
             ctrl,
-            text="Hide Output" if output_open else "📄 Output",
-            width=94,
+            text="Hide Output" if output_open else "Output",
+            image=icons.get_icon("file", size=15, tone="default"),
+            compound="left",
+            width=102,
             height=28,
             corner_radius=7,
             fg_color=theme.SURFACE,
             hover_color=theme.SURFACE_HOVER,
             text_color=theme.TEXT,
-            font=ctk.CTkFont(size=11),
+            font=theme.font(theme.FONT_CAPTION),
             command=lambda jid=job.id: self._toggle_output(jid),
         ).pack(side="left", padx=(0, 6))
 
         ctk.CTkButton(
             ctrl,
-            text="🗑 Delete",
-            width=78,
+            text="Delete",
+            image=icons.get_icon("trash", size=15, tone="red"),
+            compound="left",
+            width=86,
             height=28,
             corner_radius=7,
             fg_color=theme.SURFACE,
-            hover_color=theme.RED_HOVER,
+            hover_color=theme.RED_BTN_HOVER,
             text_color=theme.RED,
-            font=ctk.CTkFont(size=11),
+            font=theme.font(theme.FONT_CAPTION),
             command=lambda jid=job.id: self._on_delete_job(jid),
         ).pack(side="left")
 
@@ -704,7 +726,7 @@ class AutomationsView(ctk.CTkFrame):
         ctk.CTkLabel(
             drawer,
             text="Latest Output",
-            font=ctk.CTkFont(size=11, weight="bold"),
+            font=theme.font(theme.FONT_CAPTION, "bold"),
             text_color=theme.TEXT,
             anchor="w",
         ).grid(row=0, column=0, sticky="w", padx=10, pady=(8, 4))
@@ -716,7 +738,7 @@ class AutomationsView(ctk.CTkFrame):
             border_color=theme.BORDER,
             border_width=1,
             text_color=theme.TEXT,
-            font=ctk.CTkFont(family="Consolas", size=11),
+            font=theme.font(theme.FONT_CAPTION, mono=True),
         )
         out_box.grid(row=1, column=0, sticky="ew", padx=10, pady=(0, 8))
         out_box.insert("1.0", job.last_output or "(No output recorded yet.)")
@@ -727,7 +749,7 @@ class AutomationsView(ctk.CTkFrame):
             ctk.CTkLabel(
                 drawer,
                 text="Recent Runs",
-                font=ctk.CTkFont(size=11, weight="bold"),
+                font=theme.font(theme.FONT_CAPTION, "bold"),
                 text_color=theme.TEXT_DIM,
                 anchor="w",
             ).grid(row=2, column=0, sticky="w", padx=10, pady=(2, 4))
@@ -736,7 +758,7 @@ class AutomationsView(ctk.CTkFrame):
                 ctk.CTkLabel(
                     drawer,
                     text=line,
-                    font=ctk.CTkFont(size=10),
+                    font=theme.font(theme.FONT_MICRO),
                     text_color=theme.TEXT_DIM,
                     anchor="w",
                 ).grid(row=3 + i, column=0, sticky="w", padx=12, pady=(0, 4))

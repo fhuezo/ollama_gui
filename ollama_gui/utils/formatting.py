@@ -77,6 +77,71 @@ def truncate(text: str, max_len: int = 80) -> str:
     return text[: max_len - 1] + "…"
 
 
+def truncate_path_smart(path: str, max_chars: int) -> str:
+    """Normalize separators and truncate *path* while preserving the filename whenever possible."""
+    if max_chars <= 0:
+        return ""
+    if not path:
+        return ""
+
+    norm = path.replace("\\", "/")
+    if len(norm) <= max_chars:
+        return norm
+
+    if "/" not in norm:
+        filename = norm
+        parent = ""
+    else:
+        parent, filename = norm.rsplit("/", 1)
+        if not filename:
+            filename = norm
+            parent = ""
+
+    if parent and len(filename) + 4 <= max_chars:
+        leading_slash = "/" if norm.startswith("/") else ""
+        dir_parts = [p for p in parent.split("/") if p]
+        if dir_parts:
+            first_seg = f"{leading_slash}{dir_parts[0]}"
+            tail_dirs = dir_parts[1:]
+            # Try keeping leading segment + "/…/" + trailing segments + filename
+            tail = filename
+            for seg in reversed(tail_dirs):
+                candidate_tail = f"{seg}/{tail}"
+                if len(first_seg) + 3 + len(candidate_tail) <= max_chars:
+                    tail = candidate_tail
+                else:
+                    break
+            candidate = f"{first_seg}/…/{tail}"
+            if len(candidate) <= max_chars:
+                return candidate
+
+            # Leading segment is too long; fall back to "…/" + trailing segments + filename
+            tail = filename
+            for seg in reversed(dir_parts):
+                candidate_tail = f"{seg}/{tail}"
+                if 2 + len(candidate_tail) <= max_chars:
+                    tail = candidate_tail
+                else:
+                    break
+            return f"…/{tail}"
+
+    if parent and len(filename) + 2 <= max_chars:
+        return f"…/{filename}"
+
+    if len(filename) <= max_chars:
+        return filename
+
+    if max_chars == 1:
+        return "…"
+
+    keep = max_chars - 1
+    head_len = max(1, keep // 2)
+    tail_len = keep - head_len
+    if tail_len > 0:
+        return f"{filename[:head_len]}…{filename[-tail_len:]}"
+    return f"{filename[:head_len]}…"
+
+
 def format_ctx_short(tokens: int | None) -> str:
     """Format a token count compactly (e.g. 8192 -> '8k', 6000 -> '5.9k')."""
     if not tokens or tokens <= 0:

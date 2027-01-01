@@ -679,12 +679,18 @@ class TestBrainstormProjectBrainIntegration(unittest.TestCase):
             root.update()
 
             self.assertIn("render_preview.png", view._project_files)
-            row_texts = []
+            found_render_row = False
             for child in view._nav_scroll.winfo_children():
+                has_render_cb = False
+                has_image_icon = False
                 for sub in child.winfo_children():
-                    if isinstance(sub, ctk.CTkCheckBox):
-                        row_texts.append(str(sub.cget("text")))
-            self.assertTrue(any("🖼" in t and "render_preview" in t for t in row_texts))
+                    if isinstance(sub, ctk.CTkCheckBox) and "render_preview" in str(sub.cget("text")):
+                        has_render_cb = True
+                    elif isinstance(sub, ctk.CTkLabel) and sub.cget("image") is not None:
+                        has_image_icon = True
+                if has_render_cb and has_image_icon:
+                    found_render_row = True
+            self.assertTrue(found_render_row)
 
             # 2. run_command creating a new PNG refreshes _project_files automatically
             new_render = project_dir / "blender_out.png"

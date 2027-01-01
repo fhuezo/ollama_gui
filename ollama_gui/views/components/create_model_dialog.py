@@ -9,7 +9,7 @@ import customtkinter as ctk
 
 from ollama_gui.models.data_models import LocalModel, ModelDetails
 from ollama_gui.services.model_manager import ModelManager, prepare_effort_overrides
-from ollama_gui.utils import config, theme
+from ollama_gui.utils import config, icons, theme
 from ollama_gui.utils.formatting import estimate_vram_bytes, format_bytes
 from ollama_gui.utils.threading_utils import run_in_thread
 from ollama_gui.views.components.progress_bar import ProgressBarWithLabel
@@ -53,7 +53,7 @@ class CreateModelDialog(ctk.CTkToplevel):
         self._tpl_visible = False
 
         self._build()
-        theme.center_window(self, master, 700, 700)
+        theme.center_window(self, master, 720, 720)
 
         if self._base_model:
             self._load_base_details(self._base_model, apply_overrides=True)
@@ -63,11 +63,13 @@ class CreateModelDialog(ctk.CTkToplevel):
         hdr = ctk.CTkFrame(self, fg_color="transparent")
         hdr.pack(fill="x", padx=20, pady=(16, 8))
 
-        title_text = "🧬 Edit Model Variant" if self._edit_existing else "🧬 Create Custom Model Variant"
+        title_text = "  Edit Model Variant" if self._edit_existing else "  Create Custom Model Variant"
         ctk.CTkLabel(
             hdr,
             text=title_text,
-            font=ctk.CTkFont(size=18, weight="bold"),
+            image=icons.get_icon("variant", size=18, tone="blue"),
+            compound="left",
+            font=theme.font(18, "bold"),
             text_color=theme.TEXT,
             anchor="w",
         ).pack(anchor="w")
@@ -75,7 +77,7 @@ class CreateModelDialog(ctk.CTkToplevel):
         ctk.CTkLabel(
             hdr,
             text="Derived variants reuse the base model's GGUF weight blobs (~0 GB extra disk space).",
-            font=ctk.CTkFont(size=11),
+            font=theme.font(theme.FONT_CAPTION),
             text_color=theme.BLUE,
             anchor="w",
         ).pack(anchor="w", pady=(2, 0))
@@ -103,7 +105,7 @@ class CreateModelDialog(ctk.CTkToplevel):
         self._status_lbl = ctk.CTkLabel(
             self,
             text="",
-            font=ctk.CTkFont(size=11),
+            font=theme.font(theme.FONT_CAPTION),
             text_color=theme.TEXT_DIM,
         )
         self._status_lbl.pack(pady=(0, 2))
@@ -120,35 +122,41 @@ class CreateModelDialog(ctk.CTkToplevel):
             fg_color=theme.SURFACE,
             hover_color=theme.SURFACE_HOVER,
             text_color=theme.TEXT,
+            font=theme.font(theme.FONT_CAPTION),
             command=self._cancel,
         )
         self._cancel_btn.pack(side="left")
 
         self._create_launch_btn = ctk.CTkButton(
             footer,
-            text="▶ Create & Launch",
-            width=145,
+            text="Create & Launch",
+            image=icons.get_icon("play", size=15, tone="default"),
+            compound="left",
+            width=155,
             height=36,
             corner_radius=8,
             fg_color=theme.SURFACE,
             border_color=theme.BLUE,
             border_width=1,
-            hover_color=theme.BLUE_HOVER,
+            hover_color=theme.SURFACE_HOVER,
             text_color=theme.TEXT,
-            font=ctk.CTkFont(size=12, weight="bold"),
+            font=theme.font(theme.FONT_CAPTION, "bold"),
             command=lambda: self._start_create(launch_after=True),
         )
         self._create_launch_btn.pack(side="right", padx=(8, 0))
 
         self._create_btn = ctk.CTkButton(
             footer,
-            text="🧬 Create Variant",
-            width=145,
+            text="Create Variant",
+            image=icons.get_icon("variant", size=15, tone="on_accent"),
+            compound="left",
+            width=155,
             height=36,
             corner_radius=8,
-            fg_color=theme.BLUE,
-            hover_color=theme.BLUE_HOVER,
-            font=ctk.CTkFont(size=12, weight="bold"),
+            fg_color=theme.BLUE_BTN,
+            hover_color=theme.BLUE_BTN_HOVER,
+            text_color="#ffffff",
+            font=theme.font(theme.FONT_CAPTION, "bold"),
             command=lambda: self._start_create(launch_after=False),
         )
         self._create_btn.pack(side="right")
@@ -168,7 +176,7 @@ class CreateModelDialog(ctk.CTkToplevel):
         ctk.CTkLabel(
             mode_row,
             text="Source:",
-            font=ctk.CTkFont(size=12, weight="bold"),
+            font=theme.font(theme.FONT_CAPTION, "bold"),
             text_color=theme.TEXT,
         ).pack(side="left", padx=(0, 10))
 
@@ -183,6 +191,7 @@ class CreateModelDialog(ctk.CTkToplevel):
             selected_hover_color=theme.BLUE_HOVER,
             unselected_color=theme.CARD_BG,
             unselected_hover_color=theme.SURFACE_HOVER,
+            font=theme.font(theme.FONT_CAPTION),
             height=28,
         )
         self._src_seg.pack(side="left")
@@ -195,7 +204,7 @@ class CreateModelDialog(ctk.CTkToplevel):
         ctk.CTkLabel(
             self._base_row,
             text="Base Model:",
-            font=ctk.CTkFont(size=11, weight="bold"),
+            font=theme.font(theme.FONT_CAPTION, "bold"),
             text_color=theme.TEXT_DIM,
             width=105,
             anchor="w",
@@ -212,6 +221,7 @@ class CreateModelDialog(ctk.CTkToplevel):
             button_color=theme.CARD_BG,
             button_hover_color=theme.BLUE,
             text_color=theme.TEXT,
+            font=theme.font(theme.FONT_CAPTION),
             command=lambda name: self._load_base_details(name, apply_overrides=False),
         )
         self._base_menu.grid(row=0, column=1, sticky="ew")
@@ -223,7 +233,7 @@ class CreateModelDialog(ctk.CTkToplevel):
         ctk.CTkLabel(
             self._gguf_row,
             text="GGUF File:",
-            font=ctk.CTkFont(size=11, weight="bold"),
+            font=theme.font(theme.FONT_CAPTION, "bold"),
             text_color=theme.TEXT_DIM,
             width=105,
             anchor="w",
@@ -238,6 +248,7 @@ class CreateModelDialog(ctk.CTkToplevel):
             fg_color=theme.INPUT_BG,
             border_color=theme.BORDER_STRONG,
             text_color=theme.TEXT,
+            font=theme.font(theme.FONT_CAPTION),
         ).grid(row=0, column=1, sticky="ew", padx=(0, 8))
 
         ctk.CTkButton(
@@ -248,6 +259,7 @@ class CreateModelDialog(ctk.CTkToplevel):
             fg_color=theme.CARD_BG,
             hover_color=theme.SURFACE_HOVER,
             text_color=theme.TEXT,
+            font=theme.font(theme.FONT_CAPTION),
             command=self._browse_gguf,
         ).grid(row=0, column=2)
 
@@ -260,7 +272,7 @@ class CreateModelDialog(ctk.CTkToplevel):
         ctk.CTkLabel(
             id_card,
             text="New Model Name:",
-            font=ctk.CTkFont(size=11, weight="bold"),
+            font=theme.font(theme.FONT_CAPTION, "bold"),
             text_color=theme.TEXT,
         ).grid(row=0, column=0, padx=(12, 8), pady=10, sticky="w")
 
@@ -278,12 +290,13 @@ class CreateModelDialog(ctk.CTkToplevel):
             fg_color=theme.INPUT_BG,
             border_color=theme.BORDER_STRONG,
             text_color=theme.TEXT,
+            font=theme.font(theme.FONT_CAPTION),
         ).grid(row=0, column=1, padx=(0, 12), pady=10, sticky="ew")
 
         ctk.CTkLabel(
             id_card,
             text="Nickname:",
-            font=ctk.CTkFont(size=11, weight="bold"),
+            font=theme.font(theme.FONT_CAPTION, "bold"),
             text_color=theme.TEXT,
         ).grid(row=0, column=2, padx=(0, 8), pady=10, sticky="w")
 
@@ -298,6 +311,7 @@ class CreateModelDialog(ctk.CTkToplevel):
             fg_color=theme.INPUT_BG,
             border_color=theme.BORDER_STRONG,
             text_color=theme.TEXT,
+            font=theme.font(theme.FONT_CAPTION),
         ).grid(row=0, column=3, padx=(0, 12), pady=10, sticky="ew")
 
         # 3. Default Reasoning / Thinking Effort
@@ -310,7 +324,7 @@ class CreateModelDialog(ctk.CTkToplevel):
         ctk.CTkLabel(
             eff_top,
             text="Default Reasoning / Thinking Effort:",
-            font=ctk.CTkFont(size=12, weight="bold"),
+            font=theme.font(theme.FONT_CAPTION, "bold"),
             text_color=theme.TEXT,
         ).pack(side="left")
         create_help_icon(eff_top, SETTING_TOOLTIPS["think"]).pack(side="left", padx=(4, 0))
@@ -318,7 +332,7 @@ class CreateModelDialog(ctk.CTkToplevel):
         self._effort_hint_lbl = ctk.CTkLabel(
             eff_top,
             text="",
-            font=ctk.CTkFont(size=10),
+            font=theme.font(theme.FONT_MICRO),
             text_color=theme.AMBER,
         )
         self._effort_hint_lbl.pack(side="right")
@@ -337,6 +351,7 @@ class CreateModelDialog(ctk.CTkToplevel):
             button_color=theme.CARD_BG,
             button_hover_color=theme.BLUE,
             text_color=theme.TEXT,
+            font=theme.font(theme.FONT_CAPTION),
         ).pack(side="left", padx=(0, 14))
 
         self._bake_effort_var = ctk.BooleanVar(value=True)
@@ -344,7 +359,7 @@ class CreateModelDialog(ctk.CTkToplevel):
             eff_ctrl,
             text="Bake effort into variant template/system prompt (for VSCode/IDE clients)",
             variable=self._bake_effort_var,
-            font=ctk.CTkFont(size=11),
+            font=theme.font(theme.FONT_CAPTION),
             text_color=theme.TEXT_DIM,
             fg_color=theme.BLUE,
             hover_color=theme.BLUE_HOVER,
@@ -363,13 +378,13 @@ class CreateModelDialog(ctk.CTkToplevel):
         ctk.CTkLabel(
             hdr_p,
             text="Modelfile Parameters (leave blank to inherit base default)",
-            font=ctk.CTkFont(size=12, weight="bold"),
+            font=theme.font(theme.FONT_CAPTION, "bold"),
             text_color=theme.TEXT,
         ).pack(side="left")
         self._vram_lbl = ctk.CTkLabel(
             hdr_p,
             text="",
-            font=ctk.CTkFont(size=10),
+            font=theme.font(theme.FONT_MICRO),
             text_color=theme.TEXT_DIM,
         )
         self._vram_lbl.pack(side="right")
@@ -396,6 +411,7 @@ class CreateModelDialog(ctk.CTkToplevel):
             border_color=theme.BORDER_STRONG,
             button_color=theme.CARD_BG,
             text_color=theme.TEXT,
+            font=theme.font(theme.FONT_CAPTION),
             command=lambda _: self._update_vram_hint(),
         ).grid(row=2, column=0, padx=(12, 6), pady=(0, 8), sticky="ew")
 
@@ -415,10 +431,10 @@ class CreateModelDialog(ctk.CTkToplevel):
         ctk.CTkLabel(
             stop_hdr,
             text="stop sequences (comma-separated):",
-            font=ctk.CTkFont(size=10, weight="bold"),
+            font=theme.font(theme.FONT_CAPTION, "bold"),
             text_color=theme.TEXT_DIM,
         ).pack(side="left")
-        create_help_icon(stop_hdr, SETTING_TOOLTIPS["stop"], font_size=10).pack(side="left", padx=(4, 0))
+        create_help_icon(stop_hdr, SETTING_TOOLTIPS["stop"], font_size=12).pack(side="left", padx=(4, 0))
         ctk.CTkEntry(
             param_card,
             textvariable=self._stop_var,
@@ -427,6 +443,7 @@ class CreateModelDialog(ctk.CTkToplevel):
             fg_color=theme.INPUT_BG,
             border_color=theme.BORDER_STRONG,
             text_color=theme.TEXT,
+            font=theme.font(theme.FONT_CAPTION),
         ).grid(row=6, column=0, columnspan=4, padx=12, pady=(0, 10), sticky="ew")
 
         # 5. System Prompt
@@ -438,7 +455,7 @@ class CreateModelDialog(ctk.CTkToplevel):
         ctk.CTkLabel(
             sys_title,
             text="System Prompt",
-            font=ctk.CTkFont(size=12, weight="bold"),
+            font=theme.font(theme.FONT_CAPTION, "bold"),
             text_color=theme.TEXT,
         ).pack(side="left")
         create_help_icon(sys_title, SETTING_TOOLTIPS["system"]).pack(side="left", padx=(4, 0))
@@ -450,7 +467,7 @@ class CreateModelDialog(ctk.CTkToplevel):
             border_color=theme.BORDER_STRONG,
             border_width=1,
             text_color=theme.TEXT,
-            font=ctk.CTkFont(size=12),
+            font=theme.font(theme.FONT_CAPTION),
             wrap="word",
         )
         self._system_box.pack(fill="x", padx=12, pady=(0, 10))
@@ -464,13 +481,15 @@ class CreateModelDialog(ctk.CTkToplevel):
 
         self._tpl_toggle_btn = ctk.CTkButton(
             tpl_hdr,
-            text="▶ Template Override (Advanced)",
-            width=210,
+            text="Template Override (Advanced)",
+            image=icons.get_icon("chevron_right", size=14, tone="default"),
+            compound="left",
+            width=225,
             height=26,
             fg_color="transparent",
             hover_color=theme.SURFACE_HOVER,
             text_color=theme.TEXT,
-            font=ctk.CTkFont(size=11, weight="bold"),
+            font=theme.font(theme.FONT_CAPTION, "bold"),
             anchor="w",
             command=self._toggle_template_box,
         )
@@ -480,12 +499,12 @@ class CreateModelDialog(ctk.CTkToplevel):
         ctk.CTkButton(
             tpl_hdr,
             text="Reset to Base Template",
-            width=145,
+            width=155,
             height=26,
             fg_color=theme.CARD_BG,
             hover_color=theme.SURFACE_HOVER,
             text_color=theme.TEXT_DIM,
-            font=ctk.CTkFont(size=10),
+            font=theme.font(theme.FONT_CAPTION),
             command=self._reset_template,
         ).pack(side="right")
 
@@ -496,7 +515,7 @@ class CreateModelDialog(ctk.CTkToplevel):
             border_color=theme.BORDER_STRONG,
             border_width=1,
             text_color=theme.CODE_TEXT,
-            font=ctk.CTkFont(family="Consolas", size=11),
+            font=theme.font(theme.FONT_CAPTION, mono=True),
             wrap="none",
         )
 
@@ -517,11 +536,11 @@ class CreateModelDialog(ctk.CTkToplevel):
         ctk.CTkLabel(
             hdr,
             text=label,
-            font=ctk.CTkFont(size=10, weight="bold"),
+            font=theme.font(theme.FONT_CAPTION, "bold"),
             text_color=theme.TEXT_DIM,
         ).pack(side="left")
         if tooltip:
-            create_help_icon(hdr, tooltip, font_size=10).pack(side="left", padx=(4, 0))
+            create_help_icon(hdr, tooltip, font_size=12).pack(side="left", padx=(4, 0))
 
     def _param_entry(
         self,
@@ -546,6 +565,7 @@ class CreateModelDialog(ctk.CTkToplevel):
             fg_color=theme.INPUT_BG,
             border_color=theme.BORDER_STRONG,
             text_color=theme.TEXT,
+            font=theme.font(theme.FONT_CAPTION),
         ).grid(row=label_row + 1, column=col, padx=(pad_left, pad_right), pady=(0, 8), sticky="ew")
 
     def _build_raw_tab(self, parent) -> None:
@@ -557,7 +577,7 @@ class CreateModelDialog(ctk.CTkToplevel):
             top,
             text="Use raw Modelfile directly on Create (ignores Guided form changes)",
             variable=self._use_raw_var,
-            font=ctk.CTkFont(size=11, weight="bold"),
+            font=theme.font(theme.FONT_CAPTION, "bold"),
             text_color=theme.TEXT,
             fg_color=theme.BLUE,
             hover_color=theme.BLUE_HOVER,
@@ -567,12 +587,12 @@ class CreateModelDialog(ctk.CTkToplevel):
         ctk.CTkButton(
             top,
             text="Sync from Guided",
-            width=125,
-            height=26,
+            width=130,
+            height=28,
             fg_color=theme.SURFACE,
             hover_color=theme.SURFACE_HOVER,
             text_color=theme.TEXT,
-            font=ctk.CTkFont(size=11),
+            font=theme.font(theme.FONT_CAPTION),
             command=self._sync_raw_from_guided,
         ).pack(side="right")
 
@@ -582,7 +602,7 @@ class CreateModelDialog(ctk.CTkToplevel):
             border_color=theme.BORDER_STRONG,
             border_width=1,
             text_color=theme.CODE_TEXT,
-            font=ctk.CTkFont(family="Consolas", size=12),
+            font=theme.font(theme.FONT_CAPTION, mono=True),
             wrap="none",
         )
         self._raw_box.pack(fill="both", expand=True, padx=10, pady=(4, 10))
@@ -612,11 +632,11 @@ class CreateModelDialog(ctk.CTkToplevel):
     def _toggle_template_box(self) -> None:
         if self._tpl_visible:
             self._tpl_box.pack_forget()
-            self._tpl_toggle_btn.configure(text="▶ Template Override (Advanced)")
+            self._tpl_toggle_btn.configure(image=icons.get_icon("chevron_right", size=14, tone="default"))
             self._tpl_visible = False
         else:
             self._tpl_box.pack(fill="x", padx=12, pady=(0, 10))
-            self._tpl_toggle_btn.configure(text="▼ Template Override (Advanced)")
+            self._tpl_toggle_btn.configure(image=icons.get_icon("chevron_down", size=14, tone="default"))
             self._tpl_visible = True
 
     def _reset_template(self) -> None:
@@ -857,7 +877,7 @@ class CreateModelDialog(ctk.CTkToplevel):
         nickname = self._nick_var.get().strip()
 
         self._creating = True
-        self._create_btn.configure(state="disabled", text="Creating...")
+        self._create_btn.configure(state="disabled", text="Creating...", image=None)
         self._create_launch_btn.configure(state="disabled")
         self._cancel_btn.configure(state="disabled")
         self._progress.pack(fill="x", padx=20, pady=(0, 6))
@@ -908,7 +928,11 @@ class CreateModelDialog(ctk.CTkToplevel):
         if not self.winfo_exists():
             return
         self._creating = False
-        self._create_btn.configure(state="normal", text="🧬 Create Variant")
+        self._create_btn.configure(
+            state="normal",
+            text="Create Variant",
+            image=icons.get_icon("variant", size=15, tone="on_accent"),
+        )
         self._create_launch_btn.configure(state="normal")
         self._cancel_btn.configure(state="normal")
         self._progress.update_progress(0.0, f"❌ {msg}")

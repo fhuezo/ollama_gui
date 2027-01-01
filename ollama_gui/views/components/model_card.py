@@ -7,7 +7,7 @@ from typing import Callable
 import customtkinter as ctk
 
 from ollama_gui.models.data_models import LocalModel
-from ollama_gui.utils import config, theme
+from ollama_gui.utils import config, icons, theme
 from ollama_gui.utils.formatting import format_ctx_short, format_relative_time, truncate
 from ollama_gui.views.components.tooltip import ToolTip
 
@@ -67,10 +67,9 @@ class ModelCard(ctk.CTkFrame):
             corner_radius=10,
             border_width=1,
             border_color=self.BORDER,
-            height=78,
+            height=88,
             **kwargs,
         )
-        self.grid_propagate(False)
         self._model = model
         self._on_launch = on_launch
         self._on_chat = on_chat
@@ -97,13 +96,13 @@ class ModelCard(ctk.CTkFrame):
             border_width=1,
             border_color=self.BORDER,
         )
-        avatar.grid(row=0, column=0, rowspan=2, padx=(14, 12), pady=16)
+        avatar.grid(row=0, column=0, rowspan=2, padx=(14, 12), pady=12)
         avatar.pack_propagate(False)
 
         icon_lbl = ctk.CTkLabel(
             avatar,
             text=icon_sym,
-            font=ctk.CTkFont(size=22),
+            font=theme.font(22),
             text_color=icon_fg,
             width=46,
             height=46,
@@ -113,28 +112,32 @@ class ModelCard(ctk.CTkFrame):
 
         # 2. Main Center Info Frame
         center = ctk.CTkFrame(self, fg_color="transparent")
-        center.grid(row=0, column=1, rowspan=2, sticky="nsew", pady=10)
+        center.grid(row=0, column=1, rowspan=2, sticky="nsew", pady=12)
         center.grid_columnconfigure(0, weight=1)
 
         # Row 1: Nickname / Name + Edit Nickname + Copy buttons
         top_row = ctk.CTkFrame(center, fg_color="transparent")
         top_row.pack(fill="x", anchor="w")
 
-        short_name = truncate(self._model.name, 44)
+        short_name = truncate(self._model.name, 64)
         is_truncated = short_name != self._model.name
 
         clickable_widgets: list = [self, avatar, icon_lbl, center, top_row]
 
+        fav_icon = icons.get_icon(
+            "star_filled" if self._model.is_favorite else "star",
+            size=15,
+            tone="amber" if self._model.is_favorite else "dim",
+        )
         fav_btn = ctk.CTkButton(
             top_row,
-            text="★" if self._model.is_favorite else "☆",
-            width=24,
-            height=22,
-            corner_radius=4,
+            text="",
+            image=fav_icon,
+            width=26,
+            height=26,
+            corner_radius=6,
             fg_color="transparent",
             hover_color=theme.SURFACE_HOVER,
-            font=ctk.CTkFont(size=14),
-            text_color=self.AMBER if self._model.is_favorite else self.TEXT_DIM,
             command=lambda: self._on_toggle_favorite and self._on_toggle_favorite(self._model.name),
         )
         fav_btn.pack(side="left", padx=(0, 4))
@@ -144,7 +147,7 @@ class ModelCard(ctk.CTkFrame):
             nick_lbl = ctk.CTkLabel(
                 top_row,
                 text=self._model.nickname,
-                font=ctk.CTkFont(size=14, weight="bold"),
+                font=theme.font(theme.FONT_BODY_LG, "bold"),
                 text_color=self.TEXT,
                 anchor="w",
             )
@@ -154,7 +157,7 @@ class ModelCard(ctk.CTkFrame):
             tag_lbl = ctk.CTkLabel(
                 top_row,
                 text=f"({short_name})",
-                font=ctk.CTkFont(size=11),
+                font=theme.font(theme.FONT_CAPTION),
                 text_color=self.TEXT_DIM,
                 anchor="w",
             )
@@ -166,7 +169,7 @@ class ModelCard(ctk.CTkFrame):
             name_lbl = ctk.CTkLabel(
                 top_row,
                 text=short_name,
-                font=ctk.CTkFont(size=14, weight="bold"),
+                font=theme.font(theme.FONT_BODY_LG, "bold"),
                 text_color=self.TEXT,
                 anchor="w",
             )
@@ -177,29 +180,29 @@ class ModelCard(ctk.CTkFrame):
 
         edit_nick_btn = ctk.CTkButton(
             top_row,
-            text="✎",
-            width=22,
-            height=20,
-            corner_radius=4,
+            text="",
+            image=icons.get_icon("edit", size=14, tone="dim"),
+            width=26,
+            height=26,
+            corner_radius=6,
             fg_color="transparent",
             hover_color=theme.SURFACE_HOVER,
-            font=ctk.CTkFont(size=11),
-            text_color=self.TEXT_DIM,
             command=lambda: self._on_edit_nickname and self._on_edit_nickname(self._model.name),
         )
         edit_nick_btn.pack(side="left", padx=(6, 0))
         ToolTip(edit_nick_btn, "Edit nickname")
 
+        self._copy_icon = icons.get_icon("copy", size=14, tone="dim")
+        self._check_icon = icons.get_icon("check", size=14, tone="green")
         self._copy_btn = ctk.CTkButton(
             top_row,
-            text="📋",
-            width=22,
-            height=20,
-            corner_radius=4,
+            text="",
+            image=self._copy_icon,
+            width=26,
+            height=26,
+            corner_radius=6,
             fg_color="transparent",
             hover_color=theme.SURFACE_HOVER,
-            font=ctk.CTkFont(size=11),
-            text_color=self.TEXT_DIM,
             command=self._copy_model_name,
         )
         self._copy_btn.pack(side="left", padx=(4, 0))
@@ -207,7 +210,7 @@ class ModelCard(ctk.CTkFrame):
 
         # Row 2: Badges
         badge_row = ctk.CTkFrame(center, fg_color="transparent")
-        badge_row.pack(fill="x", anchor="w", pady=(4, 0))
+        badge_row.pack(fill="x", anchor="w", pady=(6, 0))
         clickable_widgets.append(badge_row)
 
         if self._model.is_running:
@@ -221,8 +224,8 @@ class ModelCard(ctk.CTkFrame):
 
             run_lbl = ctk.CTkLabel(
                 run_pill,
-                text=f"⚡ Running{ctx_display}",
-                font=ctk.CTkFont(size=10, weight="bold"),
+                text=f"Running{ctx_display}",
+                font=theme.font(theme.FONT_MICRO, "bold"),
                 text_color=theme.GREEN_PILL_FG,
             )
             run_lbl.pack(padx=8, pady=2)
@@ -236,7 +239,7 @@ class ModelCard(ctk.CTkFrame):
             mod_lbl = ctk.CTkLabel(
                 badge_row,
                 text=used_text,
-                font=ctk.CTkFont(size=11),
+                font=theme.font(theme.FONT_MICRO),
                 text_color=self.TEXT_DIM,
             )
             mod_lbl.pack(side="left", padx=(0, 8))
@@ -246,7 +249,7 @@ class ModelCard(ctk.CTkFrame):
         size_lbl = ctk.CTkLabel(
             badge_row,
             text=self._model.size_display,
-            font=ctk.CTkFont(size=11),
+            font=theme.font(theme.FONT_MICRO),
             text_color=self.TEXT_DIM,
         )
         size_lbl.pack(side="left", padx=(0, 8))
@@ -270,7 +273,7 @@ class ModelCard(ctk.CTkFrame):
                 eff_label = "On" if think_val else "Off"
             else:
                 eff_label = str(think_val).capitalize()
-            clickable_widgets.extend(self._add_badge(badge_row, f"🧠 {eff_label}", theme.SURFACE, theme.AMBER))
+            clickable_widgets.extend(self._add_badge(badge_row, f"Effort: {eff_label}", theme.SURFACE, theme.AMBER))
 
         for cap in self._model.capabilities:
             if cap in ("vision", "tools", "thinking"):
@@ -287,28 +290,33 @@ class ModelCard(ctk.CTkFrame):
 
         # 3. Action Buttons Frame
         actions = ctk.CTkFrame(self, fg_color="transparent")
-        actions.grid(row=0, column=2, rowspan=2, padx=(0, 14), sticky="e")
+        actions.grid(row=0, column=2, rowspan=2, padx=(0, 14), pady=12, sticky="e")
 
         if self._model.is_running:
             ctk.CTkButton(
                 actions,
-                text="💬 Chat",
-                width=68,
-                height=28,
+                text="Chat",
+                image=icons.get_icon("chat", size=16, tone="on_accent"),
+                compound="left",
+                width=82,
+                height=32,
                 corner_radius=6,
-                font=ctk.CTkFont(size=11, weight="bold"),
-                fg_color=self.BLUE,
-                hover_color=theme.BLUE_HOVER,
+                font=theme.font(theme.FONT_CAPTION, "bold"),
+                fg_color=theme.GREEN_BTN,
+                hover_color=theme.GREEN_BTN_HOVER,
+                text_color="#ffffff",
                 command=lambda: self._on_chat and self._on_chat(self._model.name),
             ).pack(side="left", padx=2)
 
             ctk.CTkButton(
                 actions,
-                text="⏹ Stop",
-                width=62,
-                height=28,
+                text="Stop",
+                image=icons.get_icon("stop", size=16, tone="default"),
+                compound="left",
+                width=74,
+                height=32,
                 corner_radius=6,
-                font=ctk.CTkFont(size=11),
+                font=theme.font(theme.FONT_CAPTION),
                 fg_color=theme.SURFACE,
                 hover_color=self.AMBER,
                 text_color=self.TEXT,
@@ -317,24 +325,29 @@ class ModelCard(ctk.CTkFrame):
         else:
             ctk.CTkButton(
                 actions,
-                text="▶ Launch",
-                width=74,
-                height=28,
+                text="Launch",
+                image=icons.get_icon("play", size=16, tone="on_accent"),
+                compound="left",
+                width=88,
+                height=32,
                 corner_radius=6,
-                font=ctk.CTkFont(size=11, weight="bold"),
-                fg_color=self.BLUE,
-                hover_color=theme.BLUE_HOVER,
+                font=theme.font(theme.FONT_CAPTION, "bold"),
+                fg_color=theme.BLUE_BTN,
+                hover_color=theme.BLUE_BTN_HOVER,
+                text_color="#ffffff",
                 command=lambda: self._on_launch and self._on_launch(self._model),
             ).pack(side="left", padx=2)
 
         if self._on_fork:
             fork_btn = ctk.CTkButton(
                 actions,
-                text="🧬",
-                width=30,
-                height=28,
+                text="Variant",
+                image=icons.get_icon("variant", size=16, tone="default"),
+                compound="left",
+                width=84,
+                height=32,
                 corner_radius=6,
-                font=ctk.CTkFont(size=12),
+                font=theme.font(theme.FONT_CAPTION),
                 fg_color=theme.SURFACE,
                 hover_color=theme.SURFACE_HOVER,
                 text_color=self.TEXT,
@@ -346,10 +359,12 @@ class ModelCard(ctk.CTkFrame):
         ctk.CTkButton(
             actions,
             text="Details",
-            width=60,
-            height=28,
+            image=icons.get_icon("eye", size=16, tone="default"),
+            compound="left",
+            width=82,
+            height=32,
             corner_radius=6,
-            font=ctk.CTkFont(size=11),
+            font=theme.font(theme.FONT_CAPTION),
             fg_color=theme.SURFACE,
             hover_color=theme.SURFACE_HOVER,
             text_color=self.TEXT,
@@ -359,13 +374,15 @@ class ModelCard(ctk.CTkFrame):
         ctk.CTkButton(
             actions,
             text="Delete",
-            width=56,
-            height=28,
+            image=icons.get_icon("trash", size=16, tone="on_accent"),
+            compound="left",
+            width=82,
+            height=32,
             corner_radius=6,
-            font=ctk.CTkFont(size=11),
-            fg_color=theme.SURFACE,
-            hover_color=self.RED,
-            text_color=self.TEXT,
+            font=theme.font(theme.FONT_CAPTION),
+            fg_color=theme.RED_BTN,
+            hover_color=theme.RED_BTN_HOVER,
+            text_color="#ffffff",
             command=lambda: self._on_delete and self._on_delete(self._model.name),
         ).pack(side="left", padx=2)
 
@@ -375,10 +392,10 @@ class ModelCard(ctk.CTkFrame):
         lbl = ctk.CTkLabel(
             f,
             text=text,
-            font=ctk.CTkFont(size=10),
+            font=theme.font(theme.FONT_MICRO),
             text_color=fg,
         )
-        lbl.pack(padx=6, pady=1)
+        lbl.pack(padx=6, pady=2)
         return [f, lbl]
 
     def _copy_model_name(self) -> None:
@@ -389,8 +406,8 @@ class ModelCard(ctk.CTkFrame):
             self.update()
         except Exception:
             pass
-        self._copy_btn.configure(text="✓", text_color=self.GREEN)
+        self._copy_btn.configure(image=self._check_icon)
         self.after(
             1500,
-            lambda: self.winfo_exists() and self._copy_btn.configure(text="📋", text_color=self.TEXT_DIM),
+            lambda: self.winfo_exists() and self._copy_btn.configure(image=self._copy_icon),
         )

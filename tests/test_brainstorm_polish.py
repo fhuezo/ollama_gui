@@ -10,6 +10,7 @@ import unittest
 import zipfile
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 import customtkinter as ctk
@@ -783,10 +784,10 @@ class TestBrainstormModelAwareEffortAndTemp(unittest.TestCase):
 class TestBrainstormSecurityAndAgentLoopFixes(unittest.TestCase):
     """Regression tests for decompression/zip-bomb guards, LoopGuard+image merge, non-vision guard, and v2.1.2."""
 
-    def test_version_is_2_1_2(self) -> None:
+    def test_version_is_2_2_0(self) -> None:
         import ollama_gui
 
-        self.assertEqual(ollama_gui.__version__, "2.1.2")
+        self.assertEqual(ollama_gui.__version__, "2.2.0")
 
     def test_load_attachment_file_image_size_and_pixel_guards_and_draft(self) -> None:
         from PIL import Image
@@ -1022,6 +1023,319 @@ class TestBrainstormSecurityAndAgentLoopFixes(unittest.TestCase):
                 root.destroy()
             except Exception:
                 pass
+
+
+class TestBrainstormResizableUIAndVoiceWiring(unittest.TestCase):
+    """v2.2.0 regression tests for SplitSash, 5-column layout, reflow, prosody stripping, and Pocket TTS."""
+
+    def test_split_sash_drag_scaling_and_reset(self) -> None:
+        from ollama_gui.views.components.split_sash import SplitSash
+
+        root = ctk.CTk()
+        root.withdraw()
+        try:
+            starts: list[bool] = []
+            deltas: list[float] = []
+            ends: list[bool] = []
+            resets: list[bool] = []
+
+            sash = SplitSash(
+                root,
+                on_drag_start=lambda: starts.append(True),
+                on_drag=lambda d: deltas.append(d),
+                on_drag_end=lambda: ends.append(True),
+                on_reset=lambda: resets.append(True),
+            )
+            sash.pack()
+            root.update()
+
+            with patch.object(sash, "_get_widget_scaling", return_value=1.25):
+                sash._handle_press(SimpleNamespace(x_root=500))
+                sash._handle_motion(SimpleNamespace(x_root=625))
+                sash._handle_release(SimpleNamespace())
+                sash._handle_double_click(SimpleNamespace())
+
+            self.assertEqual(starts, [True])
+            self.assertEqual(len(deltas), 1)
+            self.assertAlmostEqual(deltas[0], 100.0, places=3)
+            self.assertEqual(ends, [True])
+            self.assertEqual(resets, [True])
+        finally:
+            try:
+                root.destroy()
+            except Exception:
+                pass
+
+    def test_brainstorm_view_5col_resize_clamping_reflow_and_persistence(self) -> None:
+        from ollama_gui.services.brainstorm_store import BrainstormStore
+        from ollama_gui.views.brainstorm_view import BrainstormView
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = Path(tmpdir)
+            proj_dir = tmp_path / "sample_proj"
+            (proj_dir / "src" / "very_long_nested_subsystem").mkdir(parents=True)
+            long_rel = "src/very_long_nested_subsystem/controller_manager_impl.py"
+            (proj_dir / long_rel).write_text("print('ok')\n", encoding="utf-8")
+
+            orig_dir, orig_file, orig_cache = config._CONFIG_DIR, config._CONFIG_FILE, config._config
+            config._CONFIG_DIR = tmp_path
+            config._CONFIG_FILE = tmp_path / "config.json"
+            config._config = None
+            config.save(
+                {
+                    "brainstorm_nav_width": 260,
+                    "brainstorm_drawer_width": 380,
+                    "brainstorm_active_project": str(proj_dir),
+                }
+            )
+
+            root = ctk.CTk()
+            root.withdraw()
+            view = None
+            try:
+                fake_app = MagicMock()
+                fake_app.mcp_manager = MagicMock()
+                fake_app.mcp_manager.list_servers.return_value = []
+                store = BrainstormStore(store_file=tmp_path / "threads.json")
+
+                with (
+                    patch("ollama_gui.views.brainstorm_view.BrainstormStore", return_value=store),
+                    patch("ollama_gui.views.brainstorm_view.GlobalHotkeyManager") as mock_hk,
+                    patch.object(BrainstormView, "_refresh_audio_devices"),
+                ):
+                    mock_hk.return_value.start.return_value = (False, "disabled")
+                    view = BrainstormView(root, app=fake_app)
+                    view.pack(fill="both", expand=True)
+                    root.update()
+
+                    # Verify 5-column layout & initial widths
+                    self.assertEqual(view._nav_width, 260)
+                    self.assertEqual(view._drawer_width, 380)
+                    self.assertEqual(view._nav_panel.grid_info()["column"], 0)
+                    self.assertEqual(view._nav_sash.grid_info()["column"], 1)
+                    self.assertEqual(view._main.grid_info()["column"], 2)
+
+                    # Switch to Files tab and confirm truncate_path_smart fits initial budget, then expands on drag
+                    view._set_nav_tab("Files")
+                    root.update()
+                    file_refs = [w for w, kind, _ in view._nav_label_refs if kind == "file"]
+                    self.assertTrue(file_refs)
+                    initial_cb = file_refs[0]
+                    initial_text = initial_cb.cget("text")
+                    self.assertLessEqual(len(initial_text), view._nav_char_budget())
+                    self.assertTrue(initial_text.endswith(".py"))
+                    self.assertLess(view._nav_char_budget(), 30)
+
+                    # Drag nav sash wider with 900px logical container -> protected MIN_MAIN=420 caps nav at 474
+                    with (
+                        patch.object(view, "winfo_width", return_value=900),
+                        patch.object(view, "_get_widget_scaling", return_value=1.0),
+                    ):
+                        view._on_nav_sash_start()
+                        view._on_nav_sash_drag(400.0)
+                        self.assertEqual(view._nav_width, 474)
+                        view._on_nav_sash_end()
+
+                    # Same widget instance updated in-place (not destroyed/rebuilt) and reveals full filename
+                    self.assertTrue(initial_cb.winfo_exists())
+                    self.assertEqual(config.get("brainstorm_nav_width"), 474)
+                    self.assertGreater(view._nav_char_budget(), 50)
+                    self.assertIn("controller_manager_impl.py", initial_cb.cget("text"))
+
+                    # Double-click reset restores default 260
+                    with (
+                        patch.object(view, "winfo_width", return_value=1280),
+                        patch.object(view, "_get_widget_scaling", return_value=1.0),
+                    ):
+                        view._on_nav_sash_reset()
+                    self.assertEqual(view._nav_width, 260)
+                    self.assertEqual(config.get("brainstorm_nav_width"), 260)
+
+                    # Opening drawer at logical width 1000 (< 1080) auto-collapses nav
+                    with (
+                        patch.object(view, "winfo_width", return_value=1000),
+                        patch.object(view, "_get_widget_scaling", return_value=1.0),
+                    ):
+                        view._show_artifact_drawer("Plan")
+                        root.update()
+                        self.assertFalse(view._nav_visible)
+                        self.assertTrue(view._drawer_visible)
+                        self.assertEqual(view._drawer_sash.grid_info()["column"], 3)
+                        self.assertEqual(view._artifact_drawer.grid_info()["column"], 4)
+
+                        # Drag drawer sash left (-300 delta) -> clamped by MIN_MAIN=420 (1000 - 420 - 6 = 574)
+                        view._on_drawer_sash_start()
+                        view._on_drawer_sash_drag(-300.0)
+                        self.assertEqual(view._drawer_width, 574)
+                        view._on_drawer_sash_end()
+                        self.assertEqual(config.get("brainstorm_drawer_width"), 574)
+                        self.assertEqual(view._artifact_drawer._drawer_width, 574)
+
+                        view._on_drawer_sash_reset()
+                        self.assertEqual(view._drawer_width, 380)
+                        self.assertEqual(config.get("brainstorm_drawer_width"), 380)
+            finally:
+                if view is not None:
+                    try:
+                        view.shutdown()
+                    except Exception:
+                        pass
+                try:
+                    root.destroy()
+                except Exception:
+                    pass
+                config._CONFIG_DIR = orig_dir
+                config._CONFIG_FILE = orig_file
+                config._config = orig_cache
+
+    def test_voice_wiring_prosody_tag_stripping_and_settings_state(self) -> None:
+        from ollama_gui.services.brainstorm_store import BrainstormStore
+        from ollama_gui.views.brainstorm_view import BrainstormView
+        from ollama_gui.views.components.brainstorm_settings_dialog import BrainstormSettingsDialog
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = Path(tmpdir)
+            orig_dir, orig_file, orig_cache = config._CONFIG_DIR, config._CONFIG_FILE, config._config
+            config._CONFIG_DIR = tmp_path
+            config._CONFIG_FILE = tmp_path / "config.json"
+            config._config = None
+            config.save(
+                {
+                    "brainstorm_tts_engine": "pocket",
+                    "brainstorm_pocket_voice": "cosette",
+                    "brainstorm_pocket_clone_wav": str(tmp_path / "ref.wav"),
+                    "brainstorm_expressive_voice": True,
+                }
+            )
+
+            root = ctk.CTk()
+            root.withdraw()
+            view = None
+            try:
+                fake_app = MagicMock()
+                fake_app.mcp_manager = MagicMock()
+                fake_app.mcp_manager.list_servers.return_value = []
+                store = BrainstormStore(store_file=tmp_path / "threads.json")
+
+                with (
+                    patch("ollama_gui.views.brainstorm_view.BrainstormStore", return_value=store),
+                    patch("ollama_gui.views.brainstorm_view.GlobalHotkeyManager") as mock_hk,
+                    patch.object(BrainstormView, "_refresh_audio_devices"),
+                ):
+                    mock_hk.return_value.start.return_value = (False, "disabled")
+                    view = BrainstormView(root, app=fake_app)
+                    view._deps_ok = True
+                    view._in_call = True
+                    view._display_to_model = {"Gemma 4": "gemma4"}
+                    view._model_to_display = {"gemma4": "Gemma 4"}
+                    view._model_var.set("Gemma 4")
+                    view._active_model_name = "gemma4"
+                    view._active_thread = store.create_thread(project_path="", model="gemma4")
+                    root.update()
+
+                    # Prewarm receives tts_engine="pocket"
+                    with patch.object(view._voice, "prewarm_models") as mock_prewarm:
+                        view.on_activated()
+                        mock_prewarm.assert_called_once()
+                        self.assertEqual(mock_prewarm.call_args.kwargs["tts_engine"], "pocket")
+
+                    # Streaming [tone:warm] tag split across chunks is stripped from transcript/saved history
+                    # while begin_speech_session receives engine/pocket_voice/clone_wav/expressive
+                    def _fake_chat(**kwargs):
+                        cb = kwargs["callback"]
+                        cb("[tone:w", "", False, None)
+                        cb("arm] Hello there! ", "", False, None)
+                        cb("[tone:curious] How does this look?", "", True, {"eval_count": 5, "eval_duration": 1000})
+                        return {
+                            "content": "[tone:warm] Hello there! [tone:curious] How does this look?",
+                            "thinking": "",
+                            "tool_calls": [],
+                            "meta": {"eval_count": 5, "eval_duration": 1000},
+                        }
+
+                    fake_app.client.chat.side_effect = _fake_chat
+                    with (
+                        patch.object(view._voice, "is_pocket_ready", return_value=True),
+                        patch.object(view._voice, "is_kokoro_ready", return_value=True),
+                        patch.object(view._voice, "begin_speech_session") as mock_begin,
+                        patch.object(view._voice, "enqueue_sentence"),
+                        patch.object(view._voice, "finish_speech_session"),
+                        patch(
+                            "ollama_gui.views.brainstorm_view.run_in_thread",
+                            side_effect=lambda fn, on_success=None, on_error=None: (
+                                on_success(fn()) if on_success else fn()
+                            ),
+                        ),
+                    ):
+                        view._start_turn("Test expressive voice")
+                        root.update()
+
+                        mock_begin.assert_called_once()
+                        kw = mock_begin.call_args.kwargs
+                        self.assertEqual(kw["engine"], "pocket")
+                        self.assertEqual(kw["pocket_voice"], "cosette")
+                        self.assertEqual(kw["clone_wav"], str(tmp_path / "ref.wav"))
+                        self.assertTrue(kw["expressive"])
+
+                    transcript_text = view._transcript._textbox.get("1.0", "end")
+                    self.assertIn("Hello there!", transcript_text)
+                    self.assertIn("How does this look?", transcript_text)
+                    self.assertNotIn("[tone:", transcript_text)
+
+                    saved_asst = view._active_thread.messages[-1]["content"]
+                    self.assertEqual(saved_asst, "Hello there! How does this look?")
+                    self.assertNotIn("[tone:", saved_asst)
+
+                # BrainstormSettingsDialog accepts new state keys & invokes new callbacks
+                events: list[tuple[str, Any]] = []
+                dlg = BrainstormSettingsDialog(
+                    root,
+                    state={
+                        "tts_engine": "pocket",
+                        "pocket_voice": "cosette",
+                        "pocket_voice_values": ["alba", "cosette", "javert", "male1", "custom"],
+                        "pocket_clone_wav": str(tmp_path / "ref.wav"),
+                        "expressive_voice": True,
+                        "pocket_ready": False,
+                    },
+                    callbacks={
+                        "on_tts_engine_change": lambda v: events.append(("engine", v)),
+                        "on_pocket_voice_change": lambda v: events.append(("pv", v)),
+                        "on_pocket_clone_wav_change": lambda v: events.append(("wav", v)),
+                        "on_expressive_voice_change": lambda v: events.append(("expr", v)),
+                        "on_download_pocket": lambda: events.append(("dl", True)),
+                    },
+                )
+                root.update()
+                self.assertEqual(dlg._vars["tts_engine"].get(), "Pocket TTS (Expressive)")
+                dlg._widgets["tts_engine"].cget("command")("Kokoro (Fast)")
+                dlg._widgets["pocket_voice"].cget("command")("javert")
+                dlg._widgets["expressive_voice"].toggle()
+                dlg._widgets["pocket_clone_wav_clear"].invoke()
+                dlg._widgets["on_download_pocket"].invoke()
+                root.update()
+
+                recorded = dict(events)
+                self.assertEqual(recorded["engine"], "kokoro")
+                self.assertEqual(recorded["pv"], "javert")
+                self.assertEqual(recorded["expr"], False)
+                self.assertEqual(recorded["wav"], "")
+                self.assertEqual(recorded["dl"], True)
+                dlg._close()
+                root.update()
+            finally:
+                if view is not None:
+                    try:
+                        view.shutdown()
+                    except Exception:
+                        pass
+                try:
+                    root.destroy()
+                except Exception:
+                    pass
+                config._CONFIG_DIR = orig_dir
+                config._CONFIG_FILE = orig_file
+                config._config = orig_cache
 
 
 if __name__ == "__main__":

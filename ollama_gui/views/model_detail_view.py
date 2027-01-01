@@ -9,14 +9,14 @@ import customtkinter as ctk
 
 from ollama_gui.models.data_models import LocalModel, ModelDetails
 from ollama_gui.services.model_manager import ModelManager
-from ollama_gui.utils import config, theme
-from ollama_gui.utils.formatting import estimate_vram_bytes, format_bytes, format_ctx_short
+from ollama_gui.utils import config, icons, theme
+from ollama_gui.utils.formatting import estimate_vram_bytes, format_bytes, format_ctx_short, truncate
 from ollama_gui.utils.threading_utils import run_in_thread
 from ollama_gui.views.components.clone_dialog import CloneDialog
 from ollama_gui.views.components.confirmation_dialog import ConfirmationDialog
 from ollama_gui.views.components.launch_dialog import LaunchDialog
 from ollama_gui.views.components.nickname_dialog import NicknameDialog
-from ollama_gui.views.components.tooltip import SETTING_TOOLTIPS, create_help_icon
+from ollama_gui.views.components.tooltip import SETTING_TOOLTIPS, ToolTip, create_help_icon
 from ollama_gui.views.components.vscode_dialog import VSCodeDialog
 from ollama_gui.views.pull_dialog import PullDialog
 
@@ -63,11 +63,13 @@ class ModelDetailView(ctk.CTkFrame):
 
         ctk.CTkButton(
             top,
-            text="← Back",
-            width=80,
+            text="Back",
+            image=icons.get_icon("chevron_left", size=16, tone="default"),
+            compound="left",
+            width=76,
             height=34,
             corner_radius=8,
-            font=ctk.CTkFont(size=12),
+            font=theme.font(theme.FONT_CAPTION),
             fg_color=theme.SURFACE,
             hover_color=theme.SURFACE_HOVER,
             text_color=self.TEXT,
@@ -75,36 +77,40 @@ class ModelDetailView(ctk.CTkFrame):
         ).grid(row=0, column=0, sticky="w")
 
         title_box = ctk.CTkFrame(top, fg_color="transparent")
-        title_box.grid(row=0, column=1, sticky="w", padx=16)
+        title_box.grid(row=0, column=1, sticky="ew", padx=14)
 
         self._title_label = ctk.CTkLabel(
             title_box,
             text="Model Details",
-            font=ctk.CTkFont(size=20, weight="bold"),
+            font=theme.font(theme.FONT_TITLE, "bold"),
             text_color=self.TEXT,
             anchor="w",
         )
         self._title_label.pack(anchor="w")
+        self._title_tooltip = ToolTip(self._title_label, "")
 
         self._sub_label = ctk.CTkLabel(
             title_box,
             text="",
-            font=ctk.CTkFont(size=11),
+            font=theme.font(theme.FONT_CAPTION),
             text_color=self.TEXT_DIM,
             anchor="w",
         )
         self._sub_label.pack(anchor="w")
+        self._sub_tooltip = ToolTip(self._sub_label, "")
 
         actions = ctk.CTkFrame(top, fg_color="transparent")
         actions.grid(row=0, column=2, sticky="e")
 
         self._stop_btn = ctk.CTkButton(
             actions,
-            text="⏹ Stop",
-            width=76,
+            text="Stop",
+            image=icons.get_icon("stop", size=16, tone="default"),
+            compound="left",
+            width=74,
             height=34,
             corner_radius=8,
-            font=ctk.CTkFont(size=12, weight="bold"),
+            font=theme.font(theme.FONT_CAPTION, "bold"),
             fg_color=theme.SURFACE,
             hover_color=self.AMBER,
             text_color=self.TEXT,
@@ -113,24 +119,29 @@ class ModelDetailView(ctk.CTkFrame):
 
         self._launch_btn = ctk.CTkButton(
             actions,
-            text="▶ Launch",
-            width=96,
+            text="Launch",
+            image=icons.get_icon("play", size=16, tone="on_accent"),
+            compound="left",
+            width=88,
             height=34,
             corner_radius=8,
-            font=ctk.CTkFont(size=12, weight="bold"),
-            fg_color=self.BLUE,
-            hover_color=theme.BLUE_HOVER,
+            font=theme.font(theme.FONT_CAPTION, "bold"),
+            fg_color=theme.GREEN_BTN,
+            hover_color=theme.GREEN_BTN_HOVER,
+            text_color="#ffffff",
             command=self._open_launch,
         )
         self._launch_btn.pack(side="left", padx=3)
 
         ctk.CTkButton(
             actions,
-            text="🧬 Variant",
-            width=92,
+            text="Variant",
+            image=icons.get_icon("variant", size=16, tone="default"),
+            compound="left",
+            width=86,
             height=34,
             corner_radius=8,
-            font=ctk.CTkFont(size=12),
+            font=theme.font(theme.FONT_CAPTION),
             fg_color=theme.SURFACE,
             hover_color=theme.SURFACE_HOVER,
             text_color=self.TEXT,
@@ -139,11 +150,13 @@ class ModelDetailView(ctk.CTkFrame):
 
         ctk.CTkButton(
             actions,
-            text="🔄 Update",
-            width=88,
+            text="Update",
+            image=icons.get_icon("refresh", size=16, tone="default"),
+            compound="left",
+            width=84,
             height=34,
             corner_radius=8,
-            font=ctk.CTkFont(size=12),
+            font=theme.font(theme.FONT_CAPTION),
             fg_color=theme.SURFACE,
             hover_color=theme.SURFACE_HOVER,
             text_color=self.TEXT,
@@ -152,11 +165,13 @@ class ModelDetailView(ctk.CTkFrame):
 
         ctk.CTkButton(
             actions,
-            text="⚡ IDE",
-            width=74,
+            text="IDE",
+            image=icons.get_icon("code", size=16, tone="default"),
+            compound="left",
+            width=68,
             height=34,
             corner_radius=8,
-            font=ctk.CTkFont(size=12),
+            font=theme.font(theme.FONT_CAPTION),
             fg_color=theme.SURFACE,
             hover_color=theme.SURFACE_HOVER,
             text_color=self.TEXT,
@@ -165,29 +180,32 @@ class ModelDetailView(ctk.CTkFrame):
 
         ctk.CTkButton(
             actions,
-            text="🏷️ Nickname",
-            width=95,
+            text="Nickname",
+            image=icons.get_icon("edit", size=16, tone="default"),
+            compound="left",
+            width=96,
             height=34,
             corner_radius=8,
-            font=ctk.CTkFont(size=12),
+            font=theme.font(theme.FONT_CAPTION),
             fg_color=theme.SURFACE,
             hover_color=theme.SURFACE_HOVER,
             text_color=self.TEXT,
             command=self._open_nickname,
         ).pack(side="left", padx=3)
 
-        ctk.CTkButton(
+        del_btn = ctk.CTkButton(
             actions,
-            text="🗑",
+            text="",
+            image=icons.get_icon("trash", size=16, tone="on_accent"),
             width=36,
             height=34,
             corner_radius=8,
-            font=ctk.CTkFont(size=12),
-            fg_color=theme.SURFACE,
-            hover_color=theme.RED,
-            text_color=self.TEXT,
+            fg_color=theme.RED_BTN,
+            hover_color=theme.RED_BTN_HOVER,
             command=self._confirm_delete,
-        ).pack(side="left", padx=(3, 0))
+        )
+        del_btn.pack(side="left", padx=(3, 0))
+        ToolTip(del_btn, "Delete model")
 
         self._header_card = ctk.CTkFrame(
             self,
@@ -203,7 +221,8 @@ class ModelDetailView(ctk.CTkFrame):
             fg_color=self.CARD_BG,
             corner_radius=10,
             segmented_button_fg_color=theme.SURFACE,
-            segmented_button_selected_color=self.BLUE,
+            segmented_button_selected_color=theme.BLUE_BTN,
+            segmented_button_selected_hover_color=theme.BLUE_BTN_HOVER,
             segmented_button_unselected_color=theme.SURFACE,
         )
         self._tabview.grid(row=2, column=0, sticky="nsew", padx=24, pady=(0, 24))
@@ -211,6 +230,18 @@ class ModelDetailView(ctk.CTkFrame):
         self._tabview.add("Info")
         self._tabview.add("Modelfile")
         self._tabview.add("License")
+
+    def _update_title_display(self) -> None:
+        if self._nickname:
+            self._title_label.configure(text=truncate(self._nickname, 26))
+            self._title_tooltip.text = f"{self._nickname} ({self._model_name})"
+            self._sub_label.configure(text=truncate(self._model_name, 42))
+            self._sub_tooltip.text = self._model_name if len(self._model_name) > 42 else ""
+        else:
+            self._title_label.configure(text=truncate(self._model_name, 28))
+            self._title_tooltip.text = self._model_name if len(self._model_name) > 28 else ""
+            self._sub_label.configure(text="")
+            self._sub_tooltip.text = ""
 
     def load_model(self, name: str) -> None:
         """Fetch and display details for the given model name."""
@@ -223,12 +254,7 @@ class ModelDetailView(ctk.CTkFrame):
             else None
         )
 
-        if self._nickname:
-            self._title_label.configure(text=self._nickname)
-            self._sub_label.configure(text=name)
-        else:
-            self._title_label.configure(text=name)
-            self._sub_label.configure(text="")
+        self._update_title_display()
 
         if self._local_model and self._local_model.is_running:
             self._stop_btn.pack(side="left", padx=3, before=self._launch_btn)
@@ -239,7 +265,7 @@ class ModelDetailView(ctk.CTkFrame):
         ctk.CTkLabel(
             self._header_card,
             text="Fetching model details...",
-            font=ctk.CTkFont(size=13),
+            font=theme.font(theme.FONT_BODY),
             text_color=self.TEXT_DIM,
         ).pack(padx=16, pady=12)
 
@@ -279,8 +305,8 @@ class ModelDetailView(ctk.CTkFrame):
             )
             ctk.CTkLabel(
                 run_pill,
-                text=f"⚡ Running{ctx_txt}",
-                font=ctk.CTkFont(size=12, weight="bold"),
+                text=f"Running{ctx_txt}",
+                font=theme.font(theme.FONT_CAPTION, "bold"),
                 text_color=theme.GREEN_PILL_FG,
             ).pack(padx=10, pady=4)
 
@@ -303,30 +329,36 @@ class ModelDetailView(ctk.CTkFrame):
             ctk.CTkLabel(
                 f,
                 text=f"{label}: {value}",
-                font=ctk.CTkFont(size=12),
+                font=theme.font(theme.FONT_CAPTION),
                 text_color=self.TEXT,
             ).pack(padx=10, pady=4)
 
         ctk.CTkButton(
             row,
-            text="🧬 Clone Model",
-            width=110,
+            text="Clone Model",
+            image=icons.get_icon("variant", size=15, tone="default"),
+            compound="left",
+            width=116,
             height=30,
             corner_radius=6,
-            font=ctk.CTkFont(size=12),
+            font=theme.font(theme.FONT_CAPTION),
             fg_color=theme.SURFACE,
             hover_color=theme.SURFACE_HOVER,
             text_color=self.TEXT,
             command=self._copy_model,
         ).pack(side="right", padx=(6, 0))
 
+        self._copy_icon = icons.get_icon("copy", size=15, tone="default")
+        self._check_icon = icons.get_icon("check", size=15, tone="green")
         self._copy_name_btn = ctk.CTkButton(
             row,
-            text="📋 Copy Name",
-            width=105,
+            text="Copy Name",
+            image=self._copy_icon,
+            compound="left",
+            width=112,
             height=30,
             corner_radius=6,
-            font=ctk.CTkFont(size=12),
+            font=theme.font(theme.FONT_CAPTION),
             fg_color=theme.SURFACE,
             hover_color=theme.SURFACE_HOVER,
             text_color=self.TEXT,
@@ -357,7 +389,7 @@ class ModelDetailView(ctk.CTkFrame):
             ctk.CTkLabel(
                 meta_card,
                 text="  ·  ".join(parts),
-                font=ctk.CTkFont(size=12),
+                font=theme.font(theme.FONT_CAPTION),
                 text_color=self.TEXT,
                 wraplength=760,
                 justify="left",
@@ -374,6 +406,7 @@ class ModelDetailView(ctk.CTkFrame):
             ctk.CTkLabel(
                 info_scroll,
                 text="No system prompt, parameter, or template metadata found.",
+                font=theme.font(theme.FONT_BODY),
                 text_color=self.TEXT_DIM,
             ).pack(pady=20)
 
@@ -385,13 +418,16 @@ class ModelDetailView(ctk.CTkFrame):
         mf_hdr.pack(fill="x", padx=8, pady=(6, 2))
         ctk.CTkButton(
             mf_hdr,
-            text="🧬 Open in Variant Builder",
-            width=180,
-            height=30,
+            text="Open in Variant Builder",
+            image=icons.get_icon("variant", size=16, tone="on_accent"),
+            compound="left",
+            width=190,
+            height=32,
             corner_radius=6,
-            fg_color=self.BLUE,
-            hover_color=theme.BLUE_HOVER,
-            font=ctk.CTkFont(size=12, weight="bold"),
+            fg_color=theme.BLUE_BTN,
+            hover_color=theme.BLUE_BTN_HOVER,
+            text_color="#ffffff",
+            font=theme.font(theme.FONT_CAPTION, "bold"),
             command=self._open_variant_builder,
         ).pack(side="right")
 
@@ -399,7 +435,7 @@ class ModelDetailView(ctk.CTkFrame):
             mf_tab,
             fg_color=theme.INPUT_BG,
             text_color=self.TEXT,
-            font=ctk.CTkFont(family="Consolas", size=12),
+            font=theme.font(theme.FONT_CAPTION, mono=True),
             wrap="word",
         )
         mf_text.pack(fill="both", expand=True, padx=8, pady=(4, 8))
@@ -414,7 +450,7 @@ class ModelDetailView(ctk.CTkFrame):
             lic_tab,
             fg_color=theme.INPUT_BG,
             text_color=self.TEXT,
-            font=ctk.CTkFont(size=12),
+            font=theme.font(theme.FONT_CAPTION),
             wrap="word",
         )
         lic_text.pack(fill="both", expand=True, padx=8, pady=8)
@@ -446,8 +482,10 @@ class ModelDetailView(ctk.CTkFrame):
 
         ctk.CTkLabel(
             hdr,
-            text="⚙️  Default Configuration & Reasoning Effort",
-            font=ctk.CTkFont(size=14, weight="bold"),
+            text="  Default Configuration & Reasoning Effort",
+            image=icons.get_icon("settings", size=18, tone="blue"),
+            compound="left",
+            font=theme.font(theme.FONT_BODY_LG, "bold"),
             text_color=self.TEXT,
         ).pack(side="left")
 
@@ -459,7 +497,7 @@ class ModelDetailView(ctk.CTkFrame):
         ctk.CTkLabel(
             hdr,
             text=effort_hint,
-            font=ctk.CTkFont(size=11),
+            font=theme.font(theme.FONT_CAPTION),
             text_color=self.AMBER if (self._details and self._details.thinking_levels) else self.TEXT_DIM,
         ).pack(side="right")
 
@@ -467,8 +505,10 @@ class ModelDetailView(ctk.CTkFrame):
         ctk.CTkLabel(
             cfg_card,
             text=f"Saved per-model defaults apply to Launch, Chat, and IDE exports. Bake them into a Variant to apply globally ({max_info}).",
-            font=ctk.CTkFont(size=11),
+            font=theme.font(theme.FONT_CAPTION),
             text_color=self.TEXT_DIM,
+            wraplength=760,
+            justify="left",
         ).grid(row=1, column=0, columnspan=3, sticky="w", padx=14, pady=(0, 10))
 
         # Row 2: num_ctx, thinking effort, keep_alive
@@ -495,6 +535,7 @@ class ModelDetailView(ctk.CTkFrame):
             border_color=theme.BORDER_STRONG,
             button_color=theme.CARD_BG,
             text_color=self.TEXT,
+            font=theme.font(theme.FONT_CAPTION),
             command=lambda _: self._update_cfg_vram(),
         ).grid(row=3, column=0, padx=(14, 8), pady=(0, 8), sticky="ew")
 
@@ -506,8 +547,9 @@ class ModelDetailView(ctk.CTkFrame):
             height=32,
             fg_color=theme.INPUT_BG,
             button_color=theme.CARD_BG,
-            button_hover_color=self.BLUE,
+            button_hover_color=theme.BLUE_BTN,
             text_color=self.TEXT,
+            font=theme.font(theme.FONT_CAPTION),
         ).grid(row=3, column=1, padx=8, pady=(0, 8), sticky="ew")
 
         self._cfg_label(cfg_card, "Keep-Alive", 2, 2, pad_right=14, tooltip=SETTING_TOOLTIPS["keep_alive"])
@@ -518,8 +560,9 @@ class ModelDetailView(ctk.CTkFrame):
             height=32,
             fg_color=theme.INPUT_BG,
             button_color=theme.CARD_BG,
-            button_hover_color=self.BLUE,
+            button_hover_color=theme.BLUE_BTN,
             text_color=self.TEXT,
+            font=theme.font(theme.FONT_CAPTION),
         ).grid(row=3, column=2, padx=(8, 14), pady=(0, 8), sticky="ew")
 
         # Row 4: Sampling params (temperature, top_p, top_k)
@@ -545,7 +588,7 @@ class ModelDetailView(ctk.CTkFrame):
         self._cfg_vram_lbl = ctk.CTkLabel(
             cfg_card,
             text="",
-            font=ctk.CTkFont(size=11),
+            font=theme.font(theme.FONT_CAPTION),
             text_color=self.TEXT_DIM,
             anchor="w",
         )
@@ -557,7 +600,7 @@ class ModelDetailView(ctk.CTkFrame):
         ctk.CTkLabel(
             sys_hdr,
             text="Default System Prompt Override (optional):",
-            font=ctk.CTkFont(size=11, weight="bold"),
+            font=theme.font(theme.FONT_CAPTION, "bold"),
             text_color=self.TEXT_DIM,
         ).pack(side="left")
         create_help_icon(sys_hdr, SETTING_TOOLTIPS["system"]).pack(side="left", padx=(4, 0))
@@ -569,7 +612,7 @@ class ModelDetailView(ctk.CTkFrame):
             border_color=theme.BORDER_STRONG,
             border_width=1,
             text_color=self.TEXT,
-            font=ctk.CTkFont(size=12),
+            font=theme.font(theme.FONT_CAPTION),
             wrap="word",
         )
         self._cfg_sys_box.grid(row=9, column=0, columnspan=3, padx=14, pady=(0, 10), sticky="ew")
@@ -583,32 +626,37 @@ class ModelDetailView(ctk.CTkFrame):
 
         ctk.CTkButton(
             act_row,
-            text="💾 Save Defaults",
-            width=135,
+            text="Save Defaults",
+            image=icons.get_icon("check", size=16, tone="on_accent"),
+            compound="left",
+            width=136,
             height=34,
             corner_radius=6,
-            font=ctk.CTkFont(size=12, weight="bold"),
-            fg_color=self.BLUE,
-            hover_color=theme.BLUE_HOVER,
+            font=theme.font(theme.FONT_CAPTION, "bold"),
+            fg_color=theme.BLUE_BTN,
+            hover_color=theme.BLUE_BTN_HOVER,
+            text_color="#ffffff",
             command=self._save_configuration,
         ).pack(side="left", padx=(0, 8))
 
         ctk.CTkButton(
             act_row,
-            text="🧬 Bake into New Variant →",
-            width=195,
+            text="Bake into New Variant",
+            image=icons.get_icon("variant", size=16, tone="default"),
+            compound="left",
+            width=192,
             height=34,
             corner_radius=6,
-            font=ctk.CTkFont(size=12, weight="bold"),
+            font=theme.font(theme.FONT_CAPTION, "bold"),
             fg_color=theme.CARD_BG,
-            border_color=self.BLUE,
+            border_color=theme.BLUE_BTN,
             border_width=1,
-            hover_color=theme.BLUE_HOVER,
+            hover_color=theme.BLUE_BTN_HOVER,
             text_color=self.TEXT,
             command=self._bake_current_into_variant,
         ).pack(side="left")
 
-        self._cfg_status_lbl = ctk.CTkLabel(act_row, text="", font=ctk.CTkFont(size=11), text_color=self.GREEN)
+        self._cfg_status_lbl = ctk.CTkLabel(act_row, text="", font=theme.font(theme.FONT_CAPTION), text_color=self.GREEN)
         self._cfg_status_lbl.pack(side="left", padx=12)
 
         # Card 2: Live IDE Config Preview (Continue YAML)
@@ -617,21 +665,23 @@ class ModelDetailView(ctk.CTkFrame):
 
         ctk.CTkLabel(
             ide_hdr,
-            text="📋 Continue Config Preview (~/.continue/config.yaml):",
-            font=ctk.CTkFont(size=12, weight="bold"),
+            text="  Continue Config Preview (~/.continue/config.yaml):",
+            image=icons.get_icon("code", size=16, tone="blue"),
+            compound="left",
+            font=theme.font(theme.FONT_CAPTION, "bold"),
             text_color=self.TEXT,
         ).pack(side="left")
 
         ctk.CTkButton(
             ide_hdr,
             text="Open Full IDE Export...",
-            width=155,
-            height=26,
+            width=160,
+            height=28,
             corner_radius=6,
             fg_color=theme.SURFACE,
             hover_color=theme.SURFACE_HOVER,
             text_color=self.TEXT,
-            font=ctk.CTkFont(size=11),
+            font=theme.font(theme.FONT_CAPTION),
             command=self._open_vscode,
         ).pack(side="right")
 
@@ -640,25 +690,28 @@ class ModelDetailView(ctk.CTkFrame):
             height=135,
             fg_color=theme.INPUT_BG,
             text_color=theme.CODE_TEXT,
-            font=ctk.CTkFont(family="Consolas", size=12),
+            font=theme.font(theme.FONT_CAPTION, mono=True),
             wrap="none",
         )
         self._ide_preview_box.pack(fill="x", padx=6, pady=(0, 8))
 
         copy_row = ctk.CTkFrame(scroll, fg_color="transparent")
         copy_row.pack(fill="x", padx=6, pady=(0, 8))
-        self._ide_copy_lbl = ctk.CTkLabel(copy_row, text="", font=ctk.CTkFont(size=11), text_color=self.GREEN)
+        self._ide_copy_lbl = ctk.CTkLabel(copy_row, text="", font=theme.font(theme.FONT_CAPTION), text_color=self.GREEN)
         self._ide_copy_lbl.pack(side="left")
 
         ctk.CTkButton(
             copy_row,
             text="Copy YAML Snippet",
-            width=130,
-            height=28,
+            image=icons.get_icon("copy", size=15, tone="on_accent"),
+            compound="left",
+            width=155,
+            height=30,
             corner_radius=6,
-            font=ctk.CTkFont(size=11, weight="bold"),
-            fg_color=self.BLUE,
-            hover_color=theme.BLUE_HOVER,
+            font=theme.font(theme.FONT_CAPTION, "bold"),
+            fg_color=theme.BLUE_BTN,
+            hover_color=theme.BLUE_BTN_HOVER,
+            text_color="#ffffff",
             command=self._copy_ide_preview,
         ).pack(side="right")
 
@@ -680,7 +733,7 @@ class ModelDetailView(ctk.CTkFrame):
         ctk.CTkLabel(
             hdr,
             text=text,
-            font=ctk.CTkFont(size=11, weight="bold"),
+            font=theme.font(theme.FONT_CAPTION, "bold"),
             text_color=self.TEXT_DIM,
         ).pack(side="left")
         if tooltip:
@@ -703,10 +756,11 @@ class ModelDetailView(ctk.CTkFrame):
             parent,
             textvariable=var,
             placeholder_text=placeholder,
-            height=30,
+            height=32,
             fg_color=theme.INPUT_BG,
             border_color=theme.BORDER_STRONG,
             text_color=self.TEXT,
+            font=theme.font(theme.FONT_CAPTION),
         ).grid(row=label_row + 1, column=col, padx=(pad_left, pad_right), pady=(0, 8), sticky="ew")
 
     def _update_cfg_vram(self) -> None:
@@ -727,7 +781,7 @@ class ModelDetailView(ctk.CTkFrame):
                 cpu_resident_bytes=cpu_ram,
                 kv_cache_profile=kv_prof,
             )
-            lbl_text = f"💾 Est. VRAM: ~{format_bytes(est)}"
+            lbl_text = f"Est. VRAM: ~{format_bytes(est)}"
             if cpu_ram > 0:
                 lbl_text += f" (+ ~{format_bytes(cpu_ram)} CPU RAM)"
             self._cfg_vram_lbl.configure(text=lbl_text)
@@ -777,12 +831,12 @@ class ModelDetailView(ctk.CTkFrame):
         try:
             cfg = self._collect_cfg_form()
         except ValueError as exc:
-            self._cfg_status_lbl.configure(text=f"⚠ {exc}", text_color=self.AMBER)
+            self._cfg_status_lbl.configure(text=f"{exc}", text_color=self.AMBER)
             return
 
         config.set_model_config(self._model_name, cfg)
         self._refresh_ide_preview()
-        self._cfg_status_lbl.configure(text="✅ Saved model defaults!", text_color=self.GREEN)
+        self._cfg_status_lbl.configure(text="Saved model defaults!", text_color=self.GREEN)
         self.after(2500, lambda: self.winfo_exists() and self._cfg_status_lbl.configure(text=""))
 
     def _refresh_ide_preview(self) -> None:
@@ -811,14 +865,14 @@ class ModelDetailView(ctk.CTkFrame):
         content = self._ide_preview_box.get("1.0", "end").rstrip()
         self.clipboard_clear()
         self.clipboard_append(content)
-        self._ide_copy_lbl.configure(text="✅ Copied to clipboard!")
+        self._ide_copy_lbl.configure(text="Copied to clipboard!")
         self.after(2500, lambda: self.winfo_exists() and self._ide_copy_lbl.configure(text=""))
 
     def _bake_current_into_variant(self) -> None:
         try:
             overrides = self._collect_cfg_form()
         except ValueError as exc:
-            self._cfg_status_lbl.configure(text=f"⚠ {exc}", text_color=self.AMBER)
+            self._cfg_status_lbl.configure(text=f"{exc}", text_color=self.AMBER)
             return
         self._app.open_create_model_dialog(base_model=self._model_name, initial_overrides=overrides)
 
@@ -888,19 +942,14 @@ class ModelDetailView(ctk.CTkFrame):
 
     def _on_nickname_saved(self, model_name: str, new_nick: str) -> None:
         self._nickname = new_nick
-        if new_nick:
-            self._title_label.configure(text=new_nick)
-            self._sub_label.configure(text=model_name)
-        else:
-            self._title_label.configure(text=model_name)
-            self._sub_label.configure(text="")
+        self._update_title_display()
         self._refresh_ide_preview()
 
     def _add_section(self, parent, title: str, content: str, height: int = 120) -> None:
         ctk.CTkLabel(
             parent,
             text=title,
-            font=ctk.CTkFont(size=14, weight="bold"),
+            font=theme.font(theme.FONT_BODY_LG, "bold"),
             text_color=self.TEXT,
             anchor="w",
         ).pack(anchor="w", padx=12, pady=(10, 4))
@@ -909,7 +958,7 @@ class ModelDetailView(ctk.CTkFrame):
             height=height,
             fg_color=theme.INPUT_BG,
             text_color=self.TEXT_DIM,
-            font=ctk.CTkFont(family="Consolas", size=12),
+            font=theme.font(theme.FONT_CAPTION, mono=True),
             wrap="word",
         )
         box.pack(fill="x", padx=12, pady=(0, 8))
@@ -959,10 +1008,11 @@ class ModelDetailView(ctk.CTkFrame):
             self.update()
         except Exception:
             pass
-        self._copy_name_btn.configure(text="✓ Copied!", text_color=self.GREEN)
+        self._copy_name_btn.configure(text="Copied!", image=self._check_icon, text_color=self.GREEN)
         self.after(
             1500,
-            lambda: self.winfo_exists() and self._copy_name_btn.configure(text="📋 Copy Name", text_color=self.TEXT),
+            lambda: self.winfo_exists()
+            and self._copy_name_btn.configure(text="Copy Name", image=self._copy_icon, text_color=self.TEXT),
         )
 
     def _show_error(self, msg: str) -> None:
@@ -970,6 +1020,6 @@ class ModelDetailView(ctk.CTkFrame):
         ctk.CTkLabel(
             self._header_card,
             text=f"Error: {msg}",
-            font=ctk.CTkFont(size=13),
+            font=theme.font(theme.FONT_BODY),
             text_color=theme.RED,
         ).pack(padx=16, pady=12)

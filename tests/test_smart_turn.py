@@ -573,7 +573,11 @@ class TestBrainstormVoiceSyncInterruptAndStaleSession(unittest.TestCase):
             view._smart_turn_var.set(True)
             with patch.object(view._voice, "prewarm_models") as mock_prewarm:
                 view._start_voice_call()
-                mock_prewarm.assert_called_once_with(view._whisper_model_name, smart_turn=True)
+                mock_prewarm.assert_called_once_with(
+                    view._whisper_model_name,
+                    smart_turn=True,
+                    tts_engine=view._tts_engine,
+                )
 
             # Muted PTT warns instead of recording empty frames
             view._muted = True

@@ -7,7 +7,7 @@ from typing import Any, Callable
 import customtkinter as ctk
 
 from ollama_gui.services.model_manager import ModelManager
-from ollama_gui.utils import config, theme
+from ollama_gui.utils import config, icons, theme
 from ollama_gui.utils.formatting import estimate_vram_bytes, format_bytes, format_ctx_short
 from ollama_gui.utils.hardware import get_gpu_info
 from ollama_gui.utils.threading_utils import run_in_thread
@@ -72,7 +72,7 @@ class LaunchDialog(ctk.CTkToplevel):
 
         self._saved_cfg = config.get_model_config(model_name)
         self._build()
-        theme.center_window(self, master, 560, 650)
+        theme.center_window(self, master, 580, 680)
         self._probe_gpu_async()
         self._probe_details_async()
 
@@ -116,11 +116,13 @@ class LaunchDialog(ctk.CTkToplevel):
         header = ctk.CTkFrame(self, fg_color="transparent")
         header.pack(fill="x", padx=24, pady=(18, 10))
 
-        title = f"▶ Launch: {self._nickname}" if self._nickname else "▶ Launch Model"
+        title = f"  Launch: {self._nickname}" if self._nickname else "  Launch Model"
         ctk.CTkLabel(
             header,
             text=title,
-            font=ctk.CTkFont(size=18, weight="bold"),
+            image=icons.get_icon("play", size=18, tone="blue"),
+            compound="left",
+            font=theme.font(18, "bold"),
             text_color=self.TEXT,
             anchor="w",
         ).pack(anchor="w")
@@ -128,7 +130,7 @@ class LaunchDialog(ctk.CTkToplevel):
         ctk.CTkLabel(
             header,
             text=self._model_name,
-            font=ctk.CTkFont(size=11),
+            font=theme.font(theme.FONT_CAPTION),
             text_color=self.TEXT_DIM,
             anchor="w",
         ).pack(anchor="w", pady=(2, 0))
@@ -152,7 +154,7 @@ class LaunchDialog(ctk.CTkToplevel):
         ctk.CTkLabel(
             ctx_hdr,
             text="Context Window (num_ctx)",
-            font=ctk.CTkFont(size=13, weight="bold"),
+            font=theme.font(theme.FONT_BODY, "bold"),
             text_color=self.TEXT,
         ).pack(side="left")
 
@@ -162,14 +164,14 @@ class LaunchDialog(ctk.CTkToplevel):
             ctk.CTkLabel(
                 ctx_hdr,
                 text=max_lbl,
-                font=ctk.CTkFont(size=11),
+                font=theme.font(theme.FONT_CAPTION),
                 text_color=self.AMBER,
             ).pack(side="right")
 
         ctk.CTkLabel(
             ctx_section,
             text="Pick a preset or enter any custom token count for VSCode & Chat.",
-            font=ctk.CTkFont(size=11),
+            font=theme.font(theme.FONT_CAPTION),
             text_color=self.TEXT_DIM,
         ).pack(anchor="w", pady=(2, 6))
 
@@ -199,7 +201,7 @@ class LaunchDialog(ctk.CTkToplevel):
             button_color=theme.SURFACE_HOVER,
             button_hover_color=theme.BLUE,
             text_color=self.TEXT,
-            font=ctk.CTkFont(size=12),
+            font=theme.font(theme.FONT_CAPTION),
             command=lambda _: self._update_vram_estimate(),
         )
         self._ctx_menu.pack(fill="x")
@@ -207,7 +209,7 @@ class LaunchDialog(ctk.CTkToplevel):
         self._vram_est_lbl = ctk.CTkLabel(
             ctx_section,
             text="",
-            font=ctk.CTkFont(size=11),
+            font=theme.font(theme.FONT_CAPTION),
             text_color=self.TEXT_DIM,
             anchor="w",
         )
@@ -223,14 +225,14 @@ class LaunchDialog(ctk.CTkToplevel):
         ctk.CTkLabel(
             keep_section,
             text="Keep in Memory Duration",
-            font=ctk.CTkFont(size=13, weight="bold"),
+            font=theme.font(theme.FONT_BODY, "bold"),
             text_color=self.TEXT,
         ).pack(anchor="w")
 
         ctk.CTkLabel(
             keep_section,
             text="How long the model stays loaded in VRAM waiting for requests.",
-            font=ctk.CTkFont(size=11),
+            font=theme.font(theme.FONT_CAPTION),
             text_color=self.TEXT_DIM,
         ).pack(anchor="w", pady=(2, 6))
 
@@ -252,7 +254,7 @@ class LaunchDialog(ctk.CTkToplevel):
             button_color=theme.SURFACE_HOVER,
             button_hover_color=theme.BLUE,
             text_color=self.TEXT,
-            font=ctk.CTkFont(size=12),
+            font=theme.font(theme.FONT_CAPTION),
         ).pack(fill="x")
 
         # Separator
@@ -265,14 +267,14 @@ class LaunchDialog(ctk.CTkToplevel):
         ctk.CTkLabel(
             eff_section,
             text="Default Reasoning / Thinking Effort",
-            font=ctk.CTkFont(size=13, weight="bold"),
+            font=theme.font(theme.FONT_BODY, "bold"),
             text_color=self.TEXT,
         ).pack(anchor="w")
 
         ctk.CTkLabel(
             eff_section,
             text="Saved default effort used by Chat & Benchmark (for thinking-capable models).",
-            font=ctk.CTkFont(size=11),
+            font=theme.font(theme.FONT_CAPTION),
             text_color=self.TEXT_DIM,
         ).pack(anchor="w", pady=(2, 6))
 
@@ -294,7 +296,7 @@ class LaunchDialog(ctk.CTkToplevel):
             button_color=theme.SURFACE_HOVER,
             button_hover_color=theme.BLUE,
             text_color=self.TEXT,
-            font=ctk.CTkFont(size=12),
+            font=theme.font(theme.FONT_CAPTION),
         ).pack(fill="x")
 
         # Save as preferred defaults checkbox
@@ -303,7 +305,7 @@ class LaunchDialog(ctk.CTkToplevel):
             eff_section,
             text="Remember context, keep-alive, and effort defaults for this model",
             variable=self._save_pref_var,
-            font=ctk.CTkFont(size=11),
+            font=theme.font(theme.FONT_CAPTION),
             text_color=self.TEXT_DIM,
             fg_color=self.BLUE,
             hover_color=theme.BLUE_HOVER,
@@ -318,7 +320,7 @@ class LaunchDialog(ctk.CTkToplevel):
             eff_section,
             text="Disable mmap (prevent duplicate RAM usage on Windows)",
             variable=self._disable_mmap_var,
-            font=ctk.CTkFont(size=11),
+            font=theme.font(theme.FONT_CAPTION),
             text_color=self.TEXT_DIM,
             fg_color=self.BLUE,
             hover_color=theme.BLUE_HOVER,
@@ -338,7 +340,7 @@ class LaunchDialog(ctk.CTkToplevel):
         self._status_label = ctk.CTkLabel(
             self,
             text="",
-            font=ctk.CTkFont(size=12),
+            font=theme.font(theme.FONT_CAPTION),
             text_color=self.GREEN,
         )
         self._status_label.pack(pady=(0, 4))
@@ -356,33 +358,39 @@ class LaunchDialog(ctk.CTkToplevel):
             fg_color=theme.SURFACE,
             hover_color=theme.SURFACE_HOVER,
             text_color=self.TEXT,
+            font=theme.font(theme.FONT_CAPTION),
             command=self.destroy,
         )
         self._cancel_btn.pack(side="left")
 
         self._chat_btn = ctk.CTkButton(
             btn_row,
-            text="💬 Launch & Chat",
+            text="Launch & Chat",
+            image=icons.get_icon("chat", size=15, tone="default"),
+            compound="left",
             height=38,
             corner_radius=8,
             fg_color=theme.SURFACE,
             border_color=self.BLUE,
             border_width=1,
-            hover_color=theme.BLUE_HOVER,
+            hover_color=theme.SURFACE_HOVER,
             text_color=self.TEXT,
-            font=ctk.CTkFont(size=12, weight="bold"),
+            font=theme.font(theme.FONT_CAPTION, "bold"),
             command=lambda: self._do_launch(open_chat=True),
         )
         self._chat_btn.pack(side="right", padx=(8, 0))
 
         self._launch_btn = ctk.CTkButton(
             btn_row,
-            text="⚡ Load for VSCode",
+            text="Load for VSCode",
+            image=icons.get_icon("automations", size=15, tone="on_accent"),
+            compound="left",
             height=38,
             corner_radius=8,
-            fg_color=self.BLUE,
-            hover_color=theme.BLUE_HOVER,
-            font=ctk.CTkFont(size=12, weight="bold"),
+            fg_color=theme.BLUE_BTN,
+            hover_color=theme.BLUE_BTN_HOVER,
+            text_color="#ffffff",
+            font=theme.font(theme.FONT_CAPTION, "bold"),
             command=lambda: self._do_launch(open_chat=False),
         )
         self._launch_btn.pack(side="right")
@@ -480,11 +488,11 @@ class LaunchDialog(ctk.CTkToplevel):
                 extra_opts[k] = self._saved_cfg[k]
 
         self._launching = True
-        self._launch_btn.configure(state="disabled", text="Loading weights...")
+        self._launch_btn.configure(state="disabled", text="Loading weights...", image=None)
         self._chat_btn.configure(state="disabled")
         self._cancel_btn.configure(state="disabled")
         self._status_label.configure(
-            text="⚡ Preloading model weights & allocating VRAM...",
+            text="Preloading model weights & allocating VRAM...",
             text_color=self.BLUE,
         )
 
@@ -521,7 +529,11 @@ class LaunchDialog(ctk.CTkToplevel):
         if not self.winfo_exists():
             return
         self._launching = False
-        self._launch_btn.configure(state="normal", text="⚡ Load for VSCode")
+        self._launch_btn.configure(
+            state="normal",
+            text="Load for VSCode",
+            image=icons.get_icon("automations", size=15, tone="on_accent"),
+        )
         self._chat_btn.configure(state="normal")
         self._cancel_btn.configure(state="normal")
         self._status_label.configure(

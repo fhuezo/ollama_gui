@@ -623,6 +623,38 @@ class TestPrewarmModels(unittest.TestCase):
             self.assertIn("__kokoro__", eng._prewarm_started)
             self.assertIn("__smart_turn__", eng._prewarm_started)
 
+    def test_prewarm_pocket_failure_discards_key_for_retry(self) -> None:
+        eng = VoiceEngine()
+        pocket_attempts = 0
+        first_fail = threading.Event()
+        retry_ok = threading.Event()
+
+        def _flaky_pocket():
+            nonlocal pocket_attempts
+            pocket_attempts += 1
+            if pocket_attempts == 1:
+                first_fail.set()
+                raise RuntimeError("pocket load failed")
+            retry_ok.set()
+            return object()
+
+        with (
+            patch.object(eng, "load_stt", return_value=object()),
+            patch.object(eng, "is_kokoro_ready", return_value=False),
+            patch.object(eng, "is_pocket_ready", return_value=True),
+            patch.object(eng, "load_pocket", side_effect=_flaky_pocket),
+        ):
+            eng.prewarm_models("small.en", tts_engine="pocket")
+            self.assertTrue(first_fail.wait(timeout=2.0))
+            time.sleep(0.05)
+            self.assertNotIn("__pocket__", eng._prewarm_started)
+
+            eng.prewarm_models("small.en", tts_engine="pocket")
+            self.assertTrue(retry_ok.wait(timeout=2.0))
+            time.sleep(0.05)
+            self.assertEqual(pocket_attempts, 2)
+            self.assertIn("__pocket__", eng._prewarm_started)
+
 
 class TestHotkeys(unittest.TestCase):
     """Verify hotkey parsing and independent GlobalHotkeyManager instances."""
