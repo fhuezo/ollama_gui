@@ -297,6 +297,21 @@ class BrainstormSettingsDialog(ctk.CTkToplevel):
         self._add_switch_row(
             sw_card,
             row=2,
+            label="Smart Turn (Intonation)",
+            description="Use Smart Turn v3.2 (CPU ONNX, ~8 MB) to detect end-of-turn intonation.",
+            state_key="smart_turn",
+            callback_key="on_smart_turn",
+            default=True,
+            tooltip=(
+                "Smart Turn v3.2 (CPU ONNX, ~8 MB)\n\n"
+                "Listens to your cadence and intonation on pauses so complete sentences "
+                "send quickly (~0.38s) while trailing thoughts stay open instead of cutting you off."
+            ),
+            progress_color=theme.GREEN,
+        )
+        self._add_switch_row(
+            sw_card,
+            row=3,
             label="Speak Replies Aloud",
             description="Stream assistant sentences to Kokoro CPU TTS.",
             state_key="speak",
@@ -307,7 +322,7 @@ class BrainstormSettingsDialog(ctk.CTkToplevel):
         )
         self._add_switch_row(
             sw_card,
-            row=3,
+            row=4,
             label="Sync Text with Speech",
             description="Reveal transcript sentences in lockstep with spoken audio.",
             state_key="voice_sync",
@@ -318,7 +333,7 @@ class BrainstormSettingsDialog(ctk.CTkToplevel):
         )
         self._add_switch_row(
             sw_card,
-            row=4,
+            row=5,
             label="Voice Barge-In",
             description="Interrupt assistant speech automatically when you start talking.",
             state_key="barge_in",
@@ -329,7 +344,7 @@ class BrainstormSettingsDialog(ctk.CTkToplevel):
         )
         self._add_switch_row(
             sw_card,
-            row=5,
+            row=6,
             label="Audio Chimes",
             description="Play subtle earcons on speech lock-on, barge-in, and tools.",
             state_key="chimes",
@@ -775,10 +790,11 @@ class BrainstormSettingsDialog(ctk.CTkToplevel):
         # 2. Local Voice Models
         weights_card = self._make_section_card(scroll, "Local Voice Weights")
         kokoro_ready = bool(self._state.get("kokoro_ready", True))
+        smart_turn_ready = bool(self._state.get("smart_turn_ready", False))
         if not kokoro_ready:
             status_txt = str(
                 self._state.get("kokoro_status")
-                or "Kokoro CPU TTS voice pack not downloaded yet (Whisper downloads on first use)."
+                or "Kokoro CPU TTS voice pack not downloaded yet (Whisper & Smart Turn download automatically on use)."
             )
             ctk.CTkLabel(
                 weights_card,
@@ -809,17 +825,24 @@ class BrainstormSettingsDialog(ctk.CTkToplevel):
                 "Downloads Kokoro ONNX v1.0 (~337 MB) for CPU TTS into ~/.ollama_gui/voice_models/.",
             )
         else:
+            badge_text = (
+                "✓ Local voice models ready"
+                if smart_turn_ready
+                else "✓ Kokoro ready · Smart Turn (~8 MB) downloads automatically when enabled"
+            )
             badge = ctk.CTkLabel(
                 weights_card,
-                text="✓ Local voice models ready",
+                text=badge_text,
                 font=ctk.CTkFont(size=12, weight="bold"),
                 fg_color=theme.GREEN_PILL_BG,
                 text_color=theme.GREEN_PILL_FG,
                 corner_radius=8,
                 padx=12,
                 pady=6,
+                wraplength=540,
+                justify="left",
             )
-            badge.grid(row=1, column=0, sticky="w", padx=14, pady=(2, 12))
+            badge.grid(row=1, column=0, columnspan=3, sticky="w", padx=14, pady=(2, 12))
             self._widgets["kokoro_ready_badge"] = badge
 
     def _add_action_row(

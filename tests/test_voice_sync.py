@@ -161,9 +161,66 @@ class TestMicMute(unittest.TestCase):
         self.assertEqual(len(audio), 0)
 
     @unittest.skipIf(np is None, "numpy is not installed")
-    def test_hands_free_muted_emits_zero_and_cancels_active_utterance(self) -> None:
+    def test_hands_free_muted_flushes_active_utterance_when_long_enough(self) -> None:
         eng = VoiceEngine()
         levels: list[float] = []
+        speech_started = threading.Event()
+        cancelled_ev = threading.Event()
+        utterance_ev = threading.Event()
+        utterances: list[object] = []
+
+        def _on_utt(audio) -> None:
+            utterances.append(audio)
+            utterance_ev.set()
+
+        mock_stream = MagicMock()
+        mock_sd = SimpleNamespace(
+            InputStream=MagicMock(return_value=mock_stream),
+            query_devices=MagicMock(return_value={"name": "Fake Mic"}),
+        )
+
+        with (
+            patch.dict(sys.modules, {"sounddevice": mock_sd}),
+            patch(
+                "ollama_gui.services.voice_engine.SileroStreamVAD.ensure_session",
+                side_effect=RuntimeError("no silero"),
+            ),
+        ):
+            eng.start_hands_free(
+                device_index=None,
+                threshold_getter=lambda: 0.01,
+                silence_getter=lambda: 1.0,
+                on_level=levels.append,
+                on_speech_start=speech_started.set,
+                on_utterance_audio=_on_utt,
+                on_speech_cancelled=cancelled_ev.set,
+            )
+            cb = mock_sd.InputStream.call_args.kwargs["callback"]
+
+            # Feed >= 0.25s of speech (10 frames * 32ms = 0.32s)
+            loud = np.ones((512, 1), dtype=np.float32) * 0.25
+            for _ in range(10):
+                cb(loud, 512, None, None)
+            self.assertTrue(speech_started.wait(timeout=2.0))
+            time.sleep(0.05)
+
+            # Mute mid-utterance: callback emits 0.0 and worker flushes buffered speech to STT
+            eng.set_muted(True)
+            time.sleep(0.08)
+            cb(loud, 512, None, None)
+
+            self.assertTrue(utterance_ev.wait(timeout=2.0))
+            self.assertEqual(levels[-1], 0.0)
+            self.assertEqual(len(utterances), 1)
+            self.assertGreaterEqual(len(utterances[0]), int(16000 * 0.25))  # type: ignore[arg-type]
+            self.assertFalse(cancelled_ev.is_set())
+            eng.stop_hands_free()
+
+    @unittest.skipIf(np is None, "numpy is not installed")
+    def test_hands_free_muted_emits_zero_and_cancels_short_blip(self) -> None:
+        eng = VoiceEngine()
+        levels: list[float] = []
+        speech_started = threading.Event()
         cancelled_ev = threading.Event()
         utterances: list[object] = []
 
@@ -185,19 +242,20 @@ class TestMicMute(unittest.TestCase):
                 threshold_getter=lambda: 0.01,
                 silence_getter=lambda: 1.0,
                 on_level=levels.append,
-                on_speech_start=None,
+                on_speech_start=speech_started.set,
                 on_utterance_audio=utterances.append,
                 on_speech_cancelled=cancelled_ev.set,
             )
             cb = mock_sd.InputStream.call_args.kwargs["callback"]
 
-            # Feed speech frames to enter active utterance (>120ms @ 32ms/frame -> 5 frames)
+            # Feed < 0.25s speech blip (6 frames * 32ms = 0.192s)
             loud = np.ones((512, 1), dtype=np.float32) * 0.25
             for _ in range(6):
                 cb(loud, 512, None, None)
-                time.sleep(0.01)
+            self.assertTrue(speech_started.wait(timeout=2.0))
+            time.sleep(0.05)
 
-            # Mute mid-utterance: callback must emit 0.0 and worker must cancel utterance
+            # Mute mid-blip: callback must emit 0.0 and worker must cancel cleanly without dispatching
             eng.set_muted(True)
             time.sleep(0.08)
             cb(loud, 512, None, None)

@@ -1,0 +1,379 @@
+"""Unit tests for Smart Turn v3.2 feature extraction, ONNX inference, and VAD gating."""
+
+from __future__ import annotations
+
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
+
+import customtkinter as ctk
+
+from ollama_gui.models.data_models import LocalModel
+from ollama_gui.services.brainstorm_store import BrainstormStore
+from ollama_gui.services.smart_turn import (
+    SMART_TURN_CHUNK_SECONDS,
+    SMART_TURN_SAMPLE_RATE,
+    SmartTurnDetector,
+    compute_whisper_log_mel_features,
+    truncate_audio_to_last_n_seconds,
+)
+from ollama_gui.services.voice_engine import VoiceEngine
+from ollama_gui.utils import config
+
+try:
+    import numpy as np
+except ImportError:
+    np = None  # type: ignore[assignment]
+
+
+@unittest.skipIf(np is None, "numpy is not installed")
+class TestTruncateAudio(unittest.TestCase):
+    """Verify audio truncation and left zero-padding to 8 seconds @ 16 kHz."""
+
+    def test_short_audio_left_zero_padded(self) -> None:
+        short = np.arange(1, 1001, dtype=np.float32)
+        out = truncate_audio_to_last_n_seconds(short, n_seconds=8, sample_rate=16000)
+        self.assertEqual(out.shape, (128000,))
+        self.assertEqual(out.dtype, np.float32)
+        self.assertTrue(np.all(out[: 128000 - 1000] == 0.0))
+        self.assertTrue(np.array_equal(out[-1000:], short))
+
+    def test_long_audio_keeps_trailing_8_seconds(self) -> None:
+        long_audio = np.arange(200000, dtype=np.float32)
+        out = truncate_audio_to_last_n_seconds(
+            long_audio,
+            n_seconds=SMART_TURN_CHUNK_SECONDS,
+            sample_rate=SMART_TURN_SAMPLE_RATE,
+        )
+        self.assertEqual(out.shape, (128000,))
+        self.assertEqual(out.dtype, np.float32)
+        self.assertTrue(np.array_equal(out, long_audio[-128000:]))
+
+
+@unittest.skipIf(np is None, "numpy is not installed")
+class TestWhisperLogMelFeatures(unittest.TestCase):
+    """Verify pure-NumPy Whisper log-mel spectrogram shape, stability, and invariance."""
+
+    def test_shape_dtype_finite_and_deterministic(self) -> None:
+        t = np.linspace(0.0, 2.0, 32000, endpoint=False, dtype=np.float32)
+        sine = (0.3 * np.sin(2.0 * np.pi * 440.0 * t)).astype(np.float32)
+        feat1 = compute_whisper_log_mel_features(sine)
+        feat2 = compute_whisper_log_mel_features(sine)
+
+        self.assertEqual(feat1.shape, (80, 800))
+        self.assertEqual(feat1.dtype, np.float32)
+        self.assertTrue(np.all(np.isfinite(feat1)))
+        self.assertTrue(np.array_equal(feat1, feat2))
+
+        silence_feat = compute_whisper_log_mel_features(np.zeros(16000, dtype=np.float32))
+        self.assertEqual(silence_feat.shape, (80, 800))
+        self.assertEqual(silence_feat.dtype, np.float32)
+        self.assertTrue(np.all(np.isfinite(silence_feat)))
+
+    def test_normalization_invariance(self) -> None:
+        t = np.linspace(0.0, 8.0, 128000, endpoint=False, dtype=np.float32)
+        base = (0.25 * np.sin(2.0 * np.pi * 300.0 * t) + 0.1 * np.cos(2.0 * np.pi * 1200.0 * t)).astype(
+            np.float32
+        )
+        quiet = (base * 0.1).astype(np.float32)
+        loud = (base * 3.0).astype(np.float32)
+
+        feat_quiet = compute_whisper_log_mel_features(quiet, do_normalize=True)
+        feat_loud = compute_whisper_log_mel_features(loud, do_normalize=True)
+        self.assertTrue(np.allclose(feat_quiet, feat_loud, atol=1e-4))
+
+        raw_quiet = compute_whisper_log_mel_features(quiet, do_normalize=False)
+        raw_loud = compute_whisper_log_mel_features(loud, do_normalize=False)
+        self.assertFalse(np.allclose(raw_quiet, raw_loud, atol=1e-2))
+
+
+@unittest.skipIf(np is None, "numpy is not installed")
+class TestSmartTurnDetector(unittest.TestCase):
+    """Verify SmartTurnDetector inference wiring with a mocked ONNX session."""
+
+    def test_predict_endpoint_input_shape_and_threshold(self) -> None:
+        captured: dict[str, object] = {}
+
+        class _FakeSession:
+            def __init__(self, prob: float) -> None:
+                self.prob = prob
+
+            def run(self, output_names, inputs):
+                captured["output_names"] = output_names
+                captured["inputs"] = inputs
+                return [np.array([[self.prob]], dtype=np.float32)]
+
+        audio = np.sin(np.linspace(0.0, 40.0, 16000, dtype=np.float32)).astype(np.float32)
+
+        det_complete = SmartTurnDetector(model_path=Path("nonexistent.onnx"), session=_FakeSession(0.88))
+        self.assertTrue(det_complete.is_ready())
+        complete, prob = det_complete.predict_endpoint(audio)
+        self.assertTrue(complete)
+        self.assertAlmostEqual(prob, 0.88, places=5)
+
+        inputs = captured["inputs"]
+        assert isinstance(inputs, dict)
+        self.assertEqual(list(inputs.keys()), ["input_features"])
+        arr = inputs["input_features"]
+        self.assertEqual(arr.shape, (1, 80, 800))
+        self.assertEqual(arr.dtype, np.float32)
+
+        det_incomplete = SmartTurnDetector(model_path=Path("nonexistent.onnx"), session=_FakeSession(0.18))
+        complete2, prob2 = det_incomplete.predict_endpoint(audio)
+        self.assertFalse(complete2)
+        self.assertAlmostEqual(prob2, 0.18, places=5)
+
+        det_boundary = SmartTurnDetector(model_path=Path("nonexistent.onnx"), session=_FakeSession(0.50))
+        complete3, prob3 = det_boundary.predict_endpoint(audio, threshold=0.50)
+        self.assertTrue(complete3)
+        self.assertAlmostEqual(prob3, 0.50, places=5)
+
+
+@unittest.skipIf(np is None, "numpy is not installed")
+class TestSmartTurnHandsFreeIntegration(unittest.TestCase):
+    """Verify two-stage Smart Turn pause gate inside VoiceEngine.start_hands_free."""
+
+    def test_complete_intonation_ends_turn_early_at_quick_stage(self) -> None:
+        eng = VoiceEngine()
+        utterances: list[np.ndarray] = []
+        done_ev = threading.Event()
+        speech_started = threading.Event()
+
+        def _on_utt(audio) -> None:
+            utterances.append(audio)
+            done_ev.set()
+
+        mock_stream = MagicMock()
+        mock_sd = SimpleNamespace(
+            InputStream=MagicMock(return_value=mock_stream),
+            query_devices=MagicMock(return_value={"name": "Fake Mic"}),
+        )
+
+        eng._smart_turn.is_ready = MagicMock(return_value=True)
+        eng._smart_turn.predict_endpoint = MagicMock(return_value=(True, 0.88))
+
+        with (
+            patch.dict(sys.modules, {"sounddevice": mock_sd}),
+            patch(
+                "ollama_gui.services.voice_engine.SileroStreamVAD.ensure_session",
+                side_effect=RuntimeError("use adaptive"),
+            ),
+        ):
+            eng.start_hands_free(
+                device_index=None,
+                threshold_getter=lambda: 0.01,
+                silence_getter=lambda: 1.2,
+                on_level=None,
+                on_speech_start=speech_started.set,
+                on_utterance_audio=_on_utt,
+                smart_turn_getter=lambda: True,
+            )
+            cb = mock_sd.InputStream.call_args.kwargs["callback"]
+
+            loud = np.ones((512, 1), dtype=np.float32) * 0.25
+            silent = np.zeros((512, 1), dtype=np.float32)
+
+            # 18 frames * 32 ms = 0.576 s (>= 0.35 s buffered speech)
+            for _ in range(18):
+                cb(loud, 512, None, None)
+            self.assertTrue(speech_started.wait(timeout=2.0))
+
+            # 13 silent frames * 32 ms = 0.416 s (hits ~0.38 s quick check, well before 1.2 s)
+            for _ in range(13):
+                cb(silent, 512, None, None)
+
+            self.assertTrue(done_ev.wait(timeout=2.0))
+            eng.stop_hands_free()
+
+        self.assertEqual(len(utterances), 1)
+        eng._smart_turn.predict_endpoint.assert_called_once()
+
+    def test_incomplete_intonation_holds_past_pause_and_merges_resumed_speech(self) -> None:
+        eng = VoiceEngine()
+        utterances: list[np.ndarray] = []
+        done_ev = threading.Event()
+        speech_started = threading.Event()
+        check_probs = [0.18, 0.18, 0.91]
+        check_idx = 0
+        checks_done = 0
+        two_checks_ev = threading.Event()
+
+        def _fake_predict(_audio, threshold=0.50):
+            nonlocal check_idx, checks_done
+            prob = check_probs[min(check_idx, len(check_probs) - 1)]
+            check_idx += 1
+            checks_done += 1
+            if checks_done >= 2:
+                two_checks_ev.set()
+            return (prob >= threshold, prob)
+
+        def _on_utt(audio) -> None:
+            utterances.append(audio)
+            done_ev.set()
+
+        mock_stream = MagicMock()
+        mock_sd = SimpleNamespace(
+            InputStream=MagicMock(return_value=mock_stream),
+            query_devices=MagicMock(return_value={"name": "Fake Mic"}),
+        )
+
+        eng._smart_turn.is_ready = MagicMock(return_value=True)
+        eng._smart_turn.predict_endpoint = MagicMock(side_effect=_fake_predict)
+
+        with (
+            patch.dict(sys.modules, {"sounddevice": mock_sd}),
+            patch(
+                "ollama_gui.services.voice_engine.SileroStreamVAD.ensure_session",
+                side_effect=RuntimeError("use adaptive"),
+            ),
+        ):
+            eng.start_hands_free(
+                device_index=None,
+                threshold_getter=lambda: 0.01,
+                silence_getter=lambda: 1.2,
+                on_level=None,
+                on_speech_start=speech_started.set,
+                on_utterance_audio=_on_utt,
+                smart_turn_getter=lambda: True,
+            )
+            cb = mock_sd.InputStream.call_args.kwargs["callback"]
+
+            loud = np.ones((512, 1), dtype=np.float32) * 0.25
+            silent = np.zeros((512, 1), dtype=np.float32)
+
+            # Segment 1: 18 loud frames (0.576 s)
+            for _ in range(18):
+                cb(loud, 512, None, None)
+            self.assertTrue(speech_started.wait(timeout=2.0))
+
+            # Pause: 40 silent frames (1.28 s > 0.38 s AND > 1.2 s) -> both quick & mid checks return 0.18
+            for _ in range(40):
+                cb(silent, 512, None, None)
+            self.assertTrue(two_checks_ev.wait(timeout=2.0))
+            time.sleep(0.05)
+            self.assertEqual(utterances, [])
+
+            # Resumed speech: 10 loud frames (0.32 s), resets Smart Turn gates
+            for _ in range(10):
+                cb(loud, 512, None, None)
+
+            # Final pause: 13 silent frames (0.416 s) -> quick check gets 0.91 and finishes single utterance
+            for _ in range(13):
+                cb(silent, 512, None, None)
+
+            self.assertTrue(done_ev.wait(timeout=2.0))
+            eng.stop_hands_free()
+
+        self.assertEqual(len(utterances), 1)
+        self.assertGreaterEqual(len(utterances[0]), (18 + 40 + 10) * 512)
+        self.assertEqual(checks_done, 3)
+
+
+@unittest.skipIf(np is None, "numpy is not installed")
+class TestBrainstormViewMuteFlushAndSmartTurnWiring(unittest.TestCase):
+    """Headless BrainstormView tests for mute-flush safety and Smart Turn UI wiring."""
+
+    def test_muted_view_still_transcribes_and_sends_flushed_utterance(self) -> None:
+        from ollama_gui.views.brainstorm_view import BrainstormView
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = Path(tmpdir)
+            orig_dir, orig_file, orig_cache = config._CONFIG_DIR, config._CONFIG_FILE, config._config
+            config._CONFIG_DIR = tmp_path
+            config._CONFIG_FILE = tmp_path / "config.json"
+            config._config = None
+
+            root = ctk.CTk()
+            root.withdraw()
+            view = None
+            try:
+                fake_app = MagicMock()
+                fake_app.mcp_manager = MagicMock()
+                fake_app.mcp_manager.list_servers.return_value = []
+                fake_app.model_manager.refresh_models.return_value = [
+                    LocalModel(
+                        name="gemma4:latest",
+                        size=1000,
+                        size_display="1.0 KB",
+                        digest="sha256:gemma4",
+                        modified_at="2026-01-01T00:00:00Z",
+                    )
+                ]
+                store = BrainstormStore(store_file=tmp_path / "threads.json")
+                with (
+                    patch("ollama_gui.views.brainstorm_view.BrainstormStore", return_value=store),
+                    patch("ollama_gui.views.brainstorm_view.GlobalHotkeyManager") as mock_hk,
+                    patch.object(BrainstormView, "_refresh_audio_devices"),
+                    patch(
+                        "ollama_gui.views.brainstorm_view.run_in_thread",
+                        side_effect=lambda fn, on_success=None, on_error=None: (
+                            on_success(fn()) if on_success else fn()
+                        ),
+                    ),
+                ):
+                    mock_hk.return_value.start.return_value = (False, "disabled")
+                    view = BrainstormView(root, app=fake_app)
+                    view._deps_ok = True
+                    view._in_call = True
+                    turn_id_before_mute = view._turn_id
+
+                    # Mute mid-session: must NOT increment _turn_id
+                    view._toggle_mic_mute()
+                    self.assertTrue(view._muted)
+                    self.assertTrue(view._voice.is_muted)
+                    self.assertEqual(view._turn_id, turn_id_before_mute)
+
+                    audio = np.ones(8000, dtype=np.float32) * 0.2
+                    with (
+                        patch.object(
+                            view._voice,
+                            "transcribe_audio",
+                            return_value=("hello while muting", 0.14),
+                        ) as mock_stt,
+                        patch.object(view, "_start_turn") as mock_start_turn,
+                    ):
+                        view._on_hands_free_utterance(audio)
+                        root.update()
+
+                        mock_stt.assert_called_once()
+                        mock_start_turn.assert_called_once_with("hello while muting")
+                        self.assertTrue(view._muted)
+                        self.assertTrue(view._voice.is_muted)
+
+                    # Smart Turn toggle persists and triggers download + load when not ready
+                    with (
+                        patch.object(view._voice, "is_smart_turn_ready", side_effect=[False, True, True]),
+                        patch.object(view._voice, "download_smart_turn") as mock_dl,
+                        patch.object(view._voice, "load_smart_turn") as mock_load,
+                    ):
+                        view._on_smart_turn_toggled(False)
+                        self.assertFalse(view._smart_turn_var.get())
+                        self.assertIs(config.get("brainstorm_smart_turn"), False)
+
+                        view._on_smart_turn_toggled(True)
+                        self.assertTrue(view._smart_turn_var.get())
+                        self.assertIs(config.get("brainstorm_smart_turn"), True)
+                        mock_dl.assert_called_once()
+                        mock_load.assert_called_once()
+            finally:
+                if view is not None:
+                    try:
+                        view.shutdown()
+                    except Exception:
+                        pass
+                try:
+                    root.destroy()
+                except Exception:
+                    pass
+                config._CONFIG_DIR = orig_dir
+                config._CONFIG_FILE = orig_file
+                config._config = orig_cache
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -58,6 +58,7 @@ _DEFAULTS: dict[str, Any] = {
     "brainstorm_tools_enabled": True,
     "brainstorm_chimes": True,
     "brainstorm_voice_sync": True,
+    "brainstorm_smart_turn": True,
     "brainstorm_mute_hotkey": "Ctrl+Shift+M",
     "brainstorm_persona": "Collaborative Partner",
     "brainstorm_active_skills": [],
@@ -147,6 +148,8 @@ def load() -> dict[str, Any]:
             _config["brainstorm_temperature"] = ""
         if not isinstance(_config.get("disable_mmap"), bool):
             _config["disable_mmap"] = sys.platform == "win32"
+        raw_smart_turn = _config.get("brainstorm_smart_turn", True)
+        _config["brainstorm_smart_turn"] = raw_smart_turn if isinstance(raw_smart_turn, bool) else True
         return _config.copy()
 
 

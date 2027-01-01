@@ -10,9 +10,11 @@ import customtkinter as ctk
 from ollama_gui.views.components.brainstorm_settings_dialog import BrainstormSettingsDialog
 
 
-def _sample_state(*, kokoro_ready: bool = True) -> dict[str, Any]:
+def _sample_state(*, kokoro_ready: bool = True, smart_turn_ready: bool = True) -> dict[str, Any]:
     return {
         "hands_free": True,
+        "smart_turn": True,
+        "smart_turn_ready": smart_turn_ready,
         "speak": True,
         "voice_sync": False,
         "barge_in": True,
@@ -70,6 +72,8 @@ class TestBrainstormSettingsDialog(unittest.TestCase):
         self.assertTrue(dlg.winfo_exists())
         self.assertEqual(dlg._vad_lbl.cget("text"), "VAD 0.45")
         self.assertIn("kokoro_ready_badge", dlg._widgets)
+        self.assertEqual(dlg._widgets["kokoro_ready_badge"].cget("text"), "✓ Local voice models ready")
+        self.assertIn("smart_turn", dlg._widgets)
 
         for tab_name in ("Voice & Audio", "Agent & Models", "Actions & Export"):
             dlg._tabview.set(tab_name)
@@ -80,12 +84,23 @@ class TestBrainstormSettingsDialog(unittest.TestCase):
         self.root.update()
         self.assertFalse(dlg.winfo_exists())
 
+        dlg2 = BrainstormSettingsDialog(
+            self.root,
+            state=_sample_state(kokoro_ready=True, smart_turn_ready=False),
+            callbacks={},
+        )
+        self.root.update()
+        self.assertIn("Smart Turn (~8 MB)", dlg2._widgets["kokoro_ready_badge"].cget("text"))
+        dlg2._close()
+        self.root.update()
+
     def test_toggles_menus_and_slider_invoke_callbacks(self) -> None:
         events: list[tuple[str, Any]] = []
         callbacks = {
             name: (lambda val, n=name: events.append((n, val)))
             for name in (
                 "on_hands_free",
+                "on_smart_turn",
                 "on_speak",
                 "on_voice_sync",
                 "on_barge_in",
@@ -111,6 +126,7 @@ class TestBrainstormSettingsDialog(unittest.TestCase):
 
         # Toggle switches
         dlg._widgets["hands_free"].toggle()   # True -> False
+        dlg._widgets["smart_turn"].toggle()   # True -> False
         dlg._widgets["speak"].toggle()        # True -> False
         dlg._widgets["voice_sync"].toggle()   # False -> True
         dlg._widgets["barge_in"].toggle()     # True -> False
@@ -147,6 +163,7 @@ class TestBrainstormSettingsDialog(unittest.TestCase):
 
         recorded = dict(events)
         self.assertEqual(recorded["on_hands_free"], False)
+        self.assertEqual(recorded["on_smart_turn"], False)
         self.assertEqual(recorded["on_speak"], False)
         self.assertEqual(recorded["on_voice_sync"], True)
         self.assertEqual(recorded["on_barge_in"], False)

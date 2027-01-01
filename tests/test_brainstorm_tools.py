@@ -1278,6 +1278,7 @@ class TestV190OffloadingGuideAndSettingsTools(unittest.TestCase):
             "brainstorm_chimes": True,
             "brainstorm_voice_sync": True,
             "brainstorm_hands_free": True,
+            "brainstorm_smart_turn": True,
             "local_permissions": "auto",
             "web_search_provider": "Tavily",
             "web_search_api_key": "secret-tavily-key-999",
@@ -1305,10 +1306,12 @@ class TestV190OffloadingGuideAndSettingsTools(unittest.TestCase):
             self.assertNotIn("web_search_api_key", got.output)
             parsed = json.loads(got.output)
             self.assertEqual(parsed["current"]["brainstorm_vad_prob"], 0.45)
+            self.assertIs(parsed["current"]["brainstorm_smart_turn"], True)
             self.assertEqual(parsed["current"]["web_search_provider"], "Tavily")
             self.assertTrue(parsed["current"]["web_search_has_key"])
             self.assertIn("af_heart", parsed["valid_options"]["kokoro_voice"])
             self.assertIn("small.en", parsed["valid_options"]["whisper_model"])
+            self.assertEqual(parsed["valid_options"]["smart_turn"], "boolean")
             approval_cb.assert_not_called()
 
             # Valid update under auto -> prompts approval, saves, and fires callback
@@ -1324,6 +1327,7 @@ class TestV190OffloadingGuideAndSettingsTools(unittest.TestCase):
                     "chimes": False,
                     "voice_sync": False,
                     "hands_free": True,
+                    "smart_turn": False,
                     "local_permissions": "turbo",
                 },
             )
@@ -1340,6 +1344,7 @@ class TestV190OffloadingGuideAndSettingsTools(unittest.TestCase):
                 "brainstorm_chimes": False,
                 "brainstorm_voice_sync": False,
                 "brainstorm_hands_free": True,
+                "brainstorm_smart_turn": False,
                 "local_permissions": "turbo",
             }
             self.assertEqual(cb_calls, [expected_updates])

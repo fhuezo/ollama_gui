@@ -939,7 +939,7 @@ class BrainstormToolRegistry:
                     "limit": limit,
                     "format": "json",
                 },
-                headers={"User-Agent": "OllamaGUI/2.0.0 (local-desktop-client)"},
+                headers={"User-Agent": "OllamaGUI/2.1.0 (local-desktop-client)"},
                 timeout=12,
             )
             status_code = getattr(wiki_resp, "status_code", 200)
@@ -1736,6 +1736,7 @@ class BrainstormToolRegistry:
                 "brainstorm_chimes": config.get("brainstorm_chimes"),
                 "brainstorm_voice_sync": config.get("brainstorm_voice_sync"),
                 "brainstorm_hands_free": config.get("brainstorm_hands_free"),
+                "brainstorm_smart_turn": bool(config.get("brainstorm_smart_turn")),
                 "local_permissions": config.get("local_permissions"),
                 "web_search_provider": str(config.get("web_search_provider") or "Auto (Free)"),
                 "web_search_has_key": bool(str(config.get("web_search_api_key") or "").strip()),
@@ -1752,6 +1753,7 @@ class BrainstormToolRegistry:
                 "chimes": "boolean",
                 "voice_sync": "boolean",
                 "hands_free": "boolean",
+                "smart_turn": "boolean",
             },
         }
         return ToolResult(
@@ -1795,6 +1797,7 @@ class BrainstormToolRegistry:
         chimes: bool | None = None,
         voice_sync: bool | None = None,
         hands_free: bool | None = None,
+        smart_turn: bool | None = None,
         local_permissions: str | None = None,
     ) -> ToolResult:
         """Validate, persist, and live-apply Brainstorm voice and permission settings."""
@@ -1820,6 +1823,8 @@ class BrainstormToolRegistry:
                 config_updates["brainstorm_voice_sync"] = self._validate_bool_arg("voice_sync", voice_sync)
             if hands_free is not None:
                 config_updates["brainstorm_hands_free"] = self._validate_bool_arg("hands_free", hands_free)
+            if smart_turn is not None:
+                config_updates["brainstorm_smart_turn"] = self._validate_bool_arg("smart_turn", smart_turn)
             if kokoro_voice is not None:
                 voice_val = str(kokoro_voice).strip()
                 if voice_val not in KOKORO_VOICES:
@@ -2097,6 +2102,10 @@ class BrainstormToolRegistry:
                             "chimes": {"type": "boolean", "description": "Enable subtle audio chimes."},
                             "voice_sync": {"type": "boolean", "description": "Sync text reveal with spoken TTS."},
                             "hands_free": {"type": "boolean", "description": "Enable hands-free VAD listening."},
+                            "smart_turn": {
+                                "type": "boolean",
+                                "description": "Use Smart Turn v3.2 intonation detection on pauses.",
+                            },
                             "local_permissions": {
                                 "type": "string",
                                 "description": "Local tool permission mode: request_review, auto, or turbo.",

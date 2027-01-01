@@ -18,6 +18,8 @@ from typing import Any, Callable
 
 import requests
 
+from ollama_gui.services.smart_turn import SMART_TURN_MODEL_FILE, SmartTurnDetector
+
 VOICE_MODELS_DIR = Path.home() / ".ollama_gui" / "voice_models"
 BRAINSTORM_LOG_FILE = Path.home() / ".ollama_gui" / "brainstorm.log"
 _VOICE_LOGGER_NAME = "ollama_gui.brainstorm"
@@ -707,6 +709,7 @@ class VoiceEngine:
         self._prewarm_lock = threading.Lock()
         self._prewarm_started: set[str] = set()
         self._muted: bool = False
+        self._smart_turn = SmartTurnDetector(model_path=VOICE_MODELS_DIR / SMART_TURN_MODEL_FILE)
 
         # Push-to-talk recording state
         self._rec_stream: Any = None
@@ -875,6 +878,25 @@ class VoiceEngine:
                             progress_cb(dest.name, downloaded, total)
             part.replace(dest)
 
+    def smart_turn_path(self) -> Path:
+        """Return the local filesystem path for the Smart Turn v3.2 ONNX model."""
+        return self._smart_turn.model_path
+
+    def is_smart_turn_ready(self) -> bool:
+        """Return True if Smart Turn v3.2 session is loaded or the ONNX model exists on disk."""
+        return self._smart_turn.is_ready()
+
+    def download_smart_turn(
+        self,
+        progress_cb: Callable[[str, int, int], None] | None = None,
+    ) -> Path:
+        """Download the Smart Turn v3.2 CPU ONNX model atomically."""
+        return self._smart_turn.download_model(progress_cb=progress_cb)
+
+    def load_smart_turn(self) -> Any:
+        """Lazily load and return the Smart Turn v3.2 ONNX Runtime session."""
+        return self._smart_turn.ensure_session()
+
     def load_stt(self, model_size: str = "small.en") -> Any:
         """Load and cache faster-whisper model on CPU int8."""
         with self._model_lock:
@@ -908,34 +930,57 @@ class VoiceEngine:
             self._tts_model = Kokoro(str(model_path), str(voices_path))
             return self._tts_model
 
-    def prewarm_models(self, whisper_model: str = "small.en") -> None:
-        """Background-prewarm Whisper STT and Kokoro TTS once per Whisper model size."""
+    def prewarm_models(self, whisper_model: str = "small.en", smart_turn: bool = False) -> None:
+        """Background-prewarm Whisper STT, Kokoro TTS, and optionally Smart Turn v3.2."""
         model_key = (whisper_model or "small.en").strip() or "small.en"
         with self._prewarm_lock:
-            if model_key in self._prewarm_started:
+            stt_needed = model_key not in self._prewarm_started
+            if stt_needed:
+                self._prewarm_started.add(model_key)
+            st_needed = bool(smart_turn) and "__smart_turn__" not in self._prewarm_started
+            if st_needed:
+                self._prewarm_started.add("__smart_turn__")
+            if not stt_needed and not st_needed:
                 return
-            self._prewarm_started.add(model_key)
 
         def _worker() -> None:
             logger = get_voice_logger()
-            t0 = time.perf_counter()
-            try:
-                self.load_stt(model_key)
-                logger.info(
-                    "Prewarmed Whisper STT model=%s in %.2fs",
-                    model_key,
-                    time.perf_counter() - t0,
-                )
-            except Exception as exc:
-                logger.warning("Failed to prewarm Whisper STT (%s): %s", model_key, exc)
-
-            if self.is_kokoro_ready():
-                t1 = time.perf_counter()
+            if stt_needed:
+                t0 = time.perf_counter()
                 try:
-                    self.load_tts()
-                    logger.info("Prewarmed Kokoro TTS in %.2fs", time.perf_counter() - t1)
+                    self.load_stt(model_key)
+                    logger.info(
+                        "Prewarmed Whisper STT model=%s in %.2fs",
+                        model_key,
+                        time.perf_counter() - t0,
+                    )
                 except Exception as exc:
-                    logger.warning("Failed to prewarm Kokoro TTS: %s", exc)
+                    logger.warning("Failed to prewarm Whisper STT (%s): %s", model_key, exc)
+
+                if self.is_kokoro_ready():
+                    t1 = time.perf_counter()
+                    try:
+                        self.load_tts()
+                        logger.info("Prewarmed Kokoro TTS in %.2fs", time.perf_counter() - t1)
+                    except Exception as exc:
+                        logger.warning("Failed to prewarm Kokoro TTS: %s", exc)
+
+            if st_needed:
+                if not self.is_smart_turn_ready():
+                    t2 = time.perf_counter()
+                    try:
+                        self.download_smart_turn()
+                        logger.info("Downloaded Smart Turn v3.2 in %.2fs", time.perf_counter() - t2)
+                    except Exception as exc:
+                        logger.warning("Failed to download Smart Turn v3.2: %s", exc)
+
+                if self.is_smart_turn_ready():
+                    t3 = time.perf_counter()
+                    try:
+                        self.load_smart_turn()
+                        logger.info("Prewarmed Smart Turn v3.2 in %.2fs", time.perf_counter() - t3)
+                    except Exception as exc:
+                        logger.warning("Failed to prewarm Smart Turn v3.2: %s", exc)
 
         threading.Thread(
             target=_worker,
@@ -1104,6 +1149,7 @@ class VoiceEngine:
         on_utterance_audio: Callable[[Any], None],
         on_barge_in: Callable[[], None] | None = None,
         on_speech_cancelled: Callable[[], None] | None = None,
+        smart_turn_getter: Callable[[], bool] | None = None,
     ) -> None:
         """Start continuous hands-free mic monitoring with Silero VAD v6 (RMS fallback)."""
         self.stop_hands_free()
@@ -1193,10 +1239,12 @@ class VoiceEngine:
             speech_frames: list[Any] = []
             preroll: list[Any] = []
             barge_fallback_sec = 0.0
+            st_quick_checked = False
+            st_mid_checked = False
             last_err_log = 0.0
 
             def _reset_utterance_buffers(*, notify_if_active: bool) -> None:
-                nonlocal barge_fallback_sec, speech_frames, preroll
+                nonlocal barge_fallback_sec, speech_frames, preroll, st_quick_checked, st_mid_checked
                 in_speech_now = bool(
                     silero.in_speech if silero is not None else (adaptive.in_speech if adaptive is not None else False)
                 )
@@ -1209,14 +1257,47 @@ class VoiceEngine:
                 speech_frames = []
                 preroll = []
                 self._hf_force_send.clear()
+                st_quick_checked = False
+                st_mid_checked = False
                 if notify_if_active and had_active_utterance:
+                    _notify_cancelled()
+
+            def _flush_utterance_on_mute() -> None:
+                nonlocal barge_fallback_sec, speech_frames, preroll, st_quick_checked, st_mid_checked
+                in_speech_now = bool(
+                    silero.in_speech if silero is not None else (adaptive.in_speech if adaptive is not None else False)
+                )
+                if silero is not None:
+                    silero.reset_states()
+                elif adaptive is not None:
+                    adaptive.reset()
+                barge_fallback_sec = 0.0
+                preroll = []
+                self._hf_force_send.clear()
+                st_quick_checked = False
+                st_mid_checked = False
+                if speech_frames:
+                    audio = np.concatenate(speech_frames, axis=0)
+                    speech_frames = []
+                    if len(audio) >= int(sr * 0.25):
+                        logger.info("Hands-Free mute_flush: dur=%.2fs", len(audio) / sr)
+                        threading.Thread(
+                            target=on_utterance_audio,
+                            args=(audio,),
+                            daemon=True,
+                        ).start()
+                    else:
+                        _notify_cancelled()
+                elif in_speech_now:
                     _notify_cancelled()
 
             while not stop_evt.is_set():
                 try:
                     frame = frame_q.get(timeout=0.1)
                 except queue.Empty:
-                    if self._muted or self._hf_busy or self._rec_active:
+                    if self._muted:
+                        _flush_utterance_on_mute()
+                    elif self._hf_busy or self._rec_active:
                         _reset_utterance_buffers(notify_if_active=True)
                     continue
 
@@ -1225,15 +1306,14 @@ class VoiceEngine:
                     in_speech_now = bool(
                         silero.in_speech if silero is not None else (adaptive.in_speech if adaptive is not None else False)
                     )
-                    if (
-                        self._muted
-                        or self._hf_busy
-                        or self._rec_active
-                        or (not in_speech_now and now < self._cooldown_until)
-                    ):
-                        _reset_utterance_buffers(
-                            notify_if_active=(self._muted or self._hf_busy or self._rec_active)
-                        )
+                    if self._muted:
+                        _flush_utterance_on_mute()
+                        continue
+                    if self._hf_busy or self._rec_active:
+                        _reset_utterance_buffers(notify_if_active=True)
+                        continue
+                    if not in_speech_now and now < self._cooldown_until:
+                        _reset_utterance_buffers(notify_if_active=False)
                         continue
 
                     ai_active = self._is_generating or self._is_speaking or self._speech_session_active
@@ -1282,6 +1362,8 @@ class VoiceEngine:
                             logger.info("barge_in triggered (%s)", metric_str)
                             speech_frames = list(preroll)
                             preroll = []
+                            st_quick_checked = False
+                            st_mid_checked = False
                             self.stop_speaking()
                             self._is_generating = False
                             if on_barge_in:
@@ -1317,9 +1399,15 @@ class VoiceEngine:
 
                     thresh = float(threshold_getter())
                     sil_limit = float(silence_getter())
+                    smart_turn_active = (
+                        smart_turn_getter is not None
+                        and bool(smart_turn_getter())
+                        and self._smart_turn.is_ready()
+                    )
+                    effective_sil_limit = max(sil_limit * 2.5, 2.8) if smart_turn_active else sil_limit
                     if silero is not None:
                         prob, rms = silero.score_chunk(frame)
-                        event = silero.process_frame(prob, rms, frame_dur, thresh, sil_limit)
+                        event = silero.process_frame(prob, rms, frame_dur, thresh, effective_sil_limit)
                         metric_str = f"prob={prob:.3f} rms={rms:.5f} thresh={thresh:.2f}"
                     else:
                         assert adaptive is not None
@@ -1329,8 +1417,47 @@ class VoiceEngine:
                         if thresh > 0.1:
                             frac = max(0.0, min(1.0, (thresh - 0.20) / 0.65))
                             rms_thresh = 0.002 + frac * 0.023
-                        event = adaptive.process_rms(rms, frame_dur, rms_thresh, sil_limit)
+                        event = adaptive.process_rms(rms, frame_dur, rms_thresh, effective_sil_limit)
                         metric_str = f"rms={rms:.5f} thresh={rms_thresh:.4f} floor={adaptive.noise_floor:.5f}"
+
+                    if event == "speaking" and smart_turn_active:
+                        cur_sil = silero.silence_sec if silero is not None else adaptive.silence_sec  # type: ignore[union-attr]
+                        if cur_sil == 0.0 or (silero is not None and prob >= thresh):
+                            st_quick_checked = False
+                            st_mid_checked = False
+                        elif speech_frames and sum(len(f) for f in speech_frames) >= int(sr * 0.35):
+                            if not st_quick_checked and cur_sil >= min(0.38, sil_limit):
+                                st_quick_checked = True
+                                try:
+                                    is_complete, st_prob = self._smart_turn.predict_endpoint(
+                                        np.concatenate(speech_frames, axis=0)
+                                    )
+                                    logger.info(
+                                        "smart_turn quick check: complete=%s prob=%.3f sil=%.2fs",
+                                        is_complete,
+                                        st_prob,
+                                        cur_sil,
+                                    )
+                                    if is_complete:
+                                        event = "speech_end"
+                                except Exception as exc:
+                                    logger.warning("smart_turn quick check failed: %s", exc)
+                            elif not st_mid_checked and cur_sil >= max(sil_limit, 1.0):
+                                st_mid_checked = True
+                                try:
+                                    is_complete, st_prob = self._smart_turn.predict_endpoint(
+                                        np.concatenate(speech_frames, axis=0)
+                                    )
+                                    logger.info(
+                                        "smart_turn mid check: complete=%s prob=%.3f sil=%.2fs",
+                                        is_complete,
+                                        st_prob,
+                                        cur_sil,
+                                    )
+                                    if is_complete:
+                                        event = "speech_end"
+                                except Exception as exc:
+                                    logger.warning("smart_turn mid check failed: %s", exc)
 
                     if event == "none":
                         preroll.append(frame)
@@ -1341,11 +1468,19 @@ class VoiceEngine:
                         speech_frames = list(preroll)
                         speech_frames.append(frame)
                         preroll = []
+                        st_quick_checked = False
+                        st_mid_checked = False
                         if on_speech_start:
                             on_speech_start()
                     elif event == "speaking":
                         speech_frames.append(frame)
                     elif event == "speech_end":
+                        if silero is not None:
+                            silero.reset_utterance()
+                        elif adaptive is not None:
+                            adaptive.reset()
+                        st_quick_checked = False
+                        st_mid_checked = False
                         speech_frames.append(frame)
                         audio = np.concatenate(speech_frames, axis=0)
                         speech_frames = []

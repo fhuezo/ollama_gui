@@ -820,6 +820,8 @@ class BrainstormView(ctk.CTkFrame):
         # Hidden/moved state vars bound by BrainstormSettingsDialog & runtime helpers
         self._tools_var = ctk.BooleanVar(value=bool(config.get("brainstorm_tools_enabled")))
         self._hands_free_var = ctk.BooleanVar(value=bool(config.get("brainstorm_hands_free")))
+        self._smart_turn_enabled: bool = bool(config.get("brainstorm_smart_turn"))
+        self._smart_turn_var = ctk.BooleanVar(value=self._smart_turn_enabled)
         self._speak_var = ctk.BooleanVar(value=True)
         self._barge_in_var = ctk.BooleanVar(value=bool(config.get("brainstorm_barge_in")))
         self._chimes_var = ctk.BooleanVar(value=self._chimes_enabled)
@@ -2718,7 +2720,7 @@ class BrainstormView(ctk.CTkFrame):
         self._whisper_model_name = value
         config.save({"brainstorm_whisper_model": value})
         if self._in_call and self._deps_ok:
-            self._voice.prewarm_models(value)
+            self._voice.prewarm_models(value, smart_turn=bool(self._smart_turn_var.get()))
 
     def _on_speed_changed(self, value: str) -> None:
         try:
@@ -2757,6 +2759,23 @@ class BrainstormView(ctk.CTkFrame):
         self._voice_sync_var.set(val)
         self._voice_sync_enabled = val
         config.save({"brainstorm_voice_sync": val})
+
+    def _on_smart_turn_toggled(self, enabled: bool) -> None:
+        val = bool(enabled)
+        self._smart_turn_enabled = val
+        self._smart_turn_var.set(val)
+        config.save({"brainstorm_smart_turn": val})
+        if val and self._deps_ok and not self._voice.is_smart_turn_ready():
+            def _fetch_smart_turn() -> bool:
+                self._voice.download_smart_turn()
+                if self._voice.is_smart_turn_ready():
+                    self._voice.load_smart_turn()
+                return self._voice.is_smart_turn_ready()
+
+            run_in_thread(
+                _fetch_smart_turn,
+                on_error=lambda exc: get_voice_logger().warning("Smart Turn setup failed: %s", exc),
+            )
 
     def _on_hotkey_changed(self, value: str) -> None:
         config.save({"brainstorm_hotkey": value})
@@ -2809,6 +2828,8 @@ class BrainstormView(ctk.CTkFrame):
         self._refresh_audio_devices()
         state: dict[str, Any] = {
             "hands_free": bool(self._hands_free_var.get()),
+            "smart_turn": bool(self._smart_turn_var.get()),
+            "smart_turn_ready": bool(self._voice.is_smart_turn_ready()),
             "speak": bool(self._speak_var.get()),
             "voice_sync": bool(self._voice_sync_enabled),
             "barge_in": bool(self._barge_in_var.get()),
@@ -2850,6 +2871,7 @@ class BrainstormView(ctk.CTkFrame):
             )
         callbacks: dict[str, Any] = {
             "on_hands_free": lambda val: (self._hands_free_var.set(bool(val)), self._on_hands_free_toggled()),
+            "on_smart_turn": self._on_smart_turn_toggled,
             "on_speak": self._on_speak_toggled,
             "on_voice_sync": self._on_voice_sync_toggled,
             "on_barge_in": lambda val: (self._barge_in_var.set(bool(val)), self._on_barge_in_toggled()),
@@ -3255,7 +3277,10 @@ class BrainstormView(ctk.CTkFrame):
     def on_activated(self) -> None:
         """Background-prewarm voice weights on tab open without grabbing the microphone."""
         if self._deps_ok:
-            self._voice.prewarm_models(self._whisper_model_name)
+            self._voice.prewarm_models(
+                self._whisper_model_name,
+                smart_turn=bool(self._smart_turn_var.get()),
+            )
 
     def _on_hands_free_toggled(self) -> None:
         enabled = bool(self._hands_free_var.get())
@@ -3306,6 +3331,7 @@ class BrainstormView(ctk.CTkFrame):
                 on_utterance_audio=self._on_hands_free_utterance,
                 on_barge_in=_on_barge_in,
                 on_speech_cancelled=_on_speech_cancelled,
+                smart_turn_getter=lambda: bool(self._smart_turn_enabled),
             )
             logger.info(
                 "UI Hands-Free activated: mic=%s prob=%.2f pause=%.2fs barge_in=%s",
@@ -3536,6 +3562,22 @@ class BrainstormView(ctk.CTkFrame):
                 hf_val = bool(snapshot["brainstorm_hands_free"])
                 if hasattr(self, "_hands_free_var"):
                     self._hands_free_var.set(hf_val)
+            if "brainstorm_smart_turn" in snapshot:
+                st_val = bool(snapshot["brainstorm_smart_turn"])
+                self._smart_turn_enabled = st_val
+                if hasattr(self, "_smart_turn_var"):
+                    self._smart_turn_var.set(st_val)
+                if st_val and getattr(self, "_deps_ok", False) and hasattr(self, "_voice") and not self._voice.is_smart_turn_ready():
+                    def _fetch_smart_turn() -> bool:
+                        self._voice.download_smart_turn()
+                        if self._voice.is_smart_turn_ready():
+                            self._voice.load_smart_turn()
+                        return self._voice.is_smart_turn_ready()
+
+                    run_in_thread(
+                        _fetch_smart_turn,
+                        on_error=lambda exc: get_voice_logger().warning("Smart Turn setup failed: %s", exc),
+                    )
             if "local_permissions" in snapshot:
                 norm = normalize_permission_mode(str(snapshot["local_permissions"]))
                 self._permission_mode = norm
