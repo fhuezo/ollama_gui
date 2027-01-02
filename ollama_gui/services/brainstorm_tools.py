@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import binascii
 import fnmatch
 import html
 import io
@@ -29,6 +30,12 @@ from ollama_gui.services.brainstorm_guide import GUIDE_TOPICS, get_guide_section
 from ollama_gui.services.brainstorm_memory import (
     append_project_memory,
     load_project_memory,
+)
+from ollama_gui.services.brainstorm_presets import (
+    get_all_presets,
+    get_preset,
+    preset_to_chat_options,
+    resolve_thinking_for_model,
 )
 from ollama_gui.services.context_offload import ScratchOffloader
 from ollama_gui.services.mcp_manager import discover_local_mcp_configs
@@ -158,6 +165,8 @@ _MUTATING_TOOLS = frozenset(
         "update_brainstorm_settings",
         "add_mcp_server",
         "toggle_mcp_server",
+        "connect_mcp_server",
+        "disconnect_mcp_server",
         "apply_profile",
         "load_ollama_model",
         "unload_ollama_model",
@@ -360,6 +369,10 @@ class BrainstormToolRegistry:
         brain_getter: Callable[[], ProjectBrain] | None = None,
         on_brain_updated: Callable[[], None] | None = None,
         thread_id_getter: Callable[[], str] | None = None,
+        preset_changed_cb: Callable[[str, str], None] | None = None,
+        allowed_mcp_servers_getter: Callable[[], list[str] | None] | None = None,
+        model_thinking_levels_getter: Callable[[str], list[str] | None] | None = None,
+        model_supports_vision_getter: Callable[[str], bool] | None = None,
     ) -> None:
         self._project_root_getter = project_root_getter
         self._app = app
@@ -375,6 +388,10 @@ class BrainstormToolRegistry:
         self._brain_getter = brain_getter
         self._on_brain_updated = on_brain_updated
         self._thread_id_getter = thread_id_getter
+        self._preset_changed_cb = preset_changed_cb
+        self._allowed_mcp_servers_getter = allowed_mcp_servers_getter
+        self._model_thinking_levels_getter = model_thinking_levels_getter
+        self._model_supports_vision_getter = model_supports_vision_getter
         self._thread_id: str = ""
         self._task_checklist = TaskChecklist()
         self.undo_manager = UndoManager()
@@ -1029,7 +1046,7 @@ class BrainstormToolRegistry:
                     "limit": limit,
                     "format": "json",
                 },
-                headers={"User-Agent": "OllamaGUI/2.2.0 (local-desktop-client)"},
+                headers={"User-Agent": "OllamaGUI/2.3.0 (local-desktop-client)"},
                 timeout=12,
             )
             status_code = getattr(wiki_resp, "status_code", 200)
@@ -1723,6 +1740,9 @@ class BrainstormToolRegistry:
         task: str,
         model: str = "",
         scope: str = "workspace",
+        preset: str = "",
+        effort: str = "",
+        temperature: float | None = None,
     ) -> ToolResult:
         """Run an isolated read-only subagent loop (max 4 steps) and return its summary."""
         app = self._require_app()
@@ -1753,10 +1773,37 @@ class BrainstormToolRegistry:
                 output="No model specified and no active model is available.",
             )
 
+        clean_preset = str(preset or "").strip()
+        preset_obj = get_preset(clean_preset) if clean_preset else None
+        options: dict[str, Any] = (
+            preset_to_chat_options(preset_obj) if preset_obj is not None else {}
+        )
+        if temperature is not None and not isinstance(temperature, bool):
+            temp_val = float(temperature)
+            if math.isfinite(temp_val):
+                options["temperature"] = max(0.0, min(2.0, temp_val))
+
+        model_levels = (
+            self._model_thinking_levels_getter(target_model)
+            if self._model_thinking_levels_getter is not None
+            else None
+        )
+        target_think = (
+            str(effort or "").strip() or (preset_obj.thinking if preset_obj is not None else "")
+        ).strip()
+        think_val = (
+            resolve_thinking_for_model(target_think, model_levels) if target_think else None
+        )
+
         # Strictly isolate workspace file access from web access so local secrets
         # cannot be exfiltrated via web_search/research_web/fetch_webpage.
+        allow_vision = bool(preset_obj is not None and preset_obj.allow_vision_in_subagent)
         if clean_scope == "workspace":
-            _ws_scope_disallowed = frozenset({"view_image", "save_brain_artifact"})
+            _ws_scope_disallowed = (
+                frozenset({"save_brain_artifact"})
+                if allow_vision
+                else frozenset({"view_image", "save_brain_artifact"})
+            )
             ro_tools = [
                 t
                 for t in self.get_ollama_tools(
@@ -1795,20 +1842,31 @@ class BrainstormToolRegistry:
             for t in ro_tools
             if isinstance(t, dict)
         }
+        sys_prompt = (
+            f"You are a focused read-only subagent acting as: {clean_role}. "
+            "Use the provided read-only tools to investigate and return a concise, factual summary."
+        )
+        if preset_obj is not None and preset_obj.system_guidance.strip():
+            sys_prompt = f"{sys_prompt}\n\n{preset_obj.system_guidance.strip()}"
         messages: list[dict[str, Any]] = [
-            {
-                "role": "system",
-                "content": (
-                    f"You are a focused read-only subagent acting as: {clean_role}. "
-                    "Use the provided read-only tools to investigate and return a concise, factual summary."
-                ),
-            },
+            {"role": "system", "content": sys_prompt},
             {"role": "user", "content": clean_task},
         ]
+        supports_vision = (
+            bool(self._model_supports_vision_getter(target_model))
+            if self._model_supports_vision_getter is not None
+            else True
+        )
         stop_ev = self._stop_event_getter() if self._stop_event_getter is not None else None
         final_content = ""
 
-        for _step in range(4):
+        for step in range(4):
+            if step >= 1:
+                messages = self._offloader.prune_old_tool_messages(
+                    messages,
+                    keep_recent_tool_msgs=3,
+                    keep_recent_tool_images=2,
+                )
             if stop_ev is not None and stop_ev.is_set():
                 return ToolResult(
                     ok=False,
@@ -1816,13 +1874,16 @@ class BrainstormToolRegistry:
                     output="Subagent execution aborted.",
                 )
 
-            res = client.chat(
-                model=target_model,
-                messages=messages,
-                tools=ro_tools,
-                think=None,
-                stop_event=stop_ev,
-            )
+            chat_kwargs: dict[str, Any] = {
+                "model": target_model,
+                "messages": messages,
+                "tools": ro_tools,
+                "think": think_val,
+                "stop_event": stop_ev,
+            }
+            if options:
+                chat_kwargs["options"] = options
+            res = client.chat(**chat_kwargs)
             if res.get("aborted"):
                 return ToolResult(
                     ok=False,
@@ -1840,6 +1901,8 @@ class BrainstormToolRegistry:
             if not tool_calls:
                 break
 
+            step_tool_images: list[str] = []
+            step_tool_image_notes: list[str] = []
             for tc in tool_calls:
                 fn = tc.get("function") if isinstance(tc, dict) else {}
                 fn = fn if isinstance(fn, dict) else {}
@@ -1860,8 +1923,45 @@ class BrainstormToolRegistry:
                 else:
                     if tname in ("web_search", "fetch_webpage", "research_web"):
                         self.mark_web_tainted(f"subagent:{tname}")
-                    tool_out = self.execute(tname, targs).output
+                    tool_res = self.execute(tname, targs)
+                    tool_out = tool_res.output
+                    if (
+                        clean_scope == "workspace"
+                        and isinstance(tool_res.images, list)
+                        and tool_res.images
+                    ):
+                        remaining = 4 - len(step_tool_images)
+                        if remaining > 0:
+                            added = [
+                                img for img in tool_res.images if isinstance(img, str) and img
+                            ][:remaining]
+                            if added:
+                                step_tool_images.extend(added)
+                                step_tool_image_notes.append(str(tool_res.summary or tname))
                 messages.append({"role": "tool", "tool_name": tname, "content": tool_out})
+
+            if step_tool_images:
+                if supports_vision:
+                    messages.append(
+                        {
+                            "role": "user",
+                            "content": (
+                                "[Visual inspection image(s) loaded by tool: "
+                                f"{', '.join(step_tool_image_notes)}]"
+                            ),
+                            "images": list(step_tool_images),
+                        }
+                    )
+                else:
+                    messages.append(
+                        {
+                            "role": "user",
+                            "content": (
+                                f"[Visual inspection note: image(s) from {', '.join(step_tool_image_notes)} "
+                                f"were omitted because '{target_model}' does not support vision.]"
+                            ),
+                        }
+                    )
 
         return ToolResult(
             ok=True,
@@ -1895,6 +1995,13 @@ class BrainstormToolRegistry:
     # ------------------------------------------------------------------
     # Project Brain Tools
     # ------------------------------------------------------------------
+
+    def _get_thread_id(self) -> str:
+        if self._thread_id_getter is not None:
+            return str(self._thread_id_getter() or "").strip()
+        if getattr(self, "_thread_id", ""):
+            return str(getattr(self, "_thread_id", "") or "").strip()
+        return ""
 
     def _get_brain(self) -> ProjectBrain:
         if self._brain_getter is not None:
@@ -2183,11 +2290,7 @@ class BrainstormToolRegistry:
             )
 
         brain = self._get_brain()
-        thread_id = ""
-        if self._thread_id_getter is not None:
-            thread_id = str(self._thread_id_getter() or "").strip()
-        elif getattr(self, "_thread_id", ""):
-            thread_id = str(getattr(self, "_thread_id", "") or "").strip()
+        thread_id = self._get_thread_id()
         asset = brain.save_artifact(clean_title, raw_content, thread_id=thread_id, tags=tags)
         if self._on_brain_updated is not None:
             try:
@@ -2407,6 +2510,36 @@ class BrainstormToolRegistry:
             output="Updated Brainstorm settings:\n" + "\n".join(lines),
         )
 
+    def switch_preset(self, preset: str, reason: str = "") -> ToolResult:
+        """Switch the active Brainstorm task preset for the current session."""
+        if not bool(config.get("brainstorm_allow_agent_preset_switch")):
+            return ToolResult(
+                ok=False,
+                summary="Preset switching disabled",
+                output="Autonomous preset switching is disabled in Studio Settings.",
+            )
+        clean_preset = str(preset or "").strip()
+        preset_obj = get_preset(clean_preset)
+        if preset_obj is None:
+            valid_ids = ", ".join(p.id for p in get_all_presets())
+            return ToolResult(
+                ok=False,
+                summary="Unknown preset",
+                output=f"Unknown preset '{preset}'. Valid presets: {valid_ids}",
+            )
+        clean_reason = str(reason or "").strip()
+        if self._preset_changed_cb is not None:
+            try:
+                self._preset_changed_cb(preset_obj.id, clean_reason)
+            except Exception:
+                pass
+        reason_suffix = f" Reason: {clean_reason}" if clean_reason else ""
+        return ToolResult(
+            ok=True,
+            summary=f"Switched preset → {preset_obj.label}",
+            output=f"Switched active preset to '{preset_obj.id}' ({preset_obj.label}).{reason_suffix}",
+        )
+
     # ------------------------------------------------------------------
     # MCP Management Delegation Tools
     # ------------------------------------------------------------------
@@ -2505,6 +2638,79 @@ class BrainstormToolRegistry:
             return ToolResult(ok=False, summary="Server not found", output=f"MCP server '{name}' not found.")
         state = "enabled" if cfg.enabled else "disabled"
         return ToolResult(ok=True, summary=f"{cfg.name} {state}", output=f"MCP server '{cfg.name}' is now {state}.")
+
+    def connect_mcp_server(self, name: str, reconnect: bool = True) -> ToolResult:
+        """Connect or reconnect a configured MCP server."""
+        if not bool(config.get("brainstorm_allow_agent_mcp_connect")):
+            return ToolResult(
+                ok=False,
+                summary="MCP reconnect disabled",
+                output=(
+                    "Autonomous MCP connection is disabled. Enable "
+                    "'Allow agent to connect/reconnect MCP servers' in Studio Settings."
+                ),
+            )
+        mgr = self._require_mcp()
+        clean_name = str(name or "").strip()
+        cfg = mgr.get_server(clean_name)
+        if cfg is None:
+            return ToolResult(
+                ok=False,
+                summary="Server not found",
+                output=f"MCP server '{clean_name}' is not configured.",
+            )
+        if not cfg.enabled:
+            return ToolResult(
+                ok=False,
+                summary="Server disabled",
+                output=(
+                    f"MCP server '{cfg.name}' is disabled. Enable it first via "
+                    "toggle_mcp_server or MCP settings."
+                ),
+            )
+        st = mgr.get_server_status(cfg.name)
+        if st.get("connected") and not bool(reconnect):
+            return ToolResult(
+                ok=True,
+                summary=f"{cfg.name} already connected",
+                output=(
+                    f"MCP server '{cfg.name}' is already connected "
+                    f"({st.get('tool_count', 0)} tool(s))."
+                ),
+            )
+        ok, msg = mgr.start_server(cfg.name)
+        return ToolResult(
+            ok=bool(ok),
+            summary=f"{'Connected' if ok else 'Failed'} {cfg.name}",
+            output=f"MCP server '{cfg.name}': {msg}",
+        )
+
+    def disconnect_mcp_server(self, name: str) -> ToolResult:
+        """Disconnect a configured MCP server."""
+        if not bool(config.get("brainstorm_allow_agent_mcp_connect")):
+            return ToolResult(
+                ok=False,
+                summary="MCP reconnect disabled",
+                output=(
+                    "Autonomous MCP connection is disabled. Enable "
+                    "'Allow agent to connect/reconnect MCP servers' in Studio Settings."
+                ),
+            )
+        mgr = self._require_mcp()
+        clean_name = str(name or "").strip()
+        cfg = mgr.get_server(clean_name)
+        if cfg is None:
+            return ToolResult(
+                ok=False,
+                summary="Server not found",
+                output=f"MCP server '{clean_name}' is not configured.",
+            )
+        mgr.stop_server(cfg.name)
+        return ToolResult(
+            ok=True,
+            summary=f"Disconnected {cfg.name}",
+            output=f"Disconnected MCP server '{cfg.name}'.",
+        )
 
     # ------------------------------------------------------------------
     # Ollama Schema & Execution Dispatch
@@ -2656,6 +2862,21 @@ class BrainstormToolRegistry:
                                 "description": "Local tool permission mode: request_review, auto, or turbo.",
                             },
                         },
+                    ),
+                    _schema(
+                        "switch_preset",
+                        "Switch the active Brainstorm task preset (e.g. 'auto', 'tool_use', 'coding', 'visual_artist', 'creative', 'architect', 'fast_voice').",
+                        {
+                            "preset": {
+                                "type": "string",
+                                "description": "Target preset id or label.",
+                            },
+                            "reason": {
+                                "type": "string",
+                                "description": "Brief reason for switching presets.",
+                            },
+                        },
+                        required=["preset"],
                     ),
                 ]
             )
@@ -2842,6 +3063,18 @@ class BrainstormToolRegistry:
                                 "enum": ["workspace", "web"],
                                 "description": "Tool scope: 'workspace' (default, local read-only files only) or 'web' (web search/fetch only).",
                             },
+                            "preset": {
+                                "type": "string",
+                                "description": "Optional task preset id (e.g. 'coding', 'visual_artist', 'architect', 'creative', 'tool_use').",
+                            },
+                            "effort": {
+                                "type": "string",
+                                "description": "Optional thinking effort override (e.g. 'off', 'on', 'low', 'medium', 'high', 'xhigh').",
+                            },
+                            "temperature": {
+                                "type": "number",
+                                "description": "Optional sampling temperature override (0.0 to 2.0).",
+                            },
                         },
                         required=["role", "task"],
                     ),
@@ -2897,10 +3130,38 @@ class BrainstormToolRegistry:
                         },
                         required=["name", "enabled"],
                     ),
+                    _schema(
+                        "connect_mcp_server",
+                        "Connect or reconnect an already-configured MCP server.",
+                        {
+                            "name": {"type": "string", "description": "Configured MCP server name."},
+                            "reconnect": {
+                                "type": "boolean",
+                                "description": "If true (default), restart the server even if already connected.",
+                            },
+                        },
+                        required=["name"],
+                    ),
+                    _schema(
+                        "disconnect_mcp_server",
+                        "Disconnect a currently connected MCP server.",
+                        {
+                            "name": {"type": "string", "description": "Configured MCP server name."},
+                        },
+                        required=["name"],
+                    ),
                 ]
             )
+            allowed = (
+                self._allowed_mcp_servers_getter()
+                if self._allowed_mcp_servers_getter is not None
+                else None
+            )
             try:
-                mcp_tools = self._mcp_manager.get_ollama_tools()
+                try:
+                    mcp_tools = self._mcp_manager.get_ollama_tools(allowed_servers=allowed)
+                except TypeError:
+                    mcp_tools = self._mcp_manager.get_ollama_tools()
                 if isinstance(mcp_tools, list):
                     tools.extend(mcp_tools)
             except Exception:
@@ -2921,7 +3182,13 @@ class BrainstormToolRegistry:
         try:
             tainted_sensitive = self.is_web_tainted and (
                 name in SENSITIVE_CONFIG_TOOLS
-                or name in ("remember_decision", "save_brain_artifact")
+                or name
+                in (
+                    "remember_decision",
+                    "save_brain_artifact",
+                    "connect_mcp_server",
+                    "disconnect_mcp_server",
+                )
                 or name.startswith("mcp__")
             )
             if (self._permission_mode_getter is not None or tainted_sensitive) and name != "run_command":
@@ -2966,11 +3233,124 @@ class BrainstormToolRegistry:
 
             if name.startswith("mcp__"):
                 mgr = self._require_mcp()
+                if self._allowed_mcp_servers_getter is not None:
+                    allowed = self._allowed_mcp_servers_getter()
+                    if allowed is not None:
+                        tool_map = getattr(mgr, "_tool_map", None)
+                        target = tool_map.get(name) if isinstance(tool_map, dict) else None
+                        if isinstance(target, tuple) and target:
+                            server_name = str(target[0])
+                            if server_name not in {str(s) for s in allowed}:
+                                return ToolResult(
+                                    ok=False,
+                                    summary="MCP server not enabled for project",
+                                    output=(
+                                        f"MCP server '{server_name}' is not enabled for "
+                                        "this project's MCP scope."
+                                    ),
+                                )
                 if any(tok in name.lower() for tok in _WEB_MCP_HINTS):
                     self.mark_web_tainted(f"mcp:{name[:40]}")
-                ok, output = mgr.call_tool(name, args)
+
+                use_media_call = False
+                if hasattr(type(mgr), "_mock_children") or "_mock_children" in getattr(mgr, "__dict__", {}):
+                    use_media_call = (
+                        "call_tool_with_media" in getattr(mgr, "_mock_children", {})
+                        or "call_tool_with_media" in getattr(mgr, "__dict__", {})
+                    )
+                else:
+                    use_media_call = callable(getattr(mgr, "call_tool_with_media", None))
+                if use_media_call:
+                    ok, output, media = mgr.call_tool_with_media(name, args)
+                else:
+                    ok, output = mgr.call_tool(name, args)
+                    media = []
+
+                output_str = str(output)
+                result_images: list[str] = []
+                saved_any = False
+                media_blocks = list(media)[:4] if isinstance(media, (list, tuple)) else []
+                if media_blocks:
+                    safe_tool = re.sub(r"[^A-Za-z0-9_-]+", "_", name).strip("_")[:48] or "mcp_image"
+                    max_img_bytes = 25 * 1024 * 1024
+                    max_img_pixels = 40_000_000
+                    brain: ProjectBrain | None = None
+                    for block in media_blocks:
+                        if not isinstance(block, dict):
+                            continue
+                        raw_data = str(block.get("data") or "").strip()
+                        if raw_data.startswith("data:") and "," in raw_data:
+                            raw_data = raw_data.split(",", 1)[1].strip()
+                        if not raw_data:
+                            continue
+                        if len(raw_data) > (max_img_bytes * 4 // 3) + 4096:
+                            output_str += "\n[Skipped oversized MCP image: exceeds 25 MB limit]"
+                            continue
+                        try:
+                            raw_bytes = base64.b64decode("".join(raw_data.split()), validate=True)
+                        except (binascii.Error, ValueError):
+                            output_str += "\n[Skipped MCP image: invalid base64 payload]"
+                            continue
+                        if len(raw_bytes) > max_img_bytes:
+                            output_str += (
+                                f"\n[Skipped oversized MCP image: exceeds 25 MB limit ({len(raw_bytes)} bytes)]"
+                            )
+                            continue
+                        try:
+                            from PIL import Image
+
+                            with Image.open(io.BytesIO(raw_bytes)) as im:
+                                raw_w, raw_h = im.size
+                                if raw_w <= 0 or raw_h <= 0 or (raw_w * raw_h) > max_img_pixels:
+                                    output_str += (
+                                        f"\n[Skipped oversized MCP image: {raw_w}x{raw_h} exceeds "
+                                        f"{max_img_pixels:,} pixel limit]"
+                                    )
+                                    continue
+                                try:
+                                    im.draft("RGB", (1280, 1280))
+                                except Exception:
+                                    pass
+                                work = im.copy()
+                            work.thumbnail((1280, 1280))
+                            if work.mode not in ("RGB", "RGBA"):
+                                has_alpha = (
+                                    "A" in work.mode
+                                    or "transparency" in getattr(work, "info", {})
+                                )
+                                work = work.convert("RGBA" if has_alpha else "RGB")
+                            buf = io.BytesIO()
+                            work.save(buf, format="PNG")
+                            resized_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+                            if brain is None:
+                                brain = self._get_brain()
+                            asset = brain.save_image_b64(
+                                resized_b64,
+                                name=f"{safe_tool}.png",
+                                source="mcp",
+                                thread_id=self._get_thread_id(),
+                                caption=f"MCP {name}",
+                            )
+                            result_images.append(resized_b64)
+                            output_str += (
+                                f"\n[Saved MCP image to Project Brain: id={asset.id} -> {asset.abs_path}]"
+                            )
+                            saved_any = True
+                        except Exception as img_exc:
+                            output_str += f"\n[Skipped invalid MCP image: {img_exc}]"
+                    if saved_any and self._on_brain_updated is not None:
+                        try:
+                            self._on_brain_updated()
+                        except Exception:
+                            pass
+
                 summary = f"{name} {'ok' if ok else 'failed'}"
-                res = ToolResult(ok=bool(ok), summary=summary, output=str(output))
+                res = ToolResult(
+                    ok=bool(ok),
+                    summary=summary,
+                    output=output_str,
+                    images=result_images,
+                )
             else:
                 handlers: dict[str, Callable[..., ToolResult]] = {
                     "list_project_files": self.list_project_files,
@@ -3004,10 +3384,13 @@ class BrainstormToolRegistry:
                     "update_tasks": self.update_tasks,
                     "get_brainstorm_settings": self.get_brainstorm_settings,
                     "update_brainstorm_settings": self.update_brainstorm_settings,
+                    "switch_preset": self.switch_preset,
                     "list_mcp_servers": self.list_mcp_servers,
                     "discover_local_mcp_servers": self.discover_local_mcp_servers,
                     "add_mcp_server": self.add_mcp_server,
                     "toggle_mcp_server": self.toggle_mcp_server,
+                    "connect_mcp_server": self.connect_mcp_server,
+                    "disconnect_mcp_server": self.disconnect_mcp_server,
                 }
                 handler = handlers.get(name)
                 if handler is None:

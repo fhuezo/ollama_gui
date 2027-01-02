@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import inspect
+import re
 from tkinter import filedialog
 from typing import Any, Callable
 
 import customtkinter as ctk
 
-from ollama_gui.utils import icons, theme
-from ollama_gui.utils.formatting import truncate_path_smart
+from ollama_gui.utils import config, icons, theme
+from ollama_gui.utils.formatting import truncate, truncate_path_smart
 from ollama_gui.views.components.tooltip import ToolTip, create_help_icon
 
 
@@ -893,6 +894,522 @@ class BrainstormSettingsDialog(ctk.CTkToplevel):
         ]
         for idx, (btn_text, desc, cb_key, icon_name) in enumerate(launch_items, start=1):
             self._add_action_row(ext_card, idx, btn_text, desc, cb_key, icon_name=icon_name)
+
+        # 4. Autonomy & Context
+        auto_card = self._make_section_card(scroll, "Autonomy & Context")
+        preset_sw_tip = (
+            "Autonomous Task Preset Switching\n\n"
+            "When enabled, the agent can invoke switch_preset() mid-turn to adjust\n"
+            "reasoning effort, sampling parameters, and guidance for specialized tasks."
+        )
+        self._add_switch_row(
+            auto_card,
+            row=1,
+            label="Allow agent to switch Task Presets",
+            description="Let the model switch between Auto, Coding, Visual Artist, and custom presets.",
+            state_key="brainstorm_allow_agent_preset_switch",
+            callback_key="on_allow_agent_preset_switch",
+            default=True,
+            tooltip=preset_sw_tip,
+            progress_color=theme.BLUE,
+            help_icon_text=preset_sw_tip,
+        )
+
+        mcp_sw_tip = (
+            "Autonomous MCP Server Connection\n\n"
+            "When enabled, the agent can connect, toggle, or add configured MCP servers\n"
+            "during a turn and immediately use their newly exposed tools."
+        )
+        self._add_switch_row(
+            auto_card,
+            row=2,
+            label="Allow agent to connect/reconnect MCP servers",
+            description="Allow mid-turn MCP connection and automatic tool-list refresh.",
+            state_key="brainstorm_allow_agent_mcp_connect",
+            callback_key="on_allow_agent_mcp_connect",
+            default=True,
+            tooltip=mcp_sw_tip,
+            progress_color=theme.GREEN,
+            help_icon_text=mcp_sw_tip,
+        )
+
+        raw_compact = self._state.get("brainstorm_auto_compact_pct", 75)
+        try:
+            compact_int = int(raw_compact) if raw_compact is not None else 75
+        except (TypeError, ValueError):
+            compact_int = 75
+        compact_display = "Off" if compact_int == 0 else f"{compact_int}%"
+        compact_opts = ["Off", "65%", "75%", "85%"]
+        if compact_display not in compact_opts:
+            compact_opts.append(compact_display)
+        compact_var = ctk.StringVar(value=compact_display)
+        self._vars["brainstorm_auto_compact_pct"] = compact_var
+
+        compact_lbl_wrap = ctk.CTkFrame(auto_card, fg_color="transparent")
+        compact_lbl_wrap.grid(row=3, column=0, sticky="w", padx=(14, 10), pady=6)
+        ctk.CTkLabel(
+            compact_lbl_wrap,
+            text="Auto-Compact Threshold",
+            font=theme.font(theme.FONT_BODY, "bold"),
+            text_color=theme.TEXT,
+        ).pack(side="left")
+        compact_tip = (
+            "Automatic Thread Compaction Threshold\n\n"
+            "Summarizes older turns once estimated thread usage exceeds this\n"
+            "percentage of the active model's num_ctx. Choose Off to disable."
+        )
+        create_help_icon(compact_lbl_wrap, compact_tip).pack(side="left", padx=(6, 0))
+
+        compact_menu = ctk.CTkOptionMenu(
+            auto_card,
+            variable=compact_var,
+            values=compact_opts,
+            width=160,
+            height=30,
+            corner_radius=6,
+            fg_color=theme.CARD_BG,
+            button_color=theme.SURFACE_HOVER,
+            button_hover_color=theme.BLUE,
+            text_color=theme.TEXT,
+            font=theme.font(theme.FONT_CAPTION),
+            command=self._on_auto_compact_selected,
+        )
+        compact_menu.grid(row=3, column=1, columnspan=2, sticky="e", padx=14, pady=(6, 10))
+        self._widgets["brainstorm_auto_compact_pct"] = compact_menu
+        ToolTip(compact_menu, compact_tip)
+
+        # 5. Project MCP Scope
+        mcp_card = self._make_section_card(scroll, "Project MCP Scope")
+        mcp_hdr_row = ctk.CTkFrame(mcp_card, fg_color="transparent")
+        mcp_hdr_row.grid(row=1, column=0, columnspan=3, sticky="ew", padx=14, pady=(0, 6))
+        mcp_hdr_row.grid_columnconfigure(0, weight=1)
+
+        raw_servers = self._state.get("mcp_servers") or []
+        server_names: list[str] = []
+        for srv in raw_servers:
+            if isinstance(srv, dict):
+                nm = str(srv.get("name") or "").strip()
+            else:
+                nm = str(getattr(srv, "name", srv) or "").strip()
+            if nm and nm not in server_names:
+                server_names.append(nm)
+
+        scoped_raw = self._state.get("project_mcp_servers")
+        scoped_list = (
+            [str(s) for s in scoped_raw if str(s).strip()]
+            if isinstance(scoped_raw, list)
+            else None
+        )
+        scope_status_text = (
+            "Scope: All connected servers (default)"
+            if scoped_list is None
+            else f"Scope: {len(scoped_list)} server(s) selected for this project"
+        )
+        scope_status_lbl = ctk.CTkLabel(
+            mcp_hdr_row,
+            text=scope_status_text,
+            font=theme.font(theme.FONT_CAPTION),
+            text_color=theme.TEXT_DIM,
+            anchor="w",
+        )
+        scope_status_lbl.grid(row=0, column=0, sticky="w")
+        self._widgets["mcp_scope_status"] = scope_status_lbl
+
+        all_btn = ctk.CTkButton(
+            mcp_hdr_row,
+            text="All Connected (Default)",
+            image=icons.get_icon("mcp", 14, "default"),
+            compound="left",
+            width=184,
+            height=30,
+            corner_radius=6,
+            fg_color=theme.CARD_BG,
+            hover_color=theme.SURFACE_HOVER,
+            border_color=theme.BORDER,
+            border_width=1,
+            text_color=theme.TEXT,
+            font=theme.font(theme.FONT_CAPTION, "bold"),
+            command=self._reset_project_mcp_scope,
+        )
+        all_btn.grid(row=0, column=1, sticky="e")
+        self._widgets["mcp_scope_all_btn"] = all_btn
+        ToolTip(all_btn, "Clear per-project MCP restrictions so all connected servers are available.")
+
+        self._mcp_scope_vars: dict[str, ctk.BooleanVar] = {}
+        mcp_list_wrap = ctk.CTkFrame(mcp_card, fg_color="transparent")
+        mcp_list_wrap.grid(row=2, column=0, columnspan=3, sticky="ew", padx=14, pady=(0, 10))
+        if not server_names:
+            ctk.CTkLabel(
+                mcp_list_wrap,
+                text="No MCP servers configured. Use MCP Servers... above to add one.",
+                font=theme.font(theme.FONT_CAPTION),
+                text_color=theme.TEXT_DIM,
+                anchor="w",
+            ).pack(anchor="w", pady=(2, 2))
+        else:
+            for srv_name in server_names:
+                checked = True if scoped_list is None else (srv_name in scoped_list)
+                var = ctk.BooleanVar(value=checked)
+                self._mcp_scope_vars[srv_name] = var
+                cb = ctk.CTkCheckBox(
+                    mcp_list_wrap,
+                    text=srv_name,
+                    variable=var,
+                    height=26,
+                    checkbox_width=18,
+                    checkbox_height=18,
+                    corner_radius=4,
+                    font=theme.font(theme.FONT_CAPTION),
+                    text_color=theme.TEXT,
+                    fg_color=theme.BLUE,
+                    border_color=theme.BORDER_STRONG,
+                    command=self._on_project_mcp_checkbox_changed,
+                )
+                cb.pack(anchor="w", pady=2)
+                self._widgets[f"mcp_scope_{srv_name}"] = cb
+
+        # 6. Custom Presets & Slash Snippets
+        cust_card = self._make_section_card(scroll, "Custom Presets & Slash Snippets")
+        cust_card.grid_columnconfigure(0, weight=1)
+
+        preset_hdr = ctk.CTkFrame(cust_card, fg_color="transparent")
+        preset_hdr.grid(row=1, column=0, columnspan=3, sticky="ew", padx=14, pady=(0, 4))
+        ctk.CTkLabel(
+            preset_hdr,
+            text="Custom Task Presets",
+            font=theme.font(theme.FONT_CAPTION, "bold"),
+            text_color=theme.TEXT,
+        ).pack(side="left")
+        create_help_icon(
+            preset_hdr,
+            "Save reusable Task Presets (thinking depth, temperature, and guidance) "
+            "available in the top-bar Preset dropdown and /preset command.",
+        ).pack(side="left", padx=(6, 0))
+
+        preset_form = ctk.CTkFrame(cust_card, fg_color="transparent")
+        preset_form.grid(row=2, column=0, columnspan=3, sticky="ew", padx=14, pady=(0, 6))
+        preset_form.grid_columnconfigure(3, weight=1)
+
+        self._new_preset_name = ctk.CTkEntry(
+            preset_form,
+            placeholder_text="Preset name",
+            width=120,
+            height=30,
+            fg_color=theme.CARD_BG,
+            border_color=theme.BORDER,
+            text_color=theme.TEXT,
+            font=theme.font(theme.FONT_CAPTION),
+        )
+        self._new_preset_name.grid(row=0, column=0, padx=(0, 4))
+
+        self._new_preset_think_var = ctk.StringVar(value="medium")
+        ctk.CTkOptionMenu(
+            preset_form,
+            variable=self._new_preset_think_var,
+            values=["auto", "off", "on", "low", "medium", "high", "xhigh"],
+            width=92,
+            height=30,
+            corner_radius=6,
+            fg_color=theme.CARD_BG,
+            button_color=theme.SURFACE_HOVER,
+            button_hover_color=theme.BLUE,
+            text_color=theme.TEXT,
+            font=theme.font(theme.FONT_CAPTION),
+        ).grid(row=0, column=1, padx=(0, 4))
+
+        self._new_preset_temp = ctk.CTkEntry(
+            preset_form,
+            placeholder_text="Temp",
+            width=64,
+            height=30,
+            fg_color=theme.CARD_BG,
+            border_color=theme.BORDER,
+            text_color=theme.TEXT,
+            font=theme.font(theme.FONT_CAPTION),
+        )
+        self._new_preset_temp.grid(row=0, column=2, padx=(0, 4))
+
+        self._new_preset_guidance = ctk.CTkEntry(
+            preset_form,
+            placeholder_text="System guidance (optional)",
+            height=30,
+            fg_color=theme.CARD_BG,
+            border_color=theme.BORDER,
+            text_color=theme.TEXT,
+            font=theme.font(theme.FONT_CAPTION),
+        )
+        self._new_preset_guidance.grid(row=0, column=3, sticky="ew", padx=(0, 4))
+
+        add_preset_btn = ctk.CTkButton(
+            preset_form,
+            text="Save",
+            image=icons.get_icon("plus", 14, "on_accent"),
+            compound="left",
+            width=76,
+            height=30,
+            corner_radius=6,
+            fg_color=theme.BLUE_BTN,
+            hover_color=theme.BLUE_BTN_HOVER,
+            text_color="#ffffff",
+            font=theme.font(theme.FONT_CAPTION, "bold"),
+            command=self._save_custom_preset_row,
+        )
+        add_preset_btn.grid(row=0, column=4)
+        self._widgets["save_custom_preset_btn"] = add_preset_btn
+
+        self._custom_presets_list_frame = ctk.CTkFrame(cust_card, fg_color="transparent")
+        self._custom_presets_list_frame.grid(row=3, column=0, columnspan=3, sticky="ew", padx=14, pady=(0, 10))
+        self._custom_presets_list_frame.grid_columnconfigure(0, weight=1)
+        self._render_custom_presets_list()
+
+        snip_hdr = ctk.CTkFrame(cust_card, fg_color="transparent")
+        snip_hdr.grid(row=4, column=0, columnspan=3, sticky="ew", padx=14, pady=(2, 4))
+        ctk.CTkLabel(
+            snip_hdr,
+            text="Slash Prompt Snippets",
+            font=theme.font(theme.FONT_CAPTION, "bold"),
+            text_color=theme.TEXT,
+        ).pack(side="left")
+        create_help_icon(
+            snip_hdr,
+            "Save reusable prompt templates triggered in the composer via /<name>.",
+        ).pack(side="left", padx=(6, 0))
+
+        snip_form = ctk.CTkFrame(cust_card, fg_color="transparent")
+        snip_form.grid(row=5, column=0, columnspan=3, sticky="ew", padx=14, pady=(0, 6))
+        snip_form.grid_columnconfigure(1, weight=1)
+
+        self._new_snippet_name = ctk.CTkEntry(
+            snip_form,
+            placeholder_text="name (e.g. review)",
+            width=140,
+            height=30,
+            fg_color=theme.CARD_BG,
+            border_color=theme.BORDER,
+            text_color=theme.TEXT,
+            font=theme.font(theme.FONT_CAPTION),
+        )
+        self._new_snippet_name.grid(row=0, column=0, padx=(0, 4))
+
+        self._new_snippet_prompt = ctk.CTkEntry(
+            snip_form,
+            placeholder_text="Snippet prompt text...",
+            height=30,
+            fg_color=theme.CARD_BG,
+            border_color=theme.BORDER,
+            text_color=theme.TEXT,
+            font=theme.font(theme.FONT_CAPTION),
+        )
+        self._new_snippet_prompt.grid(row=0, column=1, sticky="ew", padx=(0, 4))
+
+        add_snip_btn = ctk.CTkButton(
+            snip_form,
+            text="Save",
+            image=icons.get_icon("plus", 14, "on_accent"),
+            compound="left",
+            width=76,
+            height=30,
+            corner_radius=6,
+            fg_color=theme.BLUE_BTN,
+            hover_color=theme.BLUE_BTN_HOVER,
+            text_color="#ffffff",
+            font=theme.font(theme.FONT_CAPTION, "bold"),
+            command=self._save_prompt_snippet_row,
+        )
+        add_snip_btn.grid(row=0, column=2)
+        self._widgets["save_prompt_snippet_btn"] = add_snip_btn
+
+        self._snippets_list_frame = ctk.CTkFrame(cust_card, fg_color="transparent")
+        self._snippets_list_frame.grid(row=6, column=0, columnspan=3, sticky="ew", padx=14, pady=(0, 12))
+        self._snippets_list_frame.grid_columnconfigure(0, weight=1)
+        self._render_prompt_snippets_list()
+
+    def _on_auto_compact_selected(self, value: str) -> None:
+        clean = str(value or "").strip().lower()
+        if clean == "off":
+            pct = 0
+        else:
+            try:
+                pct = int(clean.rstrip("%"))
+            except ValueError:
+                pct = 75
+        self._invoke("on_auto_compact_pct", pct)
+
+    def _on_project_mcp_checkbox_changed(self) -> None:
+        selected = [name for name, var in self._mcp_scope_vars.items() if bool(var.get())]
+        lbl = self._widgets.get("mcp_scope_status")
+        if lbl is not None and lbl.winfo_exists():
+            lbl.configure(text=f"Scope: {len(selected)} server(s) selected for this project")
+        self._invoke("on_project_mcp_scope", selected)
+
+    def _reset_project_mcp_scope(self) -> None:
+        for var in self._mcp_scope_vars.values():
+            var.set(True)
+        lbl = self._widgets.get("mcp_scope_status")
+        if lbl is not None and lbl.winfo_exists():
+            lbl.configure(text="Scope: All connected servers (default)")
+        self._invoke("on_project_mcp_scope", None)
+
+    def _get_dialog_custom_presets(self) -> dict[str, dict[str, Any]]:
+        if isinstance(self._state.get("custom_presets"), dict):
+            return {
+                str(k): dict(v)
+                for k, v in self._state["custom_presets"].items()
+                if k and isinstance(v, dict)
+            }
+        return config.get_custom_presets()
+
+    def _render_custom_presets_list(self) -> None:
+        frame = getattr(self, "_custom_presets_list_frame", None)
+        if frame is None or not frame.winfo_exists():
+            return
+        for child in frame.winfo_children():
+            child.destroy()
+        presets = self._get_dialog_custom_presets()
+        if not presets:
+            ctk.CTkLabel(
+                frame,
+                text="No custom presets saved yet.",
+                font=theme.font(theme.FONT_CAPTION),
+                text_color=theme.TEXT_DIM,
+                anchor="w",
+            ).pack(anchor="w")
+            return
+        for pid, data in presets.items():
+            row = ctk.CTkFrame(frame, fg_color=theme.CARD_BG, corner_radius=6)
+            row.pack(fill="x", pady=2)
+            label = str(data.get("label") or pid)
+            think = str(data.get("thinking") or "auto")
+            temp = data.get("temperature")
+            temp_txt = f", temp {temp}" if temp is not None else ""
+            ctk.CTkLabel(
+                row,
+                text=f"{label}  ({think}{temp_txt})",
+                font=theme.font(theme.FONT_CAPTION),
+                text_color=theme.TEXT,
+                anchor="w",
+            ).pack(side="left", padx=8, pady=4)
+            ctk.CTkButton(
+                row,
+                text="",
+                image=icons.get_icon("trash", 14, "dim"),
+                width=28,
+                height=26,
+                corner_radius=5,
+                fg_color="transparent",
+                hover_color=theme.SURFACE_HOVER,
+                command=lambda p=pid: self._delete_custom_preset_row(p),
+            ).pack(side="right", padx=4, pady=2)
+
+    def _save_custom_preset_row(self) -> None:
+        label = str(self._new_preset_name.get() or "").strip()
+        if not label:
+            return
+        pid = re.sub(r"[^a-z0-9]+", "_", label.lower()).strip("_") or "custom_preset"
+        think = str(self._new_preset_think_var.get() or "auto").strip().lower()
+        temp_raw = str(self._new_preset_temp.get() or "").strip()
+        temp_val: float | None = None
+        if temp_raw:
+            try:
+                temp_val = max(0.0, min(2.0, float(temp_raw)))
+            except ValueError:
+                temp_val = None
+        guidance = str(self._new_preset_guidance.get() or "").strip()
+        payload: dict[str, Any] = {
+            "id": pid,
+            "label": label,
+            "thinking": think,
+            "temperature": temp_val,
+            "system_guidance": guidance,
+        }
+        if isinstance(self._state.get("custom_presets"), dict):
+            self._state["custom_presets"][pid] = dict(payload)
+        else:
+            config.save_custom_preset(pid, payload)
+        self._new_preset_name.delete(0, "end")
+        self._new_preset_temp.delete(0, "end")
+        self._new_preset_guidance.delete(0, "end")
+        self._render_custom_presets_list()
+        self._invoke("on_presets_changed")
+
+    def _delete_custom_preset_row(self, preset_id: str) -> None:
+        if isinstance(self._state.get("custom_presets"), dict):
+            self._state["custom_presets"].pop(preset_id, None)
+        else:
+            config.delete_custom_preset(preset_id)
+        self._render_custom_presets_list()
+        self._invoke("on_presets_changed")
+
+    def _get_dialog_prompt_snippets(self) -> dict[str, str]:
+        if isinstance(self._state.get("prompt_snippets"), dict):
+            return {
+                str(k): str(v)
+                for k, v in self._state["prompt_snippets"].items()
+                if k and isinstance(v, str)
+            }
+        return config.get_prompt_snippets()
+
+    def _render_prompt_snippets_list(self) -> None:
+        frame = getattr(self, "_snippets_list_frame", None)
+        if frame is None or not frame.winfo_exists():
+            return
+        for child in frame.winfo_children():
+            child.destroy()
+        snippets = self._get_dialog_prompt_snippets()
+        if not snippets:
+            ctk.CTkLabel(
+                frame,
+                text="No slash snippets saved yet.",
+                font=theme.font(theme.FONT_CAPTION),
+                text_color=theme.TEXT_DIM,
+                anchor="w",
+            ).pack(anchor="w")
+            return
+        for name, prompt_text in snippets.items():
+            row = ctk.CTkFrame(frame, fg_color=theme.CARD_BG, corner_radius=6)
+            row.pack(fill="x", pady=2)
+            preview = truncate(" ".join(prompt_text.split()), 48)
+            ctk.CTkLabel(
+                row,
+                text=f"/{name}  —  {preview}",
+                font=theme.font(theme.FONT_CAPTION),
+                text_color=theme.TEXT,
+                anchor="w",
+            ).pack(side="left", padx=8, pady=4)
+            ctk.CTkButton(
+                row,
+                text="",
+                image=icons.get_icon("trash", 14, "dim"),
+                width=28,
+                height=26,
+                corner_radius=5,
+                fg_color="transparent",
+                hover_color=theme.SURFACE_HOVER,
+                command=lambda n=name: self._delete_prompt_snippet_row(n),
+            ).pack(side="right", padx=4, pady=2)
+
+    def _save_prompt_snippet_row(self) -> None:
+        raw_name = str(self._new_snippet_name.get() or "").strip().lstrip("/")
+        clean_name = re.sub(r"\s+", "_", raw_name)
+        prompt_text = str(self._new_snippet_prompt.get() or "").strip()
+        if not clean_name or not prompt_text:
+            return
+        if isinstance(self._state.get("prompt_snippets"), dict):
+            self._state["prompt_snippets"][clean_name] = prompt_text
+        else:
+            config.save_prompt_snippet(clean_name, prompt_text)
+        self._new_snippet_name.delete(0, "end")
+        self._new_snippet_prompt.delete(0, "end")
+        self._render_prompt_snippets_list()
+        self._invoke("on_snippets_changed")
+
+    def _delete_prompt_snippet_row(self, name: str) -> None:
+        if isinstance(self._state.get("prompt_snippets"), dict):
+            self._state["prompt_snippets"].pop(name, None)
+        else:
+            config.delete_prompt_snippet(name)
+        self._render_prompt_snippets_list()
+        self._invoke("on_snippets_changed")
 
     _WEB_SEARCH_HINTS: dict[str, str] = {
         "Auto (Free)": "Zero-config free cascade: Bing (with anti-poison filter) → DuckDuckGo → Wikipedia.",

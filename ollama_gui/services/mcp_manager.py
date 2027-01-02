@@ -176,11 +176,14 @@ class MCPServerConfig:
         )
 
 
-def _format_tool_result(result: dict[str, Any]) -> tuple[bool, str]:
-    """Format an MCP ``tools/call`` result payload into ``(ok, text)``."""
+def _format_tool_result_with_media(
+    result: dict[str, Any],
+) -> tuple[bool, str, list[dict[str, str]]]:
+    """Format an MCP ``tools/call`` result payload into ``(ok, text, images)``."""
     is_error = bool(result.get("isError", False))
     content = result.get("content")
     parts: list[str] = []
+    images: list[dict[str, str]] = []
 
     if isinstance(content, list):
         for block in content:
@@ -191,9 +194,14 @@ def _format_tool_result(result: dict[str, Any]) -> tuple[bool, str]:
             if btype == "text":
                 parts.append(str(block.get("text", "")))
             elif btype == "image":
-                mime = block.get("mimeType", "image/*")
+                mime = str(block.get("mimeType") or "image/*")
                 data = block.get("data", "")
-                parts.append(f"[image: {mime}, {len(data)} chars base64]")
+                if isinstance(data, str) and data:
+                    images.append({"mime_type": mime, "data": data})
+                    data_len = len(data)
+                else:
+                    data_len = len(data) if data is not None else 0
+                parts.append(f"[image: {mime}, {data_len} chars base64]")
             elif btype == "audio":
                 mime = block.get("mimeType", "audio/*")
                 parts.append(f"[audio: {mime}]")
@@ -214,7 +222,13 @@ def _format_tool_result(result: dict[str, Any]) -> tuple[bool, str]:
     text = "\n".join(p for p in parts if p != "").strip()
     if not text and is_error:
         text = "MCP tool returned an error with no message."
-    return (not is_error, text)
+    return (not is_error, text, images)
+
+
+def _format_tool_result(result: dict[str, Any]) -> tuple[bool, str]:
+    """Format an MCP ``tools/call`` result payload into ``(ok, text)``."""
+    ok, text, _ = _format_tool_result_with_media(result)
+    return (ok, text)
 
 
 def _sanitize_server_name(name: str) -> str:
@@ -327,6 +341,19 @@ class MCPStdioClient:
             return _format_tool_result(result)
         except Exception as exc:
             return (False, f"MCP STDIO call failed: {exc}")
+
+    def call_tool_with_media(
+        self, tool_name: str, arguments: dict[str, Any] | None = None
+    ) -> tuple[bool, str, list[dict[str, str]]]:
+        """Invoke a tool and return ``(ok, formatted_output, images)``."""
+        try:
+            result = self._request(
+                "tools/call",
+                {"name": tool_name, "arguments": arguments or {}},
+            )
+            return _format_tool_result_with_media(result)
+        except Exception as exc:
+            return (False, f"MCP STDIO call failed: {exc}", [])
 
     def close(self) -> None:
         """Terminate the subprocess cleanly."""
@@ -562,6 +589,19 @@ class MCPHttpClient:
             return _format_tool_result(result)
         except Exception as exc:
             return (False, f"MCP HTTP call failed: {exc}")
+
+    def call_tool_with_media(
+        self, tool_name: str, arguments: dict[str, Any] | None = None
+    ) -> tuple[bool, str, list[dict[str, str]]]:
+        """Invoke a tool over HTTP and return ``(ok, formatted_output, images)``."""
+        try:
+            result = self._request(
+                "tools/call",
+                {"name": tool_name, "arguments": arguments or {}},
+            )
+            return _format_tool_result_with_media(result)
+        except Exception as exc:
+            return (False, f"MCP HTTP call failed: {exc}", [])
 
     def close(self) -> None:
         """Reset HTTP session state."""
@@ -969,12 +1009,24 @@ class MCPManager:
                 qualified = f"mcp__{safe_server}__{raw_name}"
                 self._tool_map[qualified] = (server_name, raw_name)
 
-    def get_ollama_tools(self) -> list[dict[str, Any]]:
-        """Return Ollama function-calling tool schemas for all connected & enabled servers."""
+    def get_ollama_tools(
+        self,
+        allowed_servers: set[str] | list[str] | tuple[str, ...] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Return Ollama function-calling tool schemas for connected & enabled servers.
+
+        When *allowed_servers* is provided, only servers whose name is in
+        *allowed_servers* are included (an empty collection yields ``[]``).
+        """
+        allowed_set = (
+            {str(s) for s in allowed_servers} if allowed_servers is not None else None
+        )
         ollama_tools: list[dict[str, Any]] = []
         with self._lock:
             self._rebuild_tool_map()
             for server_name, tools in self._tools_by_server.items():
+                if allowed_set is not None and server_name not in allowed_set:
+                    continue
                 cfg = self._servers.get(server_name)
                 client = self._clients.get(server_name)
                 if cfg is None or not cfg.enabled or client is None or not client.is_connected:
@@ -1017,6 +1069,27 @@ class MCPManager:
                 return (False, f"MCP server '{server_name}' is not connected.")
 
         return client.call_tool(raw_tool_name, arguments)
+
+    def call_tool_with_media(
+        self, qualified_name: str, arguments: dict[str, Any] | None = None
+    ) -> tuple[bool, str, list[dict[str, str]]]:
+        """Invoke a namespaced ``mcp__<server>__<tool>`` tool and return media blocks."""
+        with self._lock:
+            target = self._tool_map.get(qualified_name)
+            if target is None:
+                return (False, f"Unknown MCP tool: {qualified_name}", [])
+            server_name, raw_tool_name = target
+            cfg = self._servers.get(server_name)
+            client = self._clients.get(server_name)
+            if cfg is None or not cfg.enabled:
+                return (False, f"MCP server '{server_name}' is disabled.", [])
+            if client is None or not client.is_connected:
+                return (False, f"MCP server '{server_name}' is not connected.", [])
+
+        if hasattr(client, "call_tool_with_media"):
+            return client.call_tool_with_media(raw_tool_name, arguments)
+        ok, text = client.call_tool(raw_tool_name, arguments)
+        return (ok, text, [])
 
     def shutdown_all(self) -> None:
         """Stop all active MCP server connections."""

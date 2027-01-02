@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import copy
 import io
 import json
 import math
@@ -14,6 +15,7 @@ import sys
 import threading
 import time
 import tkinter as tk
+import uuid
 import xml.etree.ElementTree as ET
 import zipfile
 from datetime import datetime, timezone
@@ -42,6 +44,12 @@ from ollama_gui.services.brainstorm_memory import (
     memory_file_path,
     save_project_memory,
     should_compact_thread,
+)
+from ollama_gui.services.brainstorm_presets import (
+    get_all_presets,
+    get_preset,
+    preset_to_chat_options,
+    resolve_effort_label_for_ui,
 )
 from ollama_gui.services.brainstorm_store import (
     IMAGE_EXTS,
@@ -97,6 +105,7 @@ from ollama_gui.views.components.permissions_popover import (
     format_permission_pill,
 )
 from ollama_gui.views.components.skills_dialog import SkillsManagerDialog
+from ollama_gui.views.components.slash_palette import SlashPalette
 from ollama_gui.views.components.split_sash import SplitSash
 from ollama_gui.views.components.tooltip import ToolTip
 
@@ -765,6 +774,13 @@ class BrainstormView(ctk.CTkFrame):
         self._search_matches: list[tuple[str, str]] = []
         self._search_idx: int = 0
         self._compacting: bool = False
+        self._inline_transcript_images: list[Any] = []
+        self._inline_img_seq: int = 0
+        self._tool_call_records: list[dict[str, Any]] = []
+        self._tool_rec_seq: int = 0
+        raw_preset_id = str(config.get("brainstorm_preset") or "auto").strip() or "auto"
+        init_preset = get_preset(raw_preset_id)
+        self._active_preset_id: str = init_preset.id if init_preset is not None else "auto"
 
         self._skills = SkillsManager()
         try:
@@ -808,6 +824,10 @@ class BrainstormView(ctk.CTkFrame):
             brain_getter=self._get_project_brain,
             on_brain_updated=lambda: self._post_ui(self._refresh_brain_drawer),
             thread_id_getter=lambda: (self._active_thread.id if self._active_thread else ""),
+            preset_changed_cb=self._on_agent_preset_changed,
+            allowed_mcp_servers_getter=self._get_allowed_mcp_servers,
+            model_thinking_levels_getter=self._get_model_thinking_levels,
+            model_supports_vision_getter=self._model_supports_vision,
         )
 
         self._deps_ok, self._missing_deps = self._voice.check_dependencies()
@@ -840,6 +860,8 @@ class BrainstormView(ctk.CTkFrame):
 
     def destroy(self) -> None:
         self._closing = True
+        if hasattr(self, "_inline_transcript_images"):
+            self._inline_transcript_images.clear()
         super().destroy()
 
     @property
@@ -1147,7 +1169,7 @@ class BrainstormView(ctk.CTkFrame):
         # Row 0: Clean Top Header Bar
         top = ctk.CTkFrame(self._main, fg_color="transparent")
         top.grid(row=0, column=0, sticky="ew", padx=10, pady=(12, 6))
-        top.grid_columnconfigure(5, weight=1)
+        top.grid_columnconfigure(6, weight=1)
 
         self._nav_toggle_btn = ctk.CTkButton(
             top,
@@ -1200,6 +1222,32 @@ class BrainstormView(ctk.CTkFrame):
             "Auto-prefers your saved brainstorm model, running model, or gemma-4.",
         )
 
+        init_preset_obj = get_preset(self._active_preset_id) or get_preset("auto")
+        init_preset_label = init_preset_obj.label if init_preset_obj is not None else "Auto"
+        self._preset_var = ctk.StringVar(value=init_preset_label)
+        self._preset_dropdown = ctk.CTkOptionMenu(
+            top,
+            variable=self._preset_var,
+            values=self._preset_dropdown_values(include_custom=False),
+            width=118,
+            height=32,
+            corner_radius=8,
+            fg_color=self.CARD_BG,
+            button_color=theme.SURFACE,
+            button_hover_color=theme.SURFACE_HOVER,
+            text_color=self.TEXT,
+            font=theme.font(theme.FONT_CAPTION),
+            dynamic_resizing=False,
+            command=self._on_preset_selected,
+        )
+        self._preset_dropdown.grid(row=0, column=3, padx=(0, 4), sticky="w")
+        ToolTip(
+            self._preset_dropdown,
+            "Task Preset\n\n"
+            "Tunes reasoning effort, sampling temperature, top-p, repeat penalty,\n"
+            "and task guidance without reloading the model.",
+        )
+
         self._effort_dropdown = ctk.CTkOptionMenu(
             top,
             variable=self._effort_var,
@@ -1215,7 +1263,7 @@ class BrainstormView(ctk.CTkFrame):
             dynamic_resizing=False,
             command=self._on_effort_changed,
         )
-        self._effort_dropdown.grid(row=0, column=3, padx=(0, 4), sticky="w")
+        self._effort_dropdown.grid(row=0, column=4, padx=(0, 4), sticky="w")
         self._effort_tooltip = ToolTip(
             self._effort_dropdown,
             "Reasoning Effort\n\n"
@@ -1238,7 +1286,7 @@ class BrainstormView(ctk.CTkFrame):
             dynamic_resizing=False,
             command=self._on_temp_changed,
         )
-        self._temp_dropdown.grid(row=0, column=4, padx=(0, 4), sticky="w")
+        self._temp_dropdown.grid(row=0, column=5, padx=(0, 4), sticky="w")
         ToolTip(
             self._temp_dropdown,
             "Sampling Temperature\n\n"
@@ -1254,7 +1302,7 @@ class BrainstormView(ctk.CTkFrame):
             text_color=self.BLUE,
             anchor="w",
         )
-        self._active_ctx_badge.grid(row=0, column=5, padx=4, sticky="w")
+        self._active_ctx_badge.grid(row=0, column=6, padx=4, sticky="w")
         ToolTip(
             self._active_ctx_badge,
             "Model Warm Status & Context Window\n\n"
@@ -1263,7 +1311,7 @@ class BrainstormView(ctk.CTkFrame):
         )
 
         actions = ctk.CTkFrame(top, fg_color="transparent")
-        actions.grid(row=0, column=6, sticky="e")
+        actions.grid(row=0, column=7, sticky="e")
 
         self._settings_btn = ctk.CTkButton(
             actions,
@@ -1762,6 +1810,7 @@ class BrainstormView(ctk.CTkFrame):
         input_row = ctk.CTkFrame(self._main, fg_color="transparent")
         input_row.grid(row=6, column=0, sticky="ew", padx=14, pady=(0, 12))
         input_row.grid_columnconfigure(0, weight=1)
+        self._input_row = input_row
 
         # Attachment chip strip (shown above input when _pending_images or _pending_files is non-empty)
         self._attach_chip_frame = ctk.CTkFrame(input_row, fg_color="transparent")
@@ -1809,10 +1858,21 @@ class BrainstormView(ctk.CTkFrame):
         )
         self._input_box.grid(row=1, column=0, sticky="ew", padx=(0, 6))
         self._input_box.bind("<Return>", self._on_enter_pressed)
+        self._input_box.bind("<KeyRelease>", self._on_input_key_release)
+        self._input_box.bind("<Up>", lambda e: self._on_input_nav_key("up"))
+        self._input_box.bind("<Down>", lambda e: self._on_input_nav_key("down"))
+        self._input_box.bind("<Tab>", lambda e: self._on_input_nav_key("tab"))
+        self._input_box.bind("<Escape>", lambda e: self._on_input_nav_key("escape"))
         self._input_box.bind("<Control-v>", self._on_paste_clipboard)
         self._input_box.bind("<Control-V>", self._on_paste_clipboard)
         self._input_box._textbox.bind("<Control-v>", self._on_paste_clipboard)
         self._input_box._textbox.bind("<Control-V>", self._on_paste_clipboard)
+        self._slash_palette = SlashPalette(
+            self._main,
+            on_select=self._on_slash_command_selected,
+            max_visible=8,
+        )
+        self._slash_palette.set_anchor(self._input_row)
         ToolTip(
             self._input_box,
             "Hybrid Text, File & Image Composer\n\n"
@@ -2062,6 +2122,12 @@ class BrainstormView(ctk.CTkFrame):
 
         self._refresh_project_files()
         self._rebuild_context()
+        proj_cfg = config.get_project_brainstorm_settings(self._active_project_path)
+        proj_preset = proj_cfg.get("preset")
+        if proj_preset and get_preset(str(proj_preset)) is not None:
+            self._apply_preset(str(proj_preset), persist_global=False, persist_project=False)
+        elif self._active_preset_id != "auto":
+            self._apply_preset(self._active_preset_id, persist_global=False, persist_project=False)
         self._render_active_thread()
         self._set_nav_tab(self._nav_tab)
 
@@ -2628,6 +2694,8 @@ class BrainstormView(ctk.CTkFrame):
         self._voice_session_gen += 1
         self._interrupt_all()
         self._plan_state = None
+        if hasattr(self, "_tool_call_records"):
+            self._tool_call_records.clear()
         if hasattr(self, "_artifact_drawer"):
             self._artifact_drawer.clear()
         self._active_project_path = path
@@ -2641,6 +2709,10 @@ class BrainstormView(ctk.CTkFrame):
                 model=self._display_to_model.get(self._model_var.get(), ""),
             )
         config.save({"brainstorm_active_thread_id": self._active_thread.id})
+        proj_cfg = config.get_project_brainstorm_settings(path)
+        proj_preset = proj_cfg.get("preset")
+        if proj_preset and get_preset(str(proj_preset)) is not None:
+            self._apply_preset(str(proj_preset), persist_global=True, persist_project=False)
         self._refresh_project_files()
         self._rebuild_context()
         self._render_active_thread()
@@ -2650,6 +2722,8 @@ class BrainstormView(ctk.CTkFrame):
         self._voice_session_gen += 1
         self._interrupt_all()
         self._plan_state = None
+        if hasattr(self, "_tool_call_records"):
+            self._tool_call_records.clear()
         if hasattr(self, "_artifact_drawer"):
             self._artifact_drawer.clear()
         self._active_project_path = project_path
@@ -2672,6 +2746,8 @@ class BrainstormView(ctk.CTkFrame):
         self._voice_session_gen += 1
         self._interrupt_all()
         self._plan_state = None
+        if hasattr(self, "_tool_call_records"):
+            self._tool_call_records.clear()
         self._clear_task_checklist()
         if hasattr(self, "_artifact_drawer"):
             self._artifact_drawer.clear()
@@ -2684,6 +2760,10 @@ class BrainstormView(ctk.CTkFrame):
         if t.model and t.model in self._model_to_display:
             self._model_var.set(self._model_to_display[t.model])
             self._active_model_name = t.model
+        proj_cfg = config.get_project_brainstorm_settings(t.project_path)
+        proj_preset = proj_cfg.get("preset")
+        if proj_preset and get_preset(str(proj_preset)) is not None:
+            self._apply_preset(str(proj_preset), persist_global=True, persist_project=False)
         self._refresh_project_files()
         self._rebuild_context()
         self._render_active_thread()
@@ -2720,6 +2800,8 @@ class BrainstormView(ctk.CTkFrame):
         was_active = self._active_thread is not None and self._active_thread.id == thread_id
         self._store.delete_thread(thread_id)
         if was_active:
+            if hasattr(self, "_tool_call_records"):
+                self._tool_call_records.clear()
             remaining = self._store.list_threads(project_path=self._active_project_path)
             if remaining:
                 self._active_thread = remaining[0]
@@ -2813,7 +2895,17 @@ class BrainstormView(ctk.CTkFrame):
         pct = min(100, int(round((tokens / max(1, num_ctx)) * 100)))
         tokens_str = f"{tokens / 1000:.1f}k" if tokens >= 1000 else str(tokens)
         ctx_str = format_ctx_short(num_ctx)
-        color = self.GREEN if pct < 55 else (self.AMBER if pct <= 80 else self.RED)
+        raw_compact = config.get("brainstorm_auto_compact_pct")
+        try:
+            compact_pct = 75 if raw_compact is None else int(raw_compact)
+        except (TypeError, ValueError):
+            compact_pct = 75
+        if compact_pct > 0:
+            amber_at = max(50, compact_pct - 5)
+            red_at = max(85, compact_pct + 5)
+            color = self.GREEN if pct <= amber_at else (self.AMBER if pct <= red_at else self.RED)
+        else:
+            color = self.GREEN if pct < 55 else (self.AMBER if pct <= 80 else self.RED)
         self._ctx_meter_lbl.configure(text=f"~{tokens_str} / {ctx_str} · {pct}%", text_color=color)
         if hasattr(self._app, "update_context_status"):
             self._app.update_context_status(f"📊 Ctx: {tokens_str} / {ctx_str} ({pct}%)", color)
@@ -2969,6 +3061,8 @@ class BrainstormView(ctk.CTkFrame):
                 self._search_count_lbl.configure(text="0/0")
 
     def _render_active_thread(self) -> None:
+        if hasattr(self, "_inline_transcript_images"):
+            self._inline_transcript_images.clear()
         self._transcript.configure(state="normal")
         self._transcript._textbox.delete("1.0", "end")
         self._transcript.configure(state="disabled")
@@ -2983,14 +3077,14 @@ class BrainstormView(ctk.CTkFrame):
             self._sync_search_after_render()
             return
 
-        for m in self._active_thread.messages:
+        for msg_idx, m in enumerate(self._active_thread.messages):
             role = m.get("role", "")
             content = str(m.get("content", ""))
             thinking = str(m.get("thinking", ""))
             ts_val = m.get("ts")
             ts_arg = ts_val if isinstance(ts_val, str) else ""
             if role == "user":
-                self._append_speaker_header("You", "user", ts_arg)
+                self._append_speaker_header("You", "user", ts_arg, edit_fork_index=msg_idx)
                 attached = m.get("attached_files")
                 att_assets = m.get("attached_assets")
                 if isinstance(att_assets, list) and att_assets:
@@ -3363,6 +3457,21 @@ class BrainstormView(ctk.CTkFrame):
             "web_search_provider_values": list(WEB_SEARCH_PROVIDERS),
             "web_search_api_key": str(config.get("web_search_api_key") or ""),
             "kokoro_ready": bool(self._voice.is_kokoro_ready()),
+            "brainstorm_allow_agent_preset_switch": bool(
+                config.get("brainstorm_allow_agent_preset_switch")
+            ),
+            "brainstorm_allow_agent_mcp_connect": bool(
+                config.get("brainstorm_allow_agent_mcp_connect")
+            ),
+            "brainstorm_auto_compact_pct": int(
+                75
+                if config.get("brainstorm_auto_compact_pct") is None
+                else config.get("brainstorm_auto_compact_pct")
+            ),
+            "mcp_servers": [s.name for s in self._mcp.list_servers()]
+            if getattr(self, "_mcp", None) is not None
+            else [],
+            "project_mcp_servers": self._get_allowed_mcp_servers(),
         }
         if not self._deps_ok:
             state["kokoro_status"] = (
@@ -3407,6 +3516,21 @@ class BrainstormView(ctk.CTkFrame):
             "on_export_notes": self._export_notes,
             "on_clear_thread": self._clear_session,
             "on_download_models": self._download_voice_models,
+            "on_allow_agent_preset_switch": lambda val: config.save(
+                {"brainstorm_allow_agent_preset_switch": bool(val)}
+            ),
+            "on_allow_agent_mcp_connect": lambda val: config.save(
+                {"brainstorm_allow_agent_mcp_connect": bool(val)}
+            ),
+            "on_auto_compact_pct": lambda pct: (
+                config.save({"brainstorm_auto_compact_pct": int(pct)}),
+                self._update_context_meter(),
+            ),
+            "on_project_mcp_scope": lambda servers: config.update_project_brainstorm_settings(
+                self._active_project_path,
+                {"mcp_servers": list(servers) if isinstance(servers, list) else None},
+            ),
+            "on_presets_changed": self._refresh_preset_dropdown,
         }
         BrainstormSettingsDialog(self, state, callbacks)
 
@@ -3488,11 +3612,127 @@ class BrainstormView(ctk.CTkFrame):
             self.on_status_update(last_status)
         self._refresh_model_thinking_levels(self._active_model_name)
 
+    @staticmethod
+    def _preset_dropdown_values(*, include_custom: bool = False) -> list[str]:
+        labels = [p.label for p in get_all_presets()]
+        if include_custom and "Custom" not in labels:
+            labels.append("Custom")
+        return labels
+
+    def _refresh_preset_dropdown(self) -> None:
+        if not hasattr(self, "_preset_dropdown") or not self._preset_dropdown.winfo_exists():
+            return
+        is_custom = getattr(self, "_active_preset_id", "auto") == "custom"
+        vals = self._preset_dropdown_values(include_custom=is_custom)
+        self._preset_dropdown.configure(values=vals)
+        if not is_custom:
+            preset = get_preset(self._active_preset_id)
+            if preset is None:
+                self._active_preset_id = "auto"
+                preset = get_preset("auto")
+            if preset is not None:
+                self._preset_var.set(preset.label)
+
+    def _set_preset_custom(self) -> None:
+        self._active_preset_id = "custom"
+        if hasattr(self, "_preset_dropdown") and self._preset_dropdown.winfo_exists():
+            self._preset_dropdown.configure(
+                values=self._preset_dropdown_values(include_custom=True)
+            )
+        if hasattr(self, "_preset_var"):
+            self._preset_var.set("Custom")
+
+    def _apply_preset(
+        self,
+        preset_id: str,
+        *,
+        persist_global: bool = True,
+        persist_project: bool = True,
+    ) -> None:
+        preset = get_preset(preset_id)
+        if preset is None:
+            return
+        self._active_preset_id = preset.id
+        if hasattr(self, "_preset_dropdown") and self._preset_dropdown.winfo_exists():
+            self._preset_dropdown.configure(
+                values=self._preset_dropdown_values(include_custom=False)
+            )
+        if hasattr(self, "_preset_var"):
+            self._preset_var.set(preset.label)
+
+        effort_lbl = resolve_effort_label_for_ui(
+            preset.thinking,
+            getattr(self, "_effort_values", self.EFFORT_VALUES),
+        )
+        if hasattr(self, "_effort_var"):
+            self._effort_var.set(effort_lbl)
+
+        if preset.temperature is None:
+            temp_lbl = "🌡 Auto"
+            temp_cfg = ""
+        else:
+            temp_lbl = f"🌡 {preset.temperature:g}"
+            temp_cfg = f"{preset.temperature:g}"
+        if hasattr(self, "_temp_var"):
+            self._temp_var.set(temp_lbl)
+
+        if persist_global:
+            config.save(
+                {
+                    "brainstorm_preset": preset.id,
+                    "brainstorm_effort": effort_lbl,
+                    "brainstorm_temperature": temp_cfg,
+                }
+            )
+        if persist_project:
+            config.update_project_brainstorm_settings(
+                getattr(self, "_active_project_path", ""),
+                {"preset": preset.id},
+            )
+
+    def _on_preset_selected(self, label: str) -> None:
+        clean = str(label or "").strip()
+        if clean.lower() == "custom":
+            self._set_preset_custom()
+            return
+        preset = get_preset(clean)
+        if preset is None:
+            return
+        self._apply_preset(preset.id, persist_global=True, persist_project=True)
+
+    def _on_agent_preset_changed(self, preset_id: str, reason: str = "") -> None:
+        def _apply() -> None:
+            preset = get_preset(preset_id)
+            if preset is None:
+                return
+            self._apply_preset(preset.id, persist_global=True, persist_project=True)
+            suffix = f" ({reason})" if reason else ""
+            self._append_text(f"🎛 Switched preset → {preset.label}{suffix}\n", "dim")
+            self._mark_assistant_segment_start()
+
+        self._post_ui(_apply)
+
+    def _get_allowed_mcp_servers(self) -> list[str] | None:
+        proj_cfg = config.get_project_brainstorm_settings(
+            getattr(self, "_active_project_path", "")
+        )
+        servers = proj_cfg.get("mcp_servers")
+        if isinstance(servers, list):
+            return [str(s) for s in servers if str(s).strip()]
+        return None
+
+    def _get_model_thinking_levels(self, model_name: str) -> list[str] | None:
+        cache = getattr(self, "_model_thinking_cache", None)
+        if isinstance(cache, dict) and model_name in cache:
+            return list(cache[model_name][0])
+        return None
+
     def _on_effort_changed(self, val: str) -> None:
         clean = str(val or "Auto").strip() or "Auto"
         if hasattr(self, "_effort_var") and self._effort_var.get() != clean:
             self._effort_var.set(clean)
         config.save({"brainstorm_effort": clean})
+        self._set_preset_custom()
 
     def _on_temp_changed(self, val: str) -> None:
         parsed = parse_temp_selection(val)
@@ -3502,6 +3742,7 @@ class BrainstormView(ctk.CTkFrame):
         if hasattr(self, "_temp_var") and self._temp_var.get() != label:
             self._temp_var.set(label)
         config.save({"brainstorm_temperature": "" if parsed is None else f"{parsed:.1f}"})
+        self._set_preset_custom()
 
     def _refresh_model_thinking_levels(self, model_name: str) -> None:
         """Fetch and apply per-model thinking_levels asynchronously via run_in_thread()."""
@@ -3571,8 +3812,14 @@ class BrainstormView(ctk.CTkFrame):
         self._effort_values = opts
         if hasattr(self, "_effort_dropdown") and self._effort_dropdown.winfo_exists():
             self._effort_dropdown.configure(values=opts)
-        snapped = snap_effort_choice(self._effort_var.get(), opts)
-        self._effort_var.set(snapped)
+        active_pid = getattr(self, "_active_preset_id", "auto")
+        active_preset = get_preset(active_pid) if active_pid not in ("auto", "custom", "") else None
+        if active_preset is not None:
+            resolved = resolve_effort_label_for_ui(active_preset.thinking, opts)
+            self._effort_var.set(resolved)
+        else:
+            snapped = snap_effort_choice(self._effort_var.get(), opts)
+            self._effort_var.set(snapped)
 
     def _on_planner_changed(self, display_val: str) -> None:
         if display_val == "Same as Active":
@@ -4096,10 +4343,183 @@ class BrainstormView(ctk.CTkFrame):
     def _on_enter_pressed(self, event):
         if event.state & 0x0001:  # Shift+Enter inserts newline
             return None
+        palette = getattr(self, "_slash_palette", None)
+        if palette is not None and palette.is_visible():
+            palette.confirm_selection()
+            return "break"
         self._send_text_input()
         return "break"
 
+    def _on_input_key_release(self, event=None) -> None:
+        palette = getattr(self, "_slash_palette", None)
+        if palette is None or not hasattr(self, "_input_box"):
+            return
+        keysym = str(getattr(event, "keysym", "") or "")
+        if keysym in ("Up", "Down", "Tab", "Escape", "Return") and palette.is_visible():
+            return
+        if keysym == "Escape":
+            palette.hide()
+            return
+        raw = self._input_box.get("1.0", "end-1c")
+        if "\n" not in raw and raw.startswith("/"):
+            if hasattr(self, "_input_row"):
+                palette.set_anchor(self._input_row)
+            palette.show(self._build_slash_items(), query=raw)
+        else:
+            palette.hide()
+
+    def _on_input_nav_key(self, key: str) -> str | None:
+        palette = getattr(self, "_slash_palette", None)
+        if palette is None or not palette.is_visible():
+            return None
+        if key == "up":
+            palette.move_selection(-1)
+        elif key == "down":
+            palette.move_selection(1)
+        elif key == "tab":
+            palette.confirm_selection()
+        elif key == "escape":
+            palette.hide()
+        return "break"
+
+    def _build_slash_items(self) -> list[dict[str, str]]:
+        items: list[dict[str, str]] = []
+        for p in get_all_presets():
+            items.append(
+                {
+                    "command": f"/preset {p.id}",
+                    "label": p.description or p.label,
+                    "category": "Preset",
+                }
+            )
+        items.append(
+            {
+                "command": "/mcp all",
+                "label": "Use all connected MCP servers for this project",
+                "category": "MCP",
+            }
+        )
+        mcp_mgr = getattr(self, "_mcp", None) or getattr(self, "_mcp_manager", None)
+        if mcp_mgr is not None and hasattr(mcp_mgr, "list_servers"):
+            try:
+                for srv in mcp_mgr.list_servers():
+                    srv_name = str(getattr(srv, "name", srv) or "").strip()
+                    if srv_name:
+                        items.append(
+                            {
+                                "command": f"/mcp {srv_name}",
+                                "label": f"Toggle '{srv_name}' in project MCP scope",
+                                "category": "MCP",
+                            }
+                        )
+            except Exception:
+                pass
+        items.extend(
+            [
+                {
+                    "command": "/compact",
+                    "label": "Compact older messages into a summary",
+                    "category": "Thread",
+                },
+                {
+                    "command": "/fork",
+                    "label": "Branch active thread into a new copy",
+                    "category": "Thread",
+                },
+                {
+                    "command": "/clear",
+                    "label": "Clear all messages in the active thread",
+                    "category": "Thread",
+                },
+            ]
+        )
+        for name, prompt_text in config.get_prompt_snippets().items():
+            items.append(
+                {
+                    "command": f"/{name}",
+                    "label": truncate(" ".join(prompt_text.split()), 52),
+                    "category": "Snippet",
+                }
+            )
+        return items
+
+    def _on_slash_command_selected(self, cmd: str) -> None:
+        clean = str(cmd or "").strip()
+        if not clean:
+            return
+        if clean.startswith("/preset "):
+            pid = clean[len("/preset ") :].strip()
+            preset = get_preset(pid)
+            if preset is not None:
+                self._apply_preset(preset.id, persist_global=True, persist_project=True)
+                self._append_text(f"🎛 Switched preset → {preset.label}\n", "dim")
+            self._input_box.delete("1.0", "end")
+            self._input_box.focus_set()
+            return
+
+        if clean == "/mcp all":
+            config.update_project_brainstorm_settings(
+                self._active_project_path, {"mcp_servers": None}
+            )
+            self._append_text(
+                "🔌 Project MCP scope cleared (all connected servers allowed).\n", "dim"
+            )
+            self._input_box.delete("1.0", "end")
+            self._input_box.focus_set()
+            return
+
+        if clean.startswith("/mcp "):
+            srv_name = clean[len("/mcp ") :].strip()
+            if srv_name:
+                proj_cfg = config.get_project_brainstorm_settings(self._active_project_path)
+                cur = proj_cfg.get("mcp_servers")
+                if isinstance(cur, list):
+                    if srv_name in cur:
+                        new_list = [s for s in cur if s != srv_name]
+                        action = "removed from"
+                    else:
+                        new_list = [*cur, srv_name]
+                        action = "added to"
+                else:
+                    new_list = [srv_name]
+                    action = "scoped to"
+                config.update_project_brainstorm_settings(
+                    self._active_project_path, {"mcp_servers": new_list}
+                )
+                self._append_text(
+                    f"🔌 MCP server '{srv_name}' {action} project scope ({len(new_list)} selected).\n",
+                    "dim",
+                )
+            self._input_box.delete("1.0", "end")
+            self._input_box.focus_set()
+            return
+
+        if clean == "/compact":
+            self._input_box.delete("1.0", "end")
+            self._compact_now()
+            return
+
+        if clean == "/fork":
+            self._input_box.delete("1.0", "end")
+            self._fork_active_thread()
+            return
+
+        if clean == "/clear":
+            self._input_box.delete("1.0", "end")
+            self._clear_session()
+            return
+
+        snip_name = clean.lstrip("/")
+        snippets = config.get_prompt_snippets()
+        if snip_name in snippets:
+            self._input_box.delete("1.0", "end")
+            self._input_box.insert("1.0", snippets[snip_name])
+            self._input_box.focus_set()
+
     def _send_text_input(self) -> None:
+        palette = getattr(self, "_slash_palette", None)
+        if palette is not None and palette.is_visible():
+            palette.hide()
         text = self._input_box.get("1.0", "end").strip()
         has_images = bool(getattr(self, "_pending_images", None) or getattr(self, "_pending_image_b64", None))
         has_files = bool(getattr(self, "_pending_files", None))
@@ -4849,13 +5269,45 @@ class BrainstormView(ctk.CTkFrame):
         changed_files: list[str],
         undo_id: str | None,
         refresh_files: bool = False,
+        tool_record: dict[str, Any] | None = None,
+        tool_images: list[str] | None = None,
     ) -> None:
         if not self.winfo_exists():
             return
         if self._in_thinking_block:
             self._in_thinking_block = False
             self._append_text("\n")
-        self._append_text(log_line, "dim" if ok else "error")
+
+        if tool_record is not None:
+            if not hasattr(self, "_tool_call_records"):
+                self._tool_call_records = []
+            self._tool_call_records.append(tool_record)
+            if len(self._tool_call_records) > 200:
+                self._tool_call_records = self._tool_call_records[-200:]
+            self._tool_rec_seq = getattr(self, "_tool_rec_seq", 0) + 1
+            rec_tag = f"tool_rec_{self._tool_rec_seq}"
+            tb = self._transcript._textbox
+            self._transcript.configure(state="normal")
+            tb.insert("end", log_line, ("dim" if ok else "error", rec_tag))
+            tb.see("end")
+            self._transcript.configure(state="disabled")
+            try:
+                tb.tag_bind(rec_tag, "<Enter>", lambda _e: tb.configure(cursor="hand2"))
+                tb.tag_bind(rec_tag, "<Leave>", lambda _e: tb.configure(cursor=""))
+                tb.tag_bind(
+                    rec_tag,
+                    "<Button-1>",
+                    lambda _e, r=tool_record: (self._open_tool_inspector(r), "break")[1],
+                )
+            except Exception:
+                pass
+        else:
+            self._append_text(log_line, "dim" if ok else "error")
+
+        if tool_images:
+            self._render_inline_tool_images(tool_images)
+            self._refresh_brain_drawer()
+
         self._mark_assistant_segment_start()
         if changed_files:
             self._refresh_project_files()
@@ -4866,6 +5318,321 @@ class BrainstormView(ctk.CTkFrame):
             self._post_ui(self._flush_project_files_refresh)
         if undo_id:
             self._refresh_undo_button()
+
+    def _render_inline_tool_images(self, tool_images: list[str]) -> None:
+        """Render clickable inline thumbnails in the transcript outside assistant sync marks."""
+        if not hasattr(self, "_transcript"):
+            return
+        tb = getattr(self._transcript, "_textbox", None)
+        if tb is None:
+            return
+        if not hasattr(self, "_inline_transcript_images"):
+            self._inline_transcript_images = []
+
+        inserted_any = False
+        try:
+            from PIL import Image, ImageTk
+        except Exception:
+            return
+
+        for b64 in tool_images:
+            if not isinstance(b64, str) or not b64:
+                continue
+            try:
+                raw = base64.b64decode(b64)
+                with Image.open(io.BytesIO(raw)) as im:
+                    thumb = im.copy()
+                thumb.thumbnail((240, 160))
+                if thumb.mode not in ("RGB", "RGBA"):
+                    thumb = thumb.convert("RGBA" if "A" in thumb.mode else "RGB")
+                tk_photo = ImageTk.PhotoImage(thumb, master=tb)
+            except Exception:
+                continue
+
+            self._inline_transcript_images.append(tk_photo)
+            self._inline_img_seq = getattr(self, "_inline_img_seq", 0) + 1
+            img_tag = f"inline_img_{self._inline_img_seq}"
+
+            try:
+                self._transcript.configure(state="normal")
+                start_idx = tb.index("end-1c")
+                tb.image_create("end", image=tk_photo)
+                end_idx = tb.index("end-1c")
+                tb.tag_add(img_tag, start_idx, end_idx)
+                tb.insert("end", "  ")
+                tb.see("end")
+                self._transcript.configure(state="disabled")
+                tb.tag_bind(img_tag, "<Enter>", lambda _e: tb.configure(cursor="hand2"))
+                tb.tag_bind(img_tag, "<Leave>", lambda _e: tb.configure(cursor=""))
+                tb.tag_bind(
+                    img_tag,
+                    "<Button-1>",
+                    lambda _e, data=b64: (self._open_inline_image_modal(data), "break")[1],
+                )
+                inserted_any = True
+            except Exception:
+                try:
+                    self._transcript.configure(state="disabled")
+                except Exception:
+                    pass
+                continue
+
+        if inserted_any:
+            self._append_text("\n")
+
+    def _open_inline_image_modal(self, img_b64: str) -> None:
+        """Open a full-size preview modal (max 960x720) for an inline transcript image."""
+        dlg = ctk.CTkToplevel(self)
+        dlg.title("Visual Feedback Preview")
+        dlg.configure(fg_color=theme.BG)
+        dlg.transient(self)
+        dlg.grab_set()
+        dlg.focus_force()
+        dlg.bind("<Escape>", lambda _e: dlg.destroy())
+
+        hdr = ctk.CTkFrame(dlg, fg_color="transparent")
+        hdr.pack(fill="x", padx=16, pady=(12, 6))
+        ctk.CTkLabel(
+            hdr,
+            text="Visual Feedback Preview",
+            font=theme.font(theme.FONT_BODY_LG, "bold"),
+            text_color=theme.TEXT,
+        ).pack(side="left")
+        ctk.CTkButton(
+            hdr,
+            text="Close",
+            width=76,
+            height=28,
+            corner_radius=6,
+            fg_color=theme.SURFACE,
+            hover_color=theme.SURFACE_HOVER,
+            text_color=theme.TEXT,
+            font=theme.font(theme.FONT_CAPTION, "bold"),
+            command=dlg.destroy,
+        ).pack(side="right")
+
+        win_w, win_h = 720, 560
+        try:
+            from PIL import Image
+
+            raw = base64.b64decode(img_b64)
+            with Image.open(io.BytesIO(raw)) as im:
+                orig_w, orig_h = im.size
+                work = im.copy()
+            work.thumbnail((900, 620))
+            if work.mode not in ("RGB", "RGBA"):
+                work = work.convert("RGBA" if "A" in work.mode else "RGB")
+            ctk_img = ctk.CTkImage(light_image=work, dark_image=work, size=work.size)
+            dlg._preview_img = ctk_img  # strong reference on dialog
+            win_w = min(960, max(440, work.size[0] + 48))
+            win_h = min(720, max(340, work.size[1] + 92))
+            img_wrap = ctk.CTkFrame(
+                dlg,
+                fg_color=theme.CARD_BG,
+                border_color=theme.BORDER,
+                border_width=1,
+                corner_radius=8,
+            )
+            img_wrap.pack(fill="both", expand=True, padx=16, pady=(0, 12))
+            ctk.CTkLabel(img_wrap, text="", image=ctk_img).pack(expand=True, pady=(10, 4))
+            ctk.CTkLabel(
+                img_wrap,
+                text=f"{orig_w} × {orig_h} px",
+                font=theme.font(theme.FONT_CAPTION),
+                text_color=theme.TEXT_DIM,
+            ).pack(pady=(0, 8))
+        except Exception as exc:
+            ctk.CTkLabel(
+                dlg,
+                text=f"Unable to render image preview: {exc}",
+                font=theme.font(theme.FONT_BODY),
+                text_color=theme.RED,
+            ).pack(expand=True, padx=16, pady=16)
+
+        theme.center_window(dlg, self, win_w, win_h)
+
+    def _open_tool_inspector(self, record: dict[str, Any]) -> None:
+        """Open a read-only Tool Call Inspector modal for *record*."""
+        dlg = ctk.CTkToplevel(self)
+        t_name = str(record.get("name") or "tool")
+        ok = bool(record.get("ok", True))
+        elapsed_s = float(record.get("elapsed_s") or 0.0)
+        args = record.get("args") if isinstance(record.get("args"), dict) else {}
+        output = str(record.get("output") or "")
+        args_json = json.dumps(args, indent=2, ensure_ascii=False)
+
+        dlg.title(f"Tool Call Inspector — {t_name}")
+        dlg.configure(fg_color=theme.BG)
+        dlg.transient(self)
+        dlg.grab_set()
+        dlg.focus_force()
+        dlg.bind("<Escape>", lambda _e: dlg.destroy())
+
+        hdr = ctk.CTkFrame(dlg, fg_color="transparent")
+        hdr.pack(fill="x", padx=16, pady=(14, 8))
+        ctk.CTkLabel(
+            hdr,
+            text=f"🔧 {t_name}",
+            font=theme.font(theme.FONT_BODY_LG, "bold"),
+            text_color=theme.TEXT,
+        ).pack(side="left")
+        ctk.CTkLabel(
+            hdr,
+            text="OK" if ok else "Failed",
+            font=theme.font(theme.FONT_CAPTION, "bold"),
+            fg_color=theme.GREEN_PILL_BG if ok else theme.SURFACE,
+            text_color=theme.GREEN_PILL_FG if ok else theme.RED,
+            corner_radius=6,
+            padx=8,
+            pady=2,
+        ).pack(side="left", padx=(10, 8))
+        ctk.CTkLabel(
+            hdr,
+            text=f"{elapsed_s:.2f}s",
+            font=theme.font(theme.FONT_CAPTION),
+            text_color=theme.TEXT_DIM,
+        ).pack(side="left")
+
+        ctk.CTkLabel(
+            dlg,
+            text="Arguments",
+            font=theme.font(theme.FONT_CAPTION, "bold"),
+            text_color=theme.TEXT_DIM,
+            anchor="w",
+        ).pack(fill="x", padx=16, pady=(2, 2))
+        args_box = ctk.CTkTextbox(
+            dlg,
+            height=140,
+            fg_color=theme.CARD_BG,
+            border_color=theme.BORDER,
+            border_width=1,
+            corner_radius=8,
+            text_color=theme.TEXT,
+            font=theme.font(theme.FONT_CAPTION, mono=True),
+            wrap="word",
+        )
+        args_box.pack(fill="x", padx=16, pady=(0, 8))
+        args_box.insert("1.0", args_json)
+        args_box.configure(state="disabled")
+
+        ctk.CTkLabel(
+            dlg,
+            text="Output",
+            font=theme.font(theme.FONT_CAPTION, "bold"),
+            text_color=theme.TEXT_DIM,
+            anchor="w",
+        ).pack(fill="x", padx=16, pady=(2, 2))
+        out_box = ctk.CTkTextbox(
+            dlg,
+            fg_color=theme.CARD_BG,
+            border_color=theme.BORDER,
+            border_width=1,
+            corner_radius=8,
+            text_color=theme.TEXT,
+            font=theme.font(theme.FONT_CAPTION, mono=True),
+            wrap="word",
+        )
+        out_box.pack(fill="both", expand=True, padx=16, pady=(0, 10))
+        out_box.insert("1.0", output or "(no output)")
+        out_box.configure(state="disabled")
+
+        script_payload = args_json
+        for key in ("code", "script", "command"):
+            val = args.get(key)
+            if isinstance(val, str) and val.strip():
+                script_payload = val
+                break
+
+        def _copy(txt: str) -> None:
+            self.clipboard_clear()
+            self.clipboard_append(txt)
+
+        footer = ctk.CTkFrame(dlg, fg_color="transparent")
+        footer.pack(fill="x", padx=16, pady=(0, 14))
+        ctk.CTkButton(
+            footer,
+            text="Copy Script / Args",
+            image=icons.get_icon("copy", 14, "default"),
+            compound="left",
+            width=154,
+            height=30,
+            corner_radius=6,
+            fg_color=theme.SURFACE,
+            hover_color=theme.SURFACE_HOVER,
+            text_color=theme.TEXT,
+            font=theme.font(theme.FONT_CAPTION, "bold"),
+            command=lambda: _copy(script_payload),
+        ).pack(side="left", padx=(0, 8))
+        ctk.CTkButton(
+            footer,
+            text="Copy Output",
+            image=icons.get_icon("copy", 14, "default"),
+            compound="left",
+            width=120,
+            height=30,
+            corner_radius=6,
+            fg_color=theme.SURFACE,
+            hover_color=theme.SURFACE_HOVER,
+            text_color=theme.TEXT,
+            font=theme.font(theme.FONT_CAPTION, "bold"),
+            command=lambda: _copy(output),
+        ).pack(side="left")
+        ctk.CTkButton(
+            footer,
+            text="Close",
+            width=80,
+            height=30,
+            corner_radius=6,
+            fg_color=theme.BLUE_BTN,
+            hover_color=theme.BLUE_BTN_HOVER,
+            text_color="#ffffff",
+            font=theme.font(theme.FONT_CAPTION, "bold"),
+            command=dlg.destroy,
+        ).pack(side="right")
+
+        theme.center_window(dlg, self, 740, 580)
+
+    def _edit_message_at(self, msg_idx: int) -> None:
+        """Rewind the active thread to *msg_idx* and load that user prompt back into the composer."""
+        if getattr(self, "_generating", False) or not self._active_thread:
+            return
+        msgs = list(self._active_thread.messages)
+        if not (0 <= msg_idx < len(msgs)):
+            return
+        target = msgs[msg_idx]
+        prompt_text = str(target.get("display_text") or target.get("content") or "")
+        updated = self._store.truncate_thread_messages(self._active_thread.id, msg_idx)
+        if updated is not None:
+            self._active_thread = updated
+        self._input_box.delete("1.0", "end")
+        self._input_box.insert("1.0", prompt_text)
+        self._render_active_thread()
+        if self._nav_tab == "Projects":
+            self._render_nav_content()
+        self._input_box.focus_set()
+
+    def _fork_at_message(self, msg_idx: int | None) -> None:
+        """Fork the active thread up to *msg_idx* (inclusive) and switch to the new branch."""
+        if not self._active_thread:
+            return
+        if getattr(self, "_generating", False):
+            self._interrupt_all()
+        forked = self._store.fork_thread(self._active_thread.id, up_to_msg_index=msg_idx)
+        if forked is None:
+            return
+        self._active_thread = forked
+        config.save({"brainstorm_active_thread_id": forked.id})
+        if hasattr(self, "_tool_call_records"):
+            self._tool_call_records.clear()
+        self._plan_state = None
+        if hasattr(self, "_artifact_drawer"):
+            self._artifact_drawer.clear()
+        self._rebuild_context()
+        self._render_active_thread()
+        self._render_nav_content()
+
+    def _fork_active_thread(self) -> None:
+        self._fork_at_message(None)
 
     def _generate_spec_doc(self) -> None:
         if self._generating:
@@ -4989,6 +5756,11 @@ class BrainstormView(ctk.CTkFrame):
         plan_enabled = getattr(self, "_plan_mode_enabled", False)
         if isinstance(plan_enabled, bool) and plan_enabled:
             sys_parts.append(f"\n{build_plan_mode_instruction()}")
+        active_preset_id = getattr(self, "_active_preset_id", "auto")
+        if active_preset_id not in ("auto", "custom", ""):
+            preset_obj = get_preset(active_preset_id)
+            if preset_obj is not None and preset_obj.system_guidance.strip():
+                sys_parts.append(f"\nTask Preset ({preset_obj.label}):\n{preset_obj.system_guidance.strip()}")
         if self._project_context_md:
             sys_parts.append(f"\nAttached Project Context:\n\n{self._project_context_md}")
         if isinstance(proj_path, str):
@@ -5577,8 +6349,11 @@ class BrainstormView(ctk.CTkFrame):
         )
         self._sync_turn_thread_model = executor_model
         self._turn_user_ts = datetime.now(timezone.utc).isoformat()
+        user_msg_idx = len(self._active_thread.messages) if self._active_thread else 0
 
-        self._append_speaker_header("You", "user", self._turn_user_ts)
+        self._append_speaker_header(
+            "You", "user", self._turn_user_ts, edit_fork_index=user_msg_idx
+        )
         if images:
             n_img = len(images)
             saved_img_assets = [a for a in saved_brain_assets if a.kind == "image"]
@@ -5640,6 +6415,14 @@ class BrainstormView(ctk.CTkFrame):
         for k in ("temperature", "top_p", "top_k", "min_p", "repeat_penalty"):
             if k in saved_cfg:
                 options[k] = saved_cfg[k]
+        active_preset_id = getattr(self, "_active_preset_id", "auto")
+        active_preset = (
+            get_preset(active_preset_id)
+            if active_preset_id not in ("auto", "custom", "")
+            else None
+        )
+        if active_preset is not None:
+            options = preset_to_chat_options(active_preset, options)
         if (temp_override := parse_temp_selection(self._temp_var.get())) is not None:
             options["temperature"] = temp_override
 
@@ -5690,10 +6473,16 @@ class BrainstormView(ctk.CTkFrame):
             active_thread = getattr(self, "_active_thread", None)
             thread_msgs = getattr(active_thread, "messages", None)
             num_ctx_val = int(saved_cfg.get("num_ctx") or 8192)
+            raw_compact_pct = config.get("brainstorm_auto_compact_pct")
+            try:
+                compact_pct = 75 if raw_compact_pct is None else int(raw_compact_pct)
+            except (TypeError, ValueError):
+                compact_pct = 75
             if (
-                active_thread is not None
+                compact_pct > 0
+                and active_thread is not None
                 and isinstance(thread_msgs, list)
-                and should_compact_thread(thread_msgs, num_ctx_val)
+                and should_compact_thread(thread_msgs, num_ctx_val, ratio=compact_pct / 100.0)
                 and len(thread_msgs) > 6
             ):
                 comp_res = self._client.chat(
@@ -5878,14 +6667,47 @@ class BrainstormView(ctk.CTkFrame):
                         chimes_on = bool(getattr(self, "_chimes_enabled", False))
                         out_dev = getattr(self, "_out_dev_idx", None)
                         play_chime("tool_start", out_dev, chimes_on)
+                        t_tool0 = time.perf_counter()
                         tool_res = tools_reg.execute(t_name, t_args)
+                        elapsed_s = max(0.0, time.perf_counter() - t_tool0)
                         play_chime("tool_done", out_dev, chimes_on)
+                        if (
+                            tool_res.ok
+                            and t_name
+                            in (
+                                "connect_mcp_server",
+                                "disconnect_mcp_server",
+                                "toggle_mcp_server",
+                                "add_mcp_server",
+                            )
+                        ):
+                            try:
+                                refreshed_mcp = tools_reg.get_ollama_tools(plan_mode=plan_mode_active)
+                            except TypeError:
+                                refreshed_mcp = tools_reg.get_ollama_tools()
+                            if isinstance(refreshed_mcp, list) and refreshed_mcp:
+                                ollama_tools = refreshed_mcp
                         is_fs_tool = t_name == "run_command" or t_name.startswith("mcp__")
                         if is_fs_tool:
                             needs_file_refresh = True
                         step_call_records.append({"name": t_name, "args": t_args})
                         step_results.append((bool(tool_res.ok), str(tool_res.summary)))
                         log_line = format_tool_log_line(t_name, t_args, tool_res.summary)
+                        tool_imgs_raw = getattr(tool_res, "images", None)
+                        tool_imgs_list = (
+                            [img for img in tool_imgs_raw if isinstance(img, str) and img]
+                            if isinstance(tool_imgs_raw, list)
+                            else []
+                        )
+                        tool_rec: dict[str, Any] = {
+                            "id": uuid.uuid4().hex[:8],
+                            "name": t_name,
+                            "args": copy.deepcopy(t_args) if isinstance(t_args, dict) else {},
+                            "output": str(tool_res.output or ""),
+                            "elapsed_s": elapsed_s,
+                            "ok": bool(tool_res.ok),
+                            "summary": str(tool_res.summary or ""),
+                        }
                         diff_text = getattr(tool_res, "diff", "")
                         if isinstance(diff_text, str) and diff_text.strip():
                             path_label = str(
@@ -5903,18 +6725,24 @@ class BrainstormView(ctk.CTkFrame):
                                 )
                             )
                         self._post_ui(
-                            lambda line=log_line, ok=tool_res.ok, changed=list(tool_res.changed_files), uid=tool_res.undo_id, rf=is_fs_tool, tid=turn_id: (
-                                tid == self._turn_id and self._on_tool_executed(line, ok, changed, uid, refresh_files=rf)
+                            lambda line=log_line, ok=tool_res.ok, changed=list(tool_res.changed_files), uid=tool_res.undo_id, rf=is_fs_tool, rec=tool_rec, imgs=tool_imgs_list, tid=turn_id: (
+                                tid == self._turn_id
+                                and self._on_tool_executed(
+                                    line,
+                                    ok,
+                                    changed,
+                                    uid,
+                                    refresh_files=rf,
+                                    tool_record=rec,
+                                    tool_images=imgs or None,
+                                )
                             )
                         )
                         loop_messages.append({"role": "tool", "tool_name": t_name, "content": tool_res.output})
-                        tool_imgs = getattr(tool_res, "images", None)
-                        if isinstance(tool_imgs, list) and tool_imgs:
+                        if tool_imgs_list:
                             remaining_slots = 4 - len(step_tool_images)
                             if remaining_slots > 0:
-                                added = [
-                                    img for img in tool_imgs if isinstance(img, str) and img
-                                ][:remaining_slots]
+                                added = tool_imgs_list[:remaining_slots]
                                 if added:
                                     step_tool_images.extend(added)
                                     step_tool_image_notes.append(str(tool_res.summary or t_name))
@@ -6381,12 +7209,46 @@ class BrainstormView(ctk.CTkFrame):
         except (ValueError, TypeError):
             return ""
 
-    def _append_speaker_header(self, speaker: str, tag: str, ts_str: str | None = None) -> None:
-        """Insert a speaker heading with an optional dimmed local timestamp suffix."""
+    def _append_speaker_header(
+        self,
+        speaker: str,
+        tag: str,
+        ts_str: str | None = None,
+        *,
+        edit_fork_index: int | None = None,
+    ) -> None:
+        """Insert a speaker heading with optional timestamp and inline [Edit]/[Fork] links."""
         self._append_text(speaker, tag)
         ts_label = self._format_msg_timestamp(ts_str)
         if ts_label:
             self._append_text(f"  {ts_label}", "dim")
+        if edit_fork_index is not None and hasattr(self, "_transcript"):
+            tb = self._transcript._textbox
+            edit_tag = f"edit_msg_{edit_fork_index}"
+            fork_tag = f"fork_msg_{edit_fork_index}"
+            self._transcript.configure(state="normal")
+            tb.insert("end", "  ", "dim")
+            tb.insert("end", "[Edit]", ("dim", edit_tag))
+            tb.insert("end", "  ", "dim")
+            tb.insert("end", "[Fork]", ("dim", fork_tag))
+            self._transcript.configure(state="disabled")
+            try:
+                tb.tag_bind(edit_tag, "<Enter>", lambda _e: tb.configure(cursor="hand2"))
+                tb.tag_bind(edit_tag, "<Leave>", lambda _e: tb.configure(cursor=""))
+                tb.tag_bind(
+                    edit_tag,
+                    "<Button-1>",
+                    lambda _e, idx=edit_fork_index: (self._edit_message_at(idx), "break")[1],
+                )
+                tb.tag_bind(fork_tag, "<Enter>", lambda _e: tb.configure(cursor="hand2"))
+                tb.tag_bind(fork_tag, "<Leave>", lambda _e: tb.configure(cursor=""))
+                tb.tag_bind(
+                    fork_tag,
+                    "<Button-1>",
+                    lambda _e, idx=edit_fork_index: (self._fork_at_message(idx), "break")[1],
+                )
+            except Exception:
+                pass
         self._append_text("\n")
 
     def _append_text(self, text: str, tag: str | None = None) -> None:
@@ -6443,6 +7305,10 @@ class BrainstormView(ctk.CTkFrame):
         self._interrupted_remaining = ""
         self._hide_continue_btn()
         self._plan_state = None
+        if hasattr(self, "_inline_transcript_images"):
+            self._inline_transcript_images.clear()
+        if hasattr(self, "_tool_call_records"):
+            self._tool_call_records.clear()
         self._clear_task_checklist()
         if hasattr(self, "_artifact_drawer"):
             self._artifact_drawer.clear()

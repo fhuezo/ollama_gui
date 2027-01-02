@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import os
 import threading
@@ -512,3 +513,73 @@ class BrainstormStore:
             assert self._threads is not None
             self._threads = [t for t in self._threads if t.id != thread_id]
         self.save_threads()
+
+    def fork_thread(
+        self,
+        thread_id: str,
+        up_to_msg_index: int | None = None,
+        title_suffix: str = " (branch)",
+    ) -> BrainstormThread | None:
+        """Create a branched copy of *thread_id* up to *up_to_msg_index* (inclusive)."""
+        if not thread_id:
+            return None
+        self.load_threads()
+        now = _now_iso()
+        with self._lock:
+            assert self._threads is not None
+            source = next((t for t in self._threads if t.id == thread_id), None)
+            if source is None:
+                return None
+
+            if up_to_msg_index is None:
+                sliced_msgs = source.messages
+            else:
+                idx = int(up_to_msg_index)
+                sliced_msgs = [] if idx < 0 else source.messages[: idx + 1]
+            copied_messages = copy.deepcopy(sliced_msgs)
+
+            base_title = source.title or "New Brainstorm"
+            suffix = title_suffix or ""
+            if suffix and not base_title.endswith(suffix):
+                new_title = f"{base_title}{suffix}"
+            else:
+                new_title = base_title
+
+            forked = BrainstormThread(
+                id=uuid.uuid4().hex[:12],
+                project_path=source.project_path,
+                title=new_title,
+                created_at=now,
+                updated_at=now,
+                pinned=False,
+                model=source.model,
+                pinned_files=list(source.pinned_files),
+                messages=copied_messages,
+            )
+            self._threads.append(forked)
+        self.save_threads()
+        return forked
+
+    def truncate_thread_messages(
+        self,
+        thread_id: str,
+        keep_count: int,
+    ) -> BrainstormThread | None:
+        """Rewind *thread_id* messages to the first *keep_count* items."""
+        if not thread_id:
+            return None
+        self.load_threads()
+        target: BrainstormThread | None = None
+        with self._lock:
+            assert self._threads is not None
+            for t in self._threads:
+                if t.id == thread_id:
+                    target = t
+                    break
+            if target is None:
+                return None
+            keep = max(0, int(keep_count))
+            target.messages = list(target.messages[:keep])
+            target.updated_at = _now_iso()
+        self.save_threads()
+        return target

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import base64
+import io
 import json
 import socket
 import stat
@@ -1582,6 +1584,418 @@ class TestBrainSecurityBombGuardAndFilesExplorer(unittest.TestCase):
         )
         assert updated2 is not None
         self.assertEqual(updated2.title, "Fallback plain prompt")
+
+
+class TestV230PresetsSubagentsAndMcpConnect(unittest.TestCase):
+    """Tests for v2.3.0 preset-driven subagents, switch_preset, MCP connect, scoping, and image capture."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name) / "proj"
+        self.root.mkdir()
+        (self.root / "main.py").write_text("print('ok')\n", encoding="utf-8")
+        self.brain = ProjectBrain(str(self.root))
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _make_png_b64(self, size: tuple[int, int] = (32, 24), color: tuple[int, int, int] = (20, 120, 220)) -> str:
+        from PIL import Image
+
+        buf = io.BytesIO()
+        Image.new("RGB", size, color).save(buf, format="PNG")
+        return base64.b64encode(buf.getvalue()).decode("ascii")
+
+    def test_run_subagent_with_coding_preset_passes_options_think_and_guidance(self) -> None:
+        mock_client = MagicMock()
+        mock_client.chat.return_value = {
+            "content": "Reviewed main.py.",
+            "tool_calls": [],
+            "aborted": False,
+        }
+        app = SimpleNamespace(model_manager=MagicMock(), client=mock_client)
+        reg = BrainstormToolRegistry(
+            lambda: str(self.root),
+            app=app,
+            active_model_getter=lambda: "qwen3:8b",
+            model_thinking_levels_getter=lambda _m: ["low", "medium", "high"],
+        )
+
+        with patch("ollama_gui.services.brainstorm_presets.config.get_custom_presets", return_value={}):
+            res = reg.execute(
+                "run_subagent",
+                {
+                    "role": "Code Auditor",
+                    "task": "Inspect main.py",
+                    "preset": "coding",
+                },
+            )
+            self.assertTrue(res.ok)
+            kwargs = mock_client.chat.call_args.kwargs
+            self.assertEqual(kwargs["think"], "high")
+            self.assertEqual(
+                kwargs["options"],
+                {"temperature": 0.2, "top_p": 0.90, "repeat_penalty": 1.05},
+            )
+            sys_msg = kwargs["messages"][0]["content"]
+            self.assertIn("surgical diffs", sys_msg)
+
+            # Explicit effort & temperature override preset defaults
+            res2 = reg.execute(
+                "run_subagent",
+                {
+                    "role": "Code Auditor",
+                    "task": "Inspect main.py",
+                    "preset": "coding",
+                    "effort": "low",
+                    "temperature": 1.4,
+                },
+            )
+            self.assertTrue(res2.ok)
+            kwargs2 = mock_client.chat.call_args.kwargs
+            self.assertEqual(kwargs2["think"], "low")
+            self.assertEqual(kwargs2["options"]["temperature"], 1.4)
+
+    def test_run_subagent_visual_artist_workspace_vision_and_web_quarantine(self) -> None:
+        from PIL import Image
+
+        img_path = self.root / "render.png"
+        Image.new("RGB", (40, 30), (200, 40, 40)).save(img_path, format="PNG")
+
+        # 1. workspace + visual_artist + vision-capable model -> view_image allowed & images forwarded
+        mock_client = MagicMock()
+        mock_client.chat.side_effect = [
+            {
+                "content": "",
+                "tool_calls": [{"function": {"name": "view_image", "arguments": {"target": "render.png"}}}],
+                "aborted": False,
+            },
+            {
+                "content": "Lighting looks balanced.",
+                "tool_calls": [],
+                "aborted": False,
+            },
+        ]
+        app = SimpleNamespace(model_manager=MagicMock(), client=mock_client)
+        reg = BrainstormToolRegistry(
+            lambda: str(self.root),
+            app=app,
+            active_model_getter=lambda: "qwen3-vl:8b",
+            brain_getter=lambda: self.brain,
+            model_thinking_levels_getter=lambda _m: ["low", "medium", "high"],
+            model_supports_vision_getter=lambda _m: True,
+        )
+        with patch("ollama_gui.services.brainstorm_presets.config.get_custom_presets", return_value={}):
+            res = reg.execute(
+                "run_subagent",
+                {
+                    "role": "Art Critic",
+                    "task": "Critique render.png",
+                    "scope": "workspace",
+                    "preset": "visual_artist",
+                },
+            )
+        self.assertTrue(res.ok)
+        self.assertIn("Lighting looks balanced.", res.output)
+        first_tools = {t["function"]["name"] for t in mock_client.chat.call_args_list[0].kwargs["tools"]}
+        self.assertIn("view_image", first_tools)
+        self.assertNotIn("save_brain_artifact", first_tools)
+        self.assertNotIn("create_file", first_tools)
+        second_msgs = mock_client.chat.call_args_list[1].kwargs["messages"]
+        img_msgs = [m for m in second_msgs if m.get("role") == "user" and m.get("images")]
+        self.assertEqual(len(img_msgs), 1)
+        self.assertTrue(img_msgs[0]["content"].startswith("[Visual inspection image(s) loaded by tool:"))
+
+        # 2. workspace + visual_artist + non-vision model -> omits images and notes it
+        mock_client_nv = MagicMock()
+        mock_client_nv.chat.side_effect = [
+            {
+                "content": "",
+                "tool_calls": [{"function": {"name": "view_image", "arguments": {"target": "render.png"}}}],
+                "aborted": False,
+            },
+            {"content": "Done.", "tool_calls": [], "aborted": False},
+        ]
+        reg_nv = BrainstormToolRegistry(
+            lambda: str(self.root),
+            app=SimpleNamespace(model_manager=MagicMock(), client=mock_client_nv),
+            active_model_getter=lambda: "qwen3:8b",
+            brain_getter=lambda: self.brain,
+            model_supports_vision_getter=lambda _m: False,
+        )
+        with patch("ollama_gui.services.brainstorm_presets.config.get_custom_presets", return_value={}):
+            res_nv = reg_nv.execute(
+                "run_subagent",
+                {"role": "Art Critic", "task": "Inspect", "scope": "workspace", "preset": "visual_artist"},
+            )
+        self.assertTrue(res_nv.ok)
+        msgs_nv = mock_client_nv.chat.call_args_list[1].kwargs["messages"]
+        self.assertFalse(any(m.get("images") for m in msgs_nv))
+        self.assertTrue(any("does not support vision" in m.get("content", "") for m in msgs_nv if m.get("role") == "user"))
+
+        # 3. scope="web" ALWAYS blocks view_image even with preset="visual_artist"
+        mock_client_web = MagicMock()
+        mock_client_web.chat.side_effect = [
+            {
+                "content": "",
+                "tool_calls": [{"function": {"name": "view_image", "arguments": {"target": "render.png"}}}],
+                "aborted": False,
+            },
+            {"content": "Blocked.", "tool_calls": [], "aborted": False},
+        ]
+        reg_web = BrainstormToolRegistry(
+            lambda: str(self.root),
+            app=SimpleNamespace(model_manager=MagicMock(), client=mock_client_web),
+            active_model_getter=lambda: "qwen3-vl:8b",
+            brain_getter=lambda: self.brain,
+        )
+        with patch("ollama_gui.services.brainstorm_presets.config.get_custom_presets", return_value={}):
+            res_web = reg_web.execute(
+                "run_subagent",
+                {"role": "Web Artist", "task": "Check", "scope": "web", "preset": "visual_artist"},
+            )
+        self.assertTrue(res_web.ok)
+        web_tools = {t["function"]["name"] for t in mock_client_web.chat.call_args_list[0].kwargs["tools"]}
+        self.assertNotIn("view_image", web_tools)
+        self.assertNotIn("read_file", web_tools)
+        web_tool_msgs = [m for m in mock_client_web.chat.call_args_list[1].kwargs["messages"] if m.get("role") == "tool"]
+        self.assertIn("not allowed", web_tool_msgs[0]["content"])
+
+    def test_switch_preset_enabled_disabled_and_unknown(self) -> None:
+        switched: list[tuple[str, str]] = []
+        reg = BrainstormToolRegistry(
+            lambda: str(self.root),
+            preset_changed_cb=lambda pid, reason: switched.append((pid, reason)),
+        )
+        tool_names = {t["function"]["name"] for t in reg.get_ollama_tools(include_self=True)}
+        self.assertIn("switch_preset", tool_names)
+
+        with patch("ollama_gui.services.brainstorm_presets.config.get_custom_presets", return_value={}):
+            with patch(
+                "ollama_gui.services.brainstorm_tools.config.get",
+                side_effect=lambda k: True if k == "brainstorm_allow_agent_preset_switch" else None,
+            ):
+                ok_res = reg.execute(
+                    "switch_preset",
+                    {"preset": "coding", "reason": "Debugging Python tests"},
+                )
+                self.assertTrue(ok_res.ok)
+                self.assertEqual(ok_res.summary, "Switched preset → Coding")
+                self.assertEqual(switched, [("coding", "Debugging Python tests")])
+
+                unk_res = reg.execute("switch_preset", {"preset": "nonexistent_preset"})
+                self.assertFalse(unk_res.ok)
+                self.assertEqual(unk_res.summary, "Unknown preset")
+                self.assertIn("coding", unk_res.output)
+                self.assertIn("visual_artist", unk_res.output)
+
+            with patch(
+                "ollama_gui.services.brainstorm_tools.config.get",
+                side_effect=lambda k: False if k == "brainstorm_allow_agent_preset_switch" else None,
+            ):
+                dis_res = reg.execute("switch_preset", {"preset": "architect"})
+                self.assertFalse(dis_res.ok)
+                self.assertEqual(dis_res.summary, "Preset switching disabled")
+                self.assertEqual(len(switched), 1)
+
+    def test_connect_and_disconnect_mcp_server_and_security_gating(self) -> None:
+        mock_mcp = MagicMock()
+        mock_mcp.get_ollama_tools.return_value = []
+        srv_enabled = SimpleNamespace(name="blender", transport="stdio", enabled=True)
+        srv_disabled = SimpleNamespace(name="godot", transport="stdio", enabled=False)
+        mock_mcp.get_server.side_effect = lambda n: {"blender": srv_enabled, "godot": srv_disabled}.get(n)
+        mock_mcp.get_server_status.return_value = {"connected": True, "tool_count": 5}
+        mock_mcp.start_server.return_value = (True, "Connected (5 tools)")
+
+        perm_mode = "auto"
+        approval_cb = MagicMock(return_value=False)
+        reg = BrainstormToolRegistry(
+            lambda: str(self.root),
+            mcp_manager=mock_mcp,
+            permission_mode_getter=lambda: perm_mode,
+            tool_approval_cb=approval_cb,
+        )
+
+        mcp_names = {t["function"]["name"] for t in reg.get_ollama_tools(include_mcp=True)}
+        self.assertIn("connect_mcp_server", mcp_names)
+        self.assertIn("disconnect_mcp_server", mcp_names)
+
+        with patch(
+            "ollama_gui.services.brainstorm_tools.config.get",
+            side_effect=lambda k: True if k == "brainstorm_allow_agent_mcp_connect" else None,
+        ):
+            # Untainted auto executes autonomously
+            conn_ok = reg.execute("connect_mcp_server", {"name": "blender"})
+            self.assertTrue(conn_ok.ok)
+            self.assertEqual(conn_ok.summary, "Connected blender")
+            mock_mcp.start_server.assert_called_once_with("blender")
+
+            # reconnect=False when already connected does not restart
+            mock_mcp.start_server.reset_mock()
+            already = reg.execute("connect_mcp_server", {"name": "blender", "reconnect": False})
+            self.assertTrue(already.ok)
+            self.assertIn("already connected", already.summary)
+            mock_mcp.start_server.assert_not_called()
+
+            # Disabled / unknown server rejected
+            dis_srv = reg.execute("connect_mcp_server", {"name": "godot"})
+            self.assertFalse(dis_srv.ok)
+            self.assertEqual(dis_srv.summary, "Server disabled")
+
+            unk_srv = reg.execute("connect_mcp_server", {"name": "missing"})
+            self.assertFalse(unk_srv.ok)
+            self.assertEqual(unk_srv.summary, "Server not found")
+
+            # Disconnect works under untainted auto
+            disc_ok = reg.execute("disconnect_mcp_server", {"name": "blender"})
+            self.assertTrue(disc_ok.ok)
+            mock_mcp.stop_server.assert_called_once_with("blender")
+            approval_cb.assert_not_called()
+
+            # request_review prompts approval
+            perm_mode = "request_review"
+            rev_conn = reg.execute("connect_mcp_server", {"name": "blender"})
+            self.assertFalse(rev_conn.ok)
+            self.assertIn("Denied by user", rev_conn.summary)
+            rev_disc = reg.execute("disconnect_mcp_server", {"name": "blender"})
+            self.assertFalse(rev_disc.ok)
+            self.assertIn("Denied by user", rev_disc.summary)
+            self.assertEqual(approval_cb.call_count, 2)
+
+            # Web-tainted turbo ALWAYS prompts approval
+            perm_mode = "turbo"
+            reg.begin_turn(1)
+            reg.mark_web_tainted("web_search:test")
+            tainted_conn = reg.execute("connect_mcp_server", {"name": "blender"})
+            self.assertFalse(tainted_conn.ok)
+            self.assertIn("Denied by user", tainted_conn.summary)
+            tainted_disc = reg.execute("disconnect_mcp_server", {"name": "blender"})
+            self.assertFalse(tainted_disc.ok)
+            self.assertIn("Denied by user", tainted_disc.summary)
+            reg.end_turn(1)
+            self.assertEqual(approval_cb.call_count, 4)
+
+        # Disabled in Studio Settings rejects both
+        with patch(
+            "ollama_gui.services.brainstorm_tools.config.get",
+            side_effect=lambda k: False if k == "brainstorm_allow_agent_mcp_connect" else None,
+        ):
+            off_conn = reg.execute("connect_mcp_server", {"name": "blender"})
+            self.assertFalse(off_conn.ok)
+            self.assertEqual(off_conn.summary, "MCP reconnect disabled")
+            off_disc = reg.execute("disconnect_mcp_server", {"name": "blender"})
+            self.assertFalse(off_disc.ok)
+            self.assertEqual(off_disc.summary, "MCP reconnect disabled")
+
+    def test_per_project_mcp_scoping_filters_schemas_and_blocks_out_of_scope_calls(self) -> None:
+        class _FakeScopedMcp:
+            def __init__(self) -> None:
+                self._tool_map = {
+                    "mcp__blender__render": ("blender", "render"),
+                    "mcp__godot__run": ("godot", "run"),
+                }
+                self.called: list[str] = []
+
+            def get_ollama_tools(self, allowed_servers=None):
+                all_t = [
+                    {"type": "function", "function": {"name": "mcp__blender__render", "description": "R", "parameters": {}}},
+                    {"type": "function", "function": {"name": "mcp__godot__run", "description": "G", "parameters": {}}},
+                ]
+                if allowed_servers is None:
+                    return all_t
+                allow = set(allowed_servers)
+                return [t for t in all_t if self._tool_map[t["function"]["name"]][0] in allow]
+
+            def call_tool(self, name, args=None):
+                self.called.append(name)
+                return True, f"ran {name}"
+
+        fake_mcp = _FakeScopedMcp()
+        reg = BrainstormToolRegistry(
+            lambda: str(self.root),
+            mcp_manager=fake_mcp,
+            allowed_mcp_servers_getter=lambda: ["blender"],
+        )
+
+        names = {t["function"]["name"] for t in reg.get_ollama_tools(include_mcp=True)}
+        self.assertIn("mcp__blender__render", names)
+        self.assertNotIn("mcp__godot__run", names)
+
+        blocked = reg.execute("mcp__godot__run", {})
+        self.assertFalse(blocked.ok)
+        self.assertEqual(blocked.summary, "MCP server not enabled for project")
+        self.assertEqual(fake_mcp.called, [])
+
+        allowed_res = reg.execute("mcp__blender__render", {})
+        self.assertTrue(allowed_res.ok)
+        self.assertEqual(fake_mcp.called, ["mcp__blender__render"])
+
+        # Legacy mock without allowed_servers kwarg falls back cleanly
+        class _LegacyMcp:
+            def get_ollama_tools(self):
+                return [{"type": "function", "function": {"name": "mcp__legacy__ping", "description": "P", "parameters": {}}}]
+
+        reg_legacy = BrainstormToolRegistry(
+            lambda: str(self.root),
+            mcp_manager=_LegacyMcp(),
+            allowed_mcp_servers_getter=lambda: ["legacy"],
+        )
+        legacy_names = {t["function"]["name"] for t in reg_legacy.get_ollama_tools(include_mcp=True)}
+        self.assertIn("mcp__legacy__ping", legacy_names)
+
+    def test_mcp_image_auto_capture_into_project_brain_and_oversize_guard(self) -> None:
+        valid_b64 = self._make_png_b64((64, 48), (15, 180, 90))
+        mock_mcp = MagicMock()
+        mock_mcp._tool_map = {"mcp__blender__screenshot": ("blender", "screenshot")}
+        mock_mcp.call_tool_with_media.return_value = (
+            True,
+            "Viewport captured.",
+            [{"mime_type": "image/png", "data": valid_b64}],
+        )
+        brain_updated = MagicMock()
+        reg = BrainstormToolRegistry(
+            lambda: str(self.root),
+            mcp_manager=mock_mcp,
+            brain_getter=lambda: self.brain,
+            on_brain_updated=brain_updated,
+            thread_id_getter=lambda: "thread_mcp_1",
+        )
+
+        res = reg.execute("mcp__blender__screenshot", {"area": "VIEW_3D"})
+        self.assertTrue(res.ok)
+        self.assertEqual(len(res.images), 1)
+        self.assertIn("Viewport captured.", res.output)
+        self.assertIn("[Saved MCP image to Project Brain:", res.output)
+        brain_updated.assert_called_once()
+        assets = self.brain.list_assets(kind="image", thread_id="thread_mcp_1")
+        self.assertEqual(len(assets), 1)
+        self.assertEqual(assets[0].source, "mcp")
+        self.assertEqual(assets[0].caption, "MCP mcp__blender__screenshot")
+
+        # Oversized pixel image guard (> 40 MP) skips without saving or crashing
+        fake_im = MagicMock()
+        fake_im.size = (8000, 6000)
+        fake_ctx = MagicMock()
+        fake_ctx.__enter__.return_value = fake_im
+        fake_ctx.__exit__.return_value = False
+        with patch("PIL.Image.open", return_value=fake_ctx):
+            big_res = reg.execute("mcp__blender__screenshot", {})
+        self.assertTrue(big_res.ok)
+        self.assertEqual(big_res.images, [])
+        self.assertIn("Skipped oversized MCP image", big_res.output)
+        fake_im.copy.assert_not_called()
+
+        # > 25 MB raw base64 payload guard
+        huge_b64 = "A" * ((26 * 1024 * 1024 * 4) // 3)
+        mock_mcp.call_tool_with_media.return_value = (
+            True,
+            "Big image",
+            [{"mime_type": "image/png", "data": huge_b64}],
+        )
+        huge_res = reg.execute("mcp__blender__screenshot", {})
+        self.assertTrue(huge_res.ok)
+        self.assertEqual(huge_res.images, [])
+        self.assertIn("25 MB limit", huge_res.output)
 
 
 if __name__ == "__main__":

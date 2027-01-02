@@ -784,10 +784,10 @@ class TestBrainstormModelAwareEffortAndTemp(unittest.TestCase):
 class TestBrainstormSecurityAndAgentLoopFixes(unittest.TestCase):
     """Regression tests for decompression/zip-bomb guards, LoopGuard+image merge, non-vision guard, and v2.1.2."""
 
-    def test_version_is_2_2_0(self) -> None:
+    def test_version_is_2_3_0(self) -> None:
         import ollama_gui
 
-        self.assertEqual(ollama_gui.__version__, "2.2.0")
+        self.assertEqual(ollama_gui.__version__, "2.3.0")
 
     def test_load_attachment_file_image_size_and_pixel_guards_and_draft(self) -> None:
         from PIL import Image
@@ -1333,6 +1333,400 @@ class TestBrainstormResizableUIAndVoiceWiring(unittest.TestCase):
                     root.destroy()
                 except Exception:
                     pass
+                config._CONFIG_DIR = orig_dir
+                config._CONFIG_FILE = orig_file
+                config._config = orig_cache
+
+
+class TestBrainstormV230Polish(unittest.TestCase):
+    """v2.3.0 regression tests for presets, slash palette, time-travel, MCP refresh, and settings."""
+
+    def _make_view(self, tmp_path: Path, **extra_cfg: Any):
+        from ollama_gui.services.brainstorm_store import BrainstormStore
+        from ollama_gui.views.brainstorm_view import BrainstormView
+
+        config._CONFIG_DIR = tmp_path
+        config._CONFIG_FILE = tmp_path / "config.json"
+        config._config = None
+        if extra_cfg:
+            config.save(extra_cfg)
+
+        root = ctk.CTk()
+        root.withdraw()
+        fake_app = MagicMock()
+        fake_app.mcp_manager = MagicMock()
+        fake_app.mcp_manager.list_servers.return_value = [SimpleNamespace(name="blender")]
+        store = BrainstormStore(store_file=tmp_path / "threads.json")
+
+        with (
+            patch("ollama_gui.views.brainstorm_view.BrainstormStore", return_value=store),
+            patch("ollama_gui.views.brainstorm_view.GlobalHotkeyManager") as mock_hk,
+            patch.object(BrainstormView, "_refresh_audio_devices"),
+        ):
+            mock_hk.return_value.start.return_value = (False, "disabled")
+            view = BrainstormView(root, app=fake_app)
+            view.pack(fill="both", expand=True)
+            root.update()
+        return root, view, fake_app, store
+
+    def test_preset_dropdown_override_project_restore_and_agent_switch_cb(self) -> None:
+        from ollama_gui.services.brainstorm_presets import get_preset
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = Path(tmpdir)
+            proj_a = tmp_path / "proj_a"
+            proj_b = tmp_path / "proj_b"
+            proj_a.mkdir()
+            proj_b.mkdir()
+
+            orig_dir, orig_file, orig_cache = config._CONFIG_DIR, config._CONFIG_FILE, config._config
+            root = None
+            view = None
+            try:
+                root, view, fake_app, store = self._make_view(
+                    tmp_path,
+                    brainstorm_active_project=str(proj_a),
+                    brainstorm_allow_agent_preset_switch=True,
+                )
+                view._display_to_model = {"Gemma 4": "gemma4"}
+                view._model_to_display = {"gemma4": "Gemma 4"}
+                view._model_var.set("Gemma 4")
+                view._active_model_name = "gemma4"
+
+                # Select Coding preset -> updates global & per-project config and UI vars
+                view._on_preset_selected("Coding")
+                self.assertEqual(view._active_preset_id, "coding")
+                self.assertEqual(view._preset_var.get(), "Coding")
+                self.assertEqual(view._effort_var.get(), "High")
+                self.assertEqual(view._temp_var.get(), "🌡 0.2")
+                self.assertEqual(config.get("brainstorm_preset"), "coding")
+                self.assertEqual(
+                    config.get_project_brainstorm_settings(str(proj_a)).get("preset"),
+                    "coding",
+                )
+
+                # System guidance + preset sampling options injected in _start_turn
+                captured: list[dict[str, Any]] = []
+                fake_app.client.chat.side_effect = lambda **kw: (
+                    captured.append(kw)
+                    or {"content": "Done", "thinking": "", "tool_calls": [], "meta": {}}
+                )
+                with patch(
+                    "ollama_gui.views.brainstorm_view.run_in_thread",
+                    side_effect=lambda fn, on_success=None, on_error=None: (
+                        on_success(fn()) if on_success else fn()
+                    ),
+                ):
+                    view._start_turn("Refactor helper")
+                    root.update()
+
+                self.assertAlmostEqual(captured[0]["options"]["top_p"], 0.90)
+                self.assertAlmostEqual(captured[0]["options"]["repeat_penalty"], 1.05)
+                self.assertAlmostEqual(captured[0]["options"]["temperature"], 0.2)
+                self.assertIn("minimal, surgical diffs", captured[0]["messages"][0]["content"])
+
+                # Manual Effort override flips dropdown to Custom without mutating Coding preset
+                view._on_effort_changed("Low")
+                self.assertEqual(view._active_preset_id, "custom")
+                self.assertEqual(view._preset_var.get(), "Custom")
+                self.assertEqual(get_preset("coding").thinking, "high")  # type: ignore[union-attr]
+
+                # Save project B preset as visual_artist, switch to B, then back to A
+                config.update_project_brainstorm_settings(str(proj_b), {"preset": "visual_artist"})
+                view._select_project(str(proj_b))
+                self.assertEqual(view._active_preset_id, "visual_artist")
+                self.assertEqual(view._preset_var.get(), "Visual Artist")
+
+                view._select_project(str(proj_a))
+                self.assertEqual(view._active_preset_id, "coding")
+                self.assertEqual(view._preset_var.get(), "Coding")
+
+                # Agent switch_preset tool fires preset_changed_cb -> marshals UI update & dimmed log line
+                res = view._tools.execute("switch_preset", {"preset": "tool_use", "reason": "Blender MCP"})
+                root.update()
+                self.assertTrue(res.ok)
+                self.assertEqual(view._active_preset_id, "tool_use")
+                self.assertEqual(view._preset_var.get(), "Tool / MCP")
+                self.assertIn("Switched preset → Tool / MCP (Blender MCP)", view._transcript._textbox.get("1.0", "end"))
+            finally:
+                if view is not None:
+                    view.shutdown()
+                if root is not None:
+                    root.destroy()
+                config._CONFIG_DIR = orig_dir
+                config._CONFIG_FILE = orig_file
+                config._config = orig_cache
+
+    def test_mid_turn_mcp_refresh_tool_records_and_inline_images(self) -> None:
+        from PIL import Image
+
+        from ollama_gui.services.brainstorm_tools import ToolResult
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = Path(tmpdir)
+            orig_dir, orig_file, orig_cache = config._CONFIG_DIR, config._CONFIG_FILE, config._config
+            root = None
+            view = None
+            try:
+                root, view, fake_app, store = self._make_view(tmp_path, brainstorm_tools_enabled=True)
+                view._display_to_model = {"Vision": "vision:latest"}
+                view._model_to_display = {"vision:latest": "Vision"}
+                view._model_var.set("Vision")
+                view._active_model_name = "vision:latest"
+                view._active_thread = store.create_thread(project_path="", model="vision:latest")
+
+                buf = __import__("io").BytesIO()
+                Image.new("RGB", (64, 48), color=(40, 180, 90)).save(buf, format="PNG")
+                img_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+
+                base_tool = {"type": "function", "function": {"name": "connect_mcp_server", "parameters": {}}}
+                new_mcp_tool = {"type": "function", "function": {"name": "mcp__blender__get_scene", "parameters": {}}}
+                connected = {"flag": False}
+                seen_tools_per_step: list[list[str]] = []
+
+                def _fake_get_tools(plan_mode: bool = False):
+                    tools = [base_tool]
+                    if connected["flag"]:
+                        tools.append(new_mcp_tool)
+                    return tools
+
+                def _fake_execute(name: str, args: dict[str, Any]):
+                    if name == "connect_mcp_server":
+                        connected["flag"] = True
+                        return ToolResult(
+                            ok=True,
+                            summary="Connected blender",
+                            output="Connected",
+                            images=[img_b64],
+                        )
+                    return ToolResult(ok=True, summary="ok", output="done")
+
+                call_num = {"n": 0}
+
+                def _fake_chat(**kw):
+                    seen_tools_per_step.append(
+                        [t["function"]["name"] for t in (kw.get("tools") or [])]
+                    )
+                    call_num["n"] += 1
+                    if call_num["n"] == 1:
+                        return {
+                            "content": "",
+                            "thinking": "",
+                            "tool_calls": [
+                                {"function": {"name": "connect_mcp_server", "arguments": {"server": "blender"}}}
+                            ],
+                            "meta": {},
+                        }
+                    return {"content": "Scene ready.", "thinking": "", "tool_calls": [], "meta": {}}
+
+                fake_app.client.chat.side_effect = _fake_chat
+                with (
+                    patch.object(view._tools, "get_ollama_tools", side_effect=_fake_get_tools),
+                    patch.object(view._tools, "execute", side_effect=_fake_execute),
+                    patch(
+                        "ollama_gui.views.brainstorm_view.run_in_thread",
+                        side_effect=lambda fn, on_success=None, on_error=None: (
+                            on_success(fn()) if on_success else fn()
+                        ),
+                    ),
+                ):
+                    view._start_turn("Connect blender")
+                    root.update()
+
+                # Step 2 immediately saw mcp__blender__get_scene in tools!
+                self.assertEqual(seen_tools_per_step[0], ["connect_mcp_server"])
+                self.assertEqual(seen_tools_per_step[1], ["connect_mcp_server", "mcp__blender__get_scene"])
+
+                # Tool call record stored & inline thumbnail ref retained
+                self.assertEqual(len(view._tool_call_records), 1)
+                rec = view._tool_call_records[0]
+                self.assertEqual(rec["name"], "connect_mcp_server")
+                self.assertTrue(rec["ok"])
+                self.assertEqual(rec["output"], "Connected")
+                self.assertGreaterEqual(rec["elapsed_s"], 0.0)
+                self.assertEqual(len(view._inline_transcript_images), 1)
+
+                # Clear session clears both records and inline image refs
+                view._clear_session()
+                self.assertEqual(view._tool_call_records, [])
+                self.assertEqual(view._inline_transcript_images, [])
+            finally:
+                if view is not None:
+                    view.shutdown()
+                if root is not None:
+                    root.destroy()
+                config._CONFIG_DIR = orig_dir
+                config._CONFIG_FILE = orig_file
+                config._config = orig_cache
+
+    def test_edit_rewind_fork_branch_and_slash_palette(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = Path(tmpdir)
+            orig_dir, orig_file, orig_cache = config._CONFIG_DIR, config._CONFIG_FILE, config._config
+            root = None
+            view = None
+            try:
+                config._CONFIG_DIR = tmp_path
+                config._CONFIG_FILE = tmp_path / "config.json"
+                config._config = None
+                config.save_prompt_snippet("review", "Review this diff carefully.")
+
+                root, view, _fake_app, store = self._make_view(tmp_path)
+                thread = store.create_thread(project_path="", title="Main Thread", model="gemma4")
+                store.update_thread(
+                    thread.id,
+                    messages=[
+                        {"role": "user", "content": "First prompt", "display_text": "First prompt"},
+                        {"role": "assistant", "content": "First reply"},
+                        {"role": "user", "content": "Second prompt", "display_text": "Second prompt"},
+                        {"role": "assistant", "content": "Second reply"},
+                    ],
+                )
+                view._select_thread(thread.id)
+                root.update()
+
+                transcript_text = view._transcript._textbox.get("1.0", "end")
+                self.assertIn("[Edit]", transcript_text)
+                self.assertIn("[Fork]", transcript_text)
+
+                # Fork at msg_idx=1 (First user+assistant pair) -> creates new branch
+                view._fork_at_message(1)
+                root.update()
+                self.assertNotEqual(view._active_thread.id, thread.id)
+                self.assertTrue(view._active_thread.title.endswith("(branch)"))
+                self.assertEqual(len(view._active_thread.messages), 2)
+                self.assertEqual(config.get("brainstorm_active_thread_id"), view._active_thread.id)
+
+                # Switch back to original thread & Edit msg_idx=2 -> rewinds & populates input box
+                view._select_thread(thread.id)
+                view._edit_message_at(2)
+                root.update()
+                self.assertEqual(len(view._active_thread.messages), 2)
+                self.assertEqual(view._input_box.get("1.0", "end-1c"), "Second prompt")
+
+                # Slash palette show/hide + commands
+                view._input_box.delete("1.0", "end")
+                view._input_box.insert("1.0", "/preset")
+                view._on_input_key_release(SimpleNamespace(keysym="t"))
+                root.update()
+                self.assertTrue(view._slash_palette.is_visible())
+                self.assertEqual(view._on_input_nav_key("escape"), "break")
+                self.assertFalse(view._slash_palette.is_visible())
+
+                view._on_slash_command_selected("/preset creative")
+                self.assertEqual(view._active_preset_id, "creative")
+                self.assertEqual(view._input_box.get("1.0", "end-1c"), "")
+
+                view._on_slash_command_selected("/mcp blender")
+                self.assertEqual(
+                    config.get_project_brainstorm_settings("").get("mcp_servers"),
+                    ["blender"],
+                )
+                view._on_slash_command_selected("/mcp all")
+                self.assertIsNone(
+                    config.get_project_brainstorm_settings("").get("mcp_servers")
+                )
+
+                view._on_slash_command_selected("/review")
+                self.assertEqual(view._input_box.get("1.0", "end-1c"), "Review this diff carefully.")
+
+                pre_fork_id = view._active_thread.id
+                view._on_slash_command_selected("/fork")
+                self.assertNotEqual(view._active_thread.id, pre_fork_id)
+            finally:
+                if view is not None:
+                    view.shutdown()
+                if root is not None:
+                    root.destroy()
+                config._CONFIG_DIR = orig_dir
+                config._CONFIG_FILE = orig_file
+                config._config = orig_cache
+
+    def test_auto_compact_pct_and_settings_dialog_v230_keys(self) -> None:
+        from ollama_gui.views.components.brainstorm_settings_dialog import BrainstormSettingsDialog
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = Path(tmpdir)
+            orig_dir, orig_file, orig_cache = config._CONFIG_DIR, config._CONFIG_FILE, config._config
+            root = None
+            view = None
+            try:
+                root, view, fake_app, store = self._make_view(
+                    tmp_path, brainstorm_auto_compact_pct=0
+                )
+                view._display_to_model = {"Gemma 4": "gemma4"}
+                view._model_to_display = {"gemma4": "Gemma 4"}
+                view._model_var.set("Gemma 4")
+                view._active_model_name = "gemma4"
+                config.set_model_config("gemma4", {"num_ctx": 1000})
+                long_msgs = [
+                    {"role": "user" if i % 2 == 0 else "assistant", "content": "x" * 300}
+                    for i in range(10)
+                ]
+                thread = store.create_thread(project_path="", model="gemma4")
+                store.update_thread(thread.id, messages=long_msgs)
+                view._select_thread(thread.id)
+
+                # With auto-compact 0 (Off), _start_turn must not compact even with high usage
+                fake_app.client.chat.return_value = {
+                    "content": "Reply",
+                    "thinking": "",
+                    "tool_calls": [],
+                    "meta": {},
+                }
+                with patch(
+                    "ollama_gui.views.brainstorm_view.run_in_thread",
+                    side_effect=lambda fn, on_success=None, on_error=None: (
+                        on_success(fn()) if on_success else fn()
+                    ),
+                ):
+                    view._start_turn("Hello")
+                    root.update()
+                # Only 1 chat call (the turn itself, no compaction call)
+                self.assertEqual(fake_app.client.chat.call_count, 1)
+
+                # Context meter highlights AMBER when usage > max(50, pct - 5)
+                config.save({"brainstorm_auto_compact_pct": 75})
+                # 10*300 = 3000 chars -> 750 tokens on 1000 ctx = 75% > 70%
+                store.update_thread(thread.id, messages=long_msgs)
+                view._active_thread = store.get_thread(thread.id)
+                view._update_context_meter()
+                self.assertEqual(view._ctx_meter_lbl.cget("text_color"), view.AMBER)
+
+                # Settings dialog accepts new v2.3.0 state keys safely
+                events: list[tuple[str, Any]] = []
+                dlg = BrainstormSettingsDialog(
+                    root,
+                    state={
+                        "brainstorm_allow_agent_preset_switch": False,
+                        "brainstorm_allow_agent_mcp_connect": True,
+                        "brainstorm_auto_compact_pct": 85,
+                        "mcp_servers": ["blender", "filesystem"],
+                        "project_mcp_servers": ["blender"],
+                        "custom_presets": {},
+                        "prompt_snippets": {},
+                    },
+                    callbacks={
+                        "on_allow_agent_preset_switch": lambda v: events.append(("preset_sw", v)),
+                        "on_allow_agent_mcp_connect": lambda v: events.append(("mcp_conn", v)),
+                        "on_auto_compact_pct": lambda v: events.append(("compact", v)),
+                        "on_project_mcp_scope": lambda v: events.append(("scope", v)),
+                    },
+                )
+                root.update()
+                self.assertFalse(dlg._vars["brainstorm_allow_agent_preset_switch"].get())
+                self.assertEqual(dlg._vars["brainstorm_auto_compact_pct"].get(), "85%")
+                dlg._widgets["brainstorm_auto_compact_pct"].cget("command")("65%")
+                dlg._widgets["mcp_scope_all_btn"].invoke()
+                root.update()
+                self.assertIn(("compact", 65), events)
+                self.assertIn(("scope", None), events)
+                dlg._close()
+            finally:
+                if view is not None:
+                    view.shutdown()
+                if root is not None:
+                    root.destroy()
                 config._CONFIG_DIR = orig_dir
                 config._CONFIG_FILE = orig_file
                 config._config = orig_cache

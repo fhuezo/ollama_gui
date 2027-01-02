@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import math
+import os
 import secrets
 import sys
 import threading
@@ -74,6 +76,13 @@ _DEFAULTS: dict[str, Any] = {
     "brainstorm_cmd_policy": "auto_readonly",
     "local_permissions": "auto",
     "brainstorm_plan_mode": False,
+    "brainstorm_preset": "auto",
+    "brainstorm_custom_presets": {},
+    "brainstorm_allow_agent_preset_switch": True,
+    "brainstorm_allow_agent_mcp_connect": True,
+    "brainstorm_project_settings": {},
+    "brainstorm_auto_compact_pct": 75,
+    "brainstorm_prompt_snippets": {},
     "minimize_to_tray": True,
     "web_search_provider": "Auto (Free)",
     "web_search_api_key": "",
@@ -187,7 +196,72 @@ def load() -> dict[str, Any]:
         raw_cw = _config.get("brainstorm_pocket_clone_wav")
         _config["brainstorm_pocket_clone_wav"] = raw_cw if isinstance(raw_cw, str) else ""
 
+        raw_preset = _config.get("brainstorm_preset")
+        _config["brainstorm_preset"] = (
+            raw_preset.strip()
+            if isinstance(raw_preset, str) and raw_preset.strip()
+            else "auto"
+        )
+
+        if not isinstance(_config.get("brainstorm_custom_presets"), dict):
+            _config["brainstorm_custom_presets"] = {}
+        else:
+            _config["brainstorm_custom_presets"] = {
+                str(k): dict(v)
+                for k, v in _config["brainstorm_custom_presets"].items()
+                if k and isinstance(v, dict)
+            }
+
+        if not isinstance(_config.get("brainstorm_project_settings"), dict):
+            _config["brainstorm_project_settings"] = {}
+        else:
+            _config["brainstorm_project_settings"] = {
+                str(k): dict(v)
+                for k, v in _config["brainstorm_project_settings"].items()
+                if k and isinstance(v, dict)
+            }
+
+        if not isinstance(_config.get("brainstorm_prompt_snippets"), dict):
+            _config["brainstorm_prompt_snippets"] = {}
+        else:
+            _config["brainstorm_prompt_snippets"] = {
+                str(k): str(v)
+                for k, v in _config["brainstorm_prompt_snippets"].items()
+                if k and isinstance(v, str)
+            }
+
+        raw_allow_preset = _config.get("brainstorm_allow_agent_preset_switch", True)
+        _config["brainstorm_allow_agent_preset_switch"] = (
+            True if raw_allow_preset is None else bool(raw_allow_preset)
+        )
+        raw_allow_mcp = _config.get("brainstorm_allow_agent_mcp_connect", True)
+        _config["brainstorm_allow_agent_mcp_connect"] = (
+            True if raw_allow_mcp is None else bool(raw_allow_mcp)
+        )
+
+        _config["brainstorm_auto_compact_pct"] = _normalize_auto_compact_pct(
+            _config.get("brainstorm_auto_compact_pct")
+        )
+
         return _config.copy()
+
+
+def _normalize_auto_compact_pct(value: Any) -> int:
+    """Coerce auto-compact threshold to 0 (disabled) or an int in [50, 95]."""
+    if isinstance(value, bool):
+        return 75
+    try:
+        if isinstance(value, float):
+            if not math.isfinite(value):
+                return 75
+            num = int(round(value))
+        else:
+            num = int(value)
+    except (TypeError, ValueError):
+        return 75
+    if num == 0:
+        return 0
+    return max(50, min(95, num))
 
 
 def _clamp_float(value: Any, lo: float, hi: float, default: float) -> float:
@@ -473,3 +547,120 @@ def reset() -> None:
     with _lock:
         _config = {**_DEFAULTS}
     save()
+
+
+def _norm_project_key(project_path: str) -> str:
+    """Normalize a project directory path into a stable config dictionary key."""
+    clean = str(project_path or "").strip()
+    if not clean:
+        return "__general__"
+    try:
+        resolved = str(Path(clean).expanduser().resolve())
+    except (OSError, RuntimeError, ValueError):
+        resolved = clean
+    return os.path.normcase(resolved)
+
+
+def get_project_brainstorm_settings(project_path: str) -> dict[str, Any]:
+    """Return a copy of the saved Brainstorm settings dict for *project_path*."""
+    all_settings = get("brainstorm_project_settings") or {}
+    if not isinstance(all_settings, dict):
+        return {}
+    key = _norm_project_key(project_path)
+    entry = all_settings.get(key)
+    return copy.deepcopy(entry) if isinstance(entry, dict) else {}
+
+
+def update_project_brainstorm_settings(
+    project_path: str, partial: dict[str, Any]
+) -> dict[str, Any]:
+    """Merge *partial* into per-project Brainstorm settings (``None`` removes a key)."""
+    raw_all = get("brainstorm_project_settings") or {}
+    all_settings: dict[str, dict[str, Any]] = (
+        {
+            str(k): copy.deepcopy(v)
+            for k, v in raw_all.items()
+            if k and isinstance(v, dict)
+        }
+        if isinstance(raw_all, dict)
+        else {}
+    )
+    key = _norm_project_key(project_path)
+    entry = dict(all_settings.get(key) or {})
+    for k, v in (partial or {}).items():
+        if v is None:
+            entry.pop(k, None)
+        else:
+            entry[k] = copy.deepcopy(v)
+    if entry:
+        all_settings[key] = entry
+    else:
+        all_settings.pop(key, None)
+    save({"brainstorm_project_settings": all_settings})
+    return copy.deepcopy(entry)
+
+
+def get_custom_presets() -> dict[str, dict[str, Any]]:
+    """Return all saved custom Brainstorm presets."""
+    raw = get("brainstorm_custom_presets") or {}
+    if not isinstance(raw, dict):
+        return {}
+    return {
+        str(k): copy.deepcopy(v)
+        for k, v in raw.items()
+        if k and isinstance(v, dict)
+    }
+
+
+def save_custom_preset(preset_id: str, data: dict[str, Any]) -> None:
+    """Create or update a custom Brainstorm preset."""
+    clean_id = str(preset_id or "").strip()
+    if not clean_id:
+        return
+    presets = get_custom_presets()
+    presets[clean_id] = copy.deepcopy(dict(data or {}))
+    save({"brainstorm_custom_presets": presets})
+
+
+def delete_custom_preset(preset_id: str) -> bool:
+    """Delete a custom Brainstorm preset by ID, returning True if removed."""
+    clean_id = str(preset_id or "").strip()
+    if not clean_id:
+        return False
+    presets = get_custom_presets()
+    if clean_id not in presets:
+        return False
+    presets.pop(clean_id, None)
+    save({"brainstorm_custom_presets": presets})
+    return True
+
+
+def get_prompt_snippets() -> dict[str, str]:
+    """Return saved reusable prompt snippets mapped by name."""
+    raw = get("brainstorm_prompt_snippets") or {}
+    if not isinstance(raw, dict):
+        return {}
+    return {str(k): str(v) for k, v in raw.items() if k and isinstance(v, str)}
+
+
+def save_prompt_snippet(name: str, prompt: str) -> None:
+    """Save or overwrite a named prompt snippet."""
+    clean_name = str(name or "").strip()
+    if not clean_name:
+        return
+    snippets = get_prompt_snippets()
+    snippets[clean_name] = str(prompt)
+    save({"brainstorm_prompt_snippets": snippets})
+
+
+def delete_prompt_snippet(name: str) -> bool:
+    """Delete a saved prompt snippet by name, returning True if removed."""
+    clean_name = str(name or "").strip()
+    if not clean_name:
+        return False
+    snippets = get_prompt_snippets()
+    if clean_name not in snippets:
+        return False
+    snippets.pop(clean_name, None)
+    save({"brainstorm_prompt_snippets": snippets})
+    return True
