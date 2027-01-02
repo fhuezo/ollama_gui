@@ -339,7 +339,7 @@ class BrainstormSettingsDialog(ctk.CTkToplevel):
             tooltip=(
                 "Smart Turn v3.2 (CPU ONNX, ~8 MB)\n\n"
                 "Listens to your cadence and intonation on pauses so complete sentences "
-                "send quickly (~0.38s) while trailing thoughts stay open instead of cutting you off."
+                "send promptly while trailing thoughts stay open instead of cutting you off."
             ),
             progress_color=theme.GREEN,
         )
@@ -588,8 +588,48 @@ class BrainstormSettingsDialog(ctk.CTkToplevel):
             state_key="pause",
             values_key="pause_values",
             callback_key="on_pause",
-            default_values=["0.6s", "0.9s", "1.2s", "1.6s"],
+            default_values=["0.6s", "0.9s", "1.2s", "1.5s", "2.0s"],
             tooltip="How long of a silence pause finalizes your spoken phrase.",
+        )
+
+        # Smart Turn Patience
+        patience_map = {"snappy": "Snappy", "balanced": "Balanced", "patient": "Patient"}
+        raw_patience = str(self._state.get("smart_turn_patience") or "balanced").strip().lower()
+        patience_disp = patience_map.get(raw_patience, "Balanced")
+        patience_var = ctk.StringVar(value=patience_disp)
+        self._vars["smart_turn_patience"] = patience_var
+
+        ctk.CTkLabel(
+            rec_card,
+            text="Smart Turn Patience",
+            font=theme.font(theme.FONT_BODY, "bold"),
+            text_color=theme.TEXT,
+        ).grid(row=3, column=0, sticky="w", padx=(14, 10), pady=6)
+
+        patience_menu = ctk.CTkOptionMenu(
+            rec_card,
+            variable=patience_var,
+            values=["Snappy", "Balanced", "Patient"],
+            width=216,
+            height=30,
+            corner_radius=6,
+            fg_color=theme.CARD_BG,
+            button_color=theme.SURFACE_HOVER,
+            button_hover_color=theme.BLUE,
+            text_color=theme.TEXT,
+            font=theme.font(theme.FONT_CAPTION),
+            command=self._on_smart_turn_patience_selected,
+        )
+        patience_menu.grid(row=3, column=1, columnspan=2, sticky="e", padx=14, pady=6)
+        self._widgets["smart_turn_patience"] = patience_menu
+        ToolTip(
+            patience_menu,
+            "Smart Turn Patience\n\n"
+            "Controls how cautious Smart Turn v3.2 is before ending your turn early on a pause:\n"
+            "• Snappy: Fast turn-taking (>= 0.45s / 50% of Pause, >= 72% confidence).\n"
+            "• Balanced: Waits >= 0.6s (65% of Pause) and requires >= 85% confidence to end early, "
+            "preventing mid-thought cutoffs.\n"
+            "• Patient: Extra breathing room (>= 0.85s / 80% of Pause, >= 92% confidence) for thinking aloud.",
         )
 
         # VAD Sensitivity Slider
@@ -600,10 +640,10 @@ class BrainstormSettingsDialog(ctk.CTkToplevel):
             text="VAD Sensitivity",
             font=theme.font(theme.FONT_BODY, "bold"),
             text_color=theme.TEXT,
-        ).grid(row=3, column=0, sticky="w", padx=(14, 10), pady=6)
+        ).grid(row=4, column=0, sticky="w", padx=(14, 10), pady=6)
 
         vad_wrap = ctk.CTkFrame(rec_card, fg_color="transparent")
-        vad_wrap.grid(row=3, column=1, columnspan=2, sticky="e", padx=14, pady=6)
+        vad_wrap.grid(row=4, column=1, columnspan=2, sticky="e", padx=14, pady=6)
 
         self._vad_lbl = ctk.CTkLabel(
             vad_wrap,
@@ -638,7 +678,7 @@ class BrainstormSettingsDialog(ctk.CTkToplevel):
 
         self._add_option_row(
             rec_card,
-            row=4,
+            row=5,
             label="Talk Hotkey",
             state_key="hotkey",
             values_key="hotkey_values",
@@ -649,7 +689,7 @@ class BrainstormSettingsDialog(ctk.CTkToplevel):
         )
         self._add_option_row(
             rec_card,
-            row=5,
+            row=6,
             label="Mute Hotkey",
             state_key="mute_hotkey",
             values_key="mute_hotkey_values",
@@ -658,6 +698,12 @@ class BrainstormSettingsDialog(ctk.CTkToplevel):
             tooltip="Global microphone mute toggle hotkey.",
             status_key="mute_hotkey_status",
         )
+
+    def _on_smart_turn_patience_selected(self, value: str) -> None:
+        key = str(value or "balanced").strip().lower()
+        if key not in ("snappy", "balanced", "patient"):
+            key = "balanced"
+        self._invoke("on_smart_turn_patience", key)
 
     def _on_tts_engine_selected(self, value: str) -> None:
         low = str(value or "").strip().lower()

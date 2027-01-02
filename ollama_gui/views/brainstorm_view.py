@@ -21,7 +21,7 @@ import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
 from tkinter import filedialog
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Callable
 
 import customtkinter as ctk
 
@@ -58,9 +58,11 @@ from ollama_gui.services.brainstorm_store import (
     ProjectEntry,
     build_context_from_project,
     default_pinned_files,
+    delete_project_files,
     discover_default_workspace_roots,
     list_project_files,
     list_projects,
+    rename_project_file,
 )
 from ollama_gui.services.brainstorm_tools import WEB_SEARCH_PROVIDERS, BrainstormToolRegistry
 from ollama_gui.services.mcp_manager import MCPManager
@@ -81,6 +83,7 @@ from ollama_gui.services.terminal_runner import (
 from ollama_gui.services.voice_engine import (
     KOKORO_VOICES,
     POCKET_VOICES,
+    SMART_TURN_PATIENCE_PROFILES,
     TEXT_MODE_SYSTEM_PREFIX,
     TTS_ENGINES,
     VOICE_MODE_SYSTEM_PREFIX,
@@ -546,6 +549,124 @@ class _FilePreviewDialog(ctk.CTkToplevel):
         theme.center_window(self, master, 760, 560)
 
 
+class _RenameFileDialog(ctk.CTkToplevel):
+    """Modal prompt for renaming a file inside the active project."""
+
+    def __init__(
+        self,
+        master,
+        rel_path: str,
+        current_name: str,
+        on_submit: Callable[[str], None] | None = None,
+    ) -> None:
+        super().__init__(master)
+        self.title("Rename File")
+        self.resizable(False, False)
+        self.configure(fg_color=theme.CARD_BG)
+        self.transient(master)
+        self.grab_set()
+        self.focus_force()
+        self.bind("<Escape>", lambda _: self._cancel())
+        self.protocol("WM_DELETE_WINDOW", self._cancel)
+
+        self._on_submit = on_submit
+
+        ctk.CTkLabel(
+            self,
+            text=f"Rename '{truncate_path_smart(rel_path, 42)}'",
+            font=theme.font(theme.FONT_BODY, "bold"),
+            text_color=theme.TEXT,
+            anchor="w",
+        ).pack(fill="x", padx=20, pady=(18, 4))
+
+        ctk.CTkLabel(
+            self,
+            text="Enter a new filename (or relative path within the project):",
+            font=theme.font(theme.FONT_CAPTION),
+            text_color=theme.TEXT_DIM,
+            anchor="w",
+        ).pack(fill="x", padx=20, pady=(0, 8))
+
+        self._name_var = ctk.StringVar(value=current_name)
+        self._entry = ctk.CTkEntry(
+            self,
+            textvariable=self._name_var,
+            height=34,
+            corner_radius=7,
+            fg_color=theme.INPUT_BG,
+            border_color=theme.BORDER,
+            text_color=theme.TEXT,
+            font=theme.font(theme.FONT_BODY),
+        )
+        self._entry.pack(fill="x", padx=20, pady=(0, 16))
+        self._entry.bind("<Return>", lambda _: self._confirm())
+        self.bind("<Return>", lambda _: self._confirm())
+
+        btn_row = ctk.CTkFrame(self, fg_color="transparent")
+        btn_row.pack(pady=(0, 16))
+
+        ctk.CTkButton(
+            btn_row,
+            text="Cancel",
+            width=100,
+            height=34,
+            corner_radius=8,
+            fg_color=theme.SURFACE,
+            hover_color=theme.SURFACE_HOVER,
+            text_color=theme.TEXT,
+            command=self._cancel,
+        ).pack(side="left", padx=8)
+
+        ctk.CTkButton(
+            btn_row,
+            text="Rename",
+            width=100,
+            height=34,
+            corner_radius=8,
+            fg_color=theme.BLUE_BTN,
+            hover_color=theme.BLUE_BTN_HOVER,
+            text_color="#ffffff",
+            font=theme.font(theme.FONT_BODY, "bold"),
+            command=self._confirm,
+        ).pack(side="left", padx=8)
+
+        theme.center_window(self, master, 430, 195)
+        self.after(20, self._focus_entry)
+
+    def _focus_entry(self) -> None:
+        try:
+            if not self.winfo_exists() or not self._entry.winfo_exists():
+                return
+            self._entry.focus_set()
+            val = self._name_var.get()
+            dot = val.rfind(".")
+            end_idx = dot if dot > 0 else len(val)
+            self._entry.select_range(0, end_idx)
+            self._entry.icursor(end_idx)
+        except Exception:
+            pass
+
+    def _cancel(self) -> None:
+        try:
+            self.grab_release()
+        except Exception:
+            pass
+        try:
+            if self.winfo_exists():
+                self.destroy()
+        except Exception:
+            pass
+
+    def _confirm(self) -> None:
+        new_name = str(self._name_var.get() or "").strip()
+        if not new_name:
+            return
+        cb = self._on_submit
+        self._cancel()
+        if cb:
+            cb(new_name)
+
+
 class _MemoryEditorDialog(ctk.CTkToplevel):
     """Modal editor for viewing and updating persistent project memory (BRAINSTORM_MEMORY.md)."""
 
@@ -759,6 +880,10 @@ class BrainstormView(ctk.CTkFrame):
         self._drag_start_nav_w: int = self._nav_width
         self._drag_start_drawer_w: int = self._drawer_width
         self._nav_label_refs: list[tuple[Any, str, str]] = []
+        self._file_row_widgets: dict[str, tuple[Any, Any]] = {}
+        self._selected_files: set[str] = set()
+        self._files_actions_var: ctk.StringVar | None = None
+        self._files_actions_menu: ctk.CTkOptionMenu | None = None
         self._nav_visible = True
         self._nav_tab = "Projects"  # "Projects" | "Files"
         self._projects: list[ProjectEntry] = []
@@ -1115,6 +1240,10 @@ class BrainstormView(ctk.CTkFrame):
         self._hands_free_var = ctk.BooleanVar(value=bool(config.get("brainstorm_hands_free")))
         self._smart_turn_enabled: bool = bool(config.get("brainstorm_smart_turn"))
         self._smart_turn_var = ctk.BooleanVar(value=self._smart_turn_enabled)
+        raw_patience = str(config.get("brainstorm_smart_turn_patience") or "balanced").strip().lower()
+        self._smart_turn_patience: str = (
+            raw_patience if raw_patience in SMART_TURN_PATIENCE_PROFILES else "balanced"
+        )
         self._speak_var = ctk.BooleanVar(value=True)
         self._barge_in_var = ctk.BooleanVar(value=bool(config.get("brainstorm_barge_in")))
         self._chimes_var = ctk.BooleanVar(value=self._chimes_enabled)
@@ -1153,7 +1282,7 @@ class BrainstormView(ctk.CTkFrame):
             saved_hk = "Ctrl+Alt+Space"
         self._hotkey_var = ctk.StringVar(value=saved_hk)
 
-        pause_values = ["0.6s", "0.9s", "1.2s", "1.6s"]
+        pause_values = ["0.6s", "0.9s", "1.2s", "1.5s", "2.0s"]
         pause_label = f"{self._silence_sec:.1f}s"
         if pause_label not in pause_values:
             pause_label = "0.9s"
@@ -2074,7 +2203,7 @@ class BrainstormView(ctk.CTkFrame):
         self._render_nav_content()
 
     def _nav_char_budget(self) -> int:
-        return max(16, int((self._nav_width - 88) / 7.2))
+        return max(16, int((self._nav_width - 100) / 7.2))
 
     def _reflow_nav_labels(self) -> None:
         budget = self._nav_char_budget()
@@ -2187,6 +2316,9 @@ class BrainstormView(ctk.CTkFrame):
 
     def _render_nav_content(self) -> None:
         self._nav_label_refs.clear()
+        self._file_row_widgets.clear()
+        self._files_actions_var = None
+        self._files_actions_menu = None
         for w in self._nav_toolbar.winfo_children():
             w.destroy()
         for w in self._nav_scroll.winfo_children():
@@ -2463,11 +2595,15 @@ class BrainstormView(ctk.CTkFrame):
             pin_t_btn.pack(side="right")
             ToolTip(pin_t_btn, "Unpin thread" if t.pinned else "Pin thread to top")
 
+    def _files_actions_label(self) -> str:
+        n = len(self._selected_files)
+        return f"Actions ({n})" if n > 0 else "Actions"
+
     def _render_files_tab(self) -> None:
         add_file_btn = ctk.CTkButton(
             self._nav_toolbar,
             text="+ File",
-            width=72,
+            width=52,
             height=28,
             corner_radius=6,
             fg_color=theme.SURFACE,
@@ -2476,15 +2612,15 @@ class BrainstormView(ctk.CTkFrame):
             font=theme.font(theme.FONT_CAPTION),
             command=self._add_external_file,
         )
-        add_file_btn.pack(side="left", padx=(0, 4))
+        add_file_btn.pack(side="left", padx=(0, 3))
         ToolTip(add_file_btn, "Attach External File\n\nPin any file from outside the active project into context.")
 
         ide_btn = ctk.CTkButton(
             self._nav_toolbar,
             text="IDE",
-            image=icons.get_icon("code", 14, "default"),
+            image=icons.get_icon("code", 13, "default"),
             compound="left",
-            width=72,
+            width=52,
             height=28,
             corner_radius=6,
             fg_color=theme.SURFACE,
@@ -2493,14 +2629,45 @@ class BrainstormView(ctk.CTkFrame):
             font=theme.font(theme.FONT_CAPTION),
             command=self._open_active_in_ide,
         )
-        ide_btn.pack(side="left", padx=(0, 4))
+        ide_btn.pack(side="left", padx=(0, 3))
         ToolTip(ide_btn, "Open in VSCode\n\nLaunches the active project folder in VSCode (or Explorer if code CLI is missing).")
+
+        actions_var = ctk.StringVar(value=self._files_actions_label())
+        self._files_actions_var = actions_var
+        actions_menu = ctk.CTkOptionMenu(
+            self._nav_toolbar,
+            variable=actions_var,
+            values=[
+                "Add to Context (Pin)",
+                "Remove from Context (Unpin)",
+                "Rename File...",
+                "Delete File(s)...",
+                "Clear Selection",
+            ],
+            width=98,
+            height=28,
+            corner_radius=6,
+            dynamic_resizing=False,
+            fg_color=theme.SURFACE,
+            button_color=theme.SURFACE_HOVER,
+            button_hover_color=theme.BLUE,
+            text_color=self.TEXT,
+            font=theme.font(theme.FONT_CAPTION),
+            command=self._on_files_action_selected,
+        )
+        actions_menu.pack(side="left", padx=(0, 3))
+        self._files_actions_menu = actions_menu
+        ToolTip(
+            actions_menu,
+            "Batch File Actions\n\n"
+            "Select files with checkboxes, then pin, unpin, rename, or delete them.",
+        )
 
         refresh_btn = ctk.CTkButton(
             self._nav_toolbar,
             text="",
             image=icons.get_icon("refresh", 14, "default"),
-            width=28,
+            width=26,
             height=28,
             corner_radius=6,
             fg_color=theme.SURFACE,
@@ -2550,7 +2717,7 @@ class BrainstormView(ctk.CTkFrame):
                 text_color=self.TEXT_DIM,
             ).pack(pady=24)
 
-    def _render_file_row(self, key_path: str, display_label: str, is_checked: bool, full_path: Path) -> None:
+    def _render_file_row(self, key_path: str, display_label: str, is_pinned: bool, full_path: Path) -> None:
         row = ctk.CTkFrame(self._nav_scroll, fg_color="transparent", height=30)
         row.pack(fill="x", padx=4, pady=1)
         row.pack_propagate(False)
@@ -2561,39 +2728,11 @@ class BrainstormView(ctk.CTkFrame):
         )
         budget = self._nav_char_budget()
 
-        if is_image:
-            img_badge = ctk.CTkLabel(
-                row,
-                text="",
-                image=icons.get_icon("image", 14, "blue"),
-                width=18,
-            )
-            img_badge.pack(side="left", padx=(0, 3))
-
-        var = ctk.BooleanVar(value=is_checked)
-        cb = ctk.CTkCheckBox(
-            row,
-            text=truncate_path_smart(display_label, budget),
-            variable=var,
-            height=26,
-            checkbox_width=18,
-            checkbox_height=18,
-            corner_radius=4,
-            font=theme.font(theme.FONT_BODY),
-            text_color=self.TEXT if is_checked else self.TEXT_DIM,
-            fg_color=self.BLUE,
-            border_color=theme.BORDER_STRONG,
-            command=lambda kp=key_path, v=var: self._toggle_pinned_file(kp, bool(v.get())),
-        )
-        cb.pack(side="left", fill="x", expand=True)
-        self._nav_label_refs.append((cb, "file", display_label))
-        ToolTip(cb, f"{display_label}\n\nCheck to include this file in the model's context for this thread.")
-
         eye_btn = ctk.CTkButton(
             row,
             text="",
             image=icons.get_icon("eye", 15, "dim"),
-            width=28,
+            width=26,
             height=26,
             corner_radius=4,
             fg_color="transparent",
@@ -2603,6 +2742,26 @@ class BrainstormView(ctk.CTkFrame):
         eye_btn.pack(side="right")
         ToolTip(eye_btn, f"Preview {display_label}\n\nOpen a read-only viewer for this file.")
 
+        pin_btn = ctk.CTkButton(
+            row,
+            text="",
+            image=icons.get_icon("pin_filled", 14, "amber") if is_pinned else icons.get_icon("pin", 14, "dim"),
+            width=26,
+            height=26,
+            corner_radius=4,
+            fg_color="transparent",
+            hover_color=theme.SURFACE_HOVER,
+            command=lambda kp=key_path: self._toggle_pinned_file(kp),
+        )
+        pin_btn.pack(side="right", padx=(0, 1))
+        ToolTip(
+            pin_btn,
+            f"Unpin {display_label} from Context"
+            if is_pinned
+            else f"Pin {display_label} to Context",
+        )
+
+        git_lbl = None
         git_code = self._git_status_map.get(key_path, "")
         if git_code:
             badge_color = self.AMBER
@@ -2617,10 +2776,58 @@ class BrainstormView(ctk.CTkFrame):
                 text=git_code[:2],
                 font=theme.font(theme.FONT_MICRO, "bold", mono=True),
                 text_color=badge_color,
-                width=22,
+                width=20,
             )
             git_lbl.pack(side="right", padx=(0, 2))
             ToolTip(git_lbl, f"Git Status: {git_code}")
+
+        img_badge = None
+        if is_image:
+            img_badge = ctk.CTkLabel(
+                row,
+                text="",
+                image=icons.get_icon("image", 14, "blue"),
+                width=18,
+            )
+            img_badge.pack(side="left", padx=(0, 3))
+
+        var = ctk.BooleanVar(value=(key_path in self._selected_files))
+        cb = ctk.CTkCheckBox(
+            row,
+            text=truncate_path_smart(display_label, budget),
+            variable=var,
+            height=26,
+            checkbox_width=18,
+            checkbox_height=18,
+            corner_radius=4,
+            font=theme.font(theme.FONT_BODY),
+            text_color=self.TEXT if is_pinned else self.TEXT_DIM,
+            fg_color=self.BLUE,
+            border_color=theme.BORDER_STRONG,
+            command=lambda kp=key_path, v=var: self._toggle_file_selection(kp, bool(v.get())),
+        )
+        cb.pack(side="left", fill="x", expand=True)
+        self._nav_label_refs.append((cb, "file", display_label))
+        self._file_row_widgets[key_path] = (cb, pin_btn)
+        ToolTip(
+            cb,
+            f"{display_label}\n\nSelect for batch actions, click the pin icon for 1-click context pinning, "
+            "or right-click for file options.",
+        )
+
+        def _on_rclick(ev: Any, kp=key_path, lbl=display_label, fp=full_path) -> None:
+            self._show_file_context_menu(ev, kp, lbl, fp)
+
+        bind_targets: list[Any] = [row, cb, *cb.winfo_children()]
+        if img_badge is not None:
+            bind_targets.append(img_badge)
+        if git_lbl is not None:
+            bind_targets.append(git_lbl)
+        for target in bind_targets:
+            try:
+                target.bind("<Button-3>", _on_rclick)
+            except Exception:
+                pass
 
     # ------------------------------------------------------------------
     # Project / Thread / File Actions
@@ -2694,6 +2901,8 @@ class BrainstormView(ctk.CTkFrame):
         self._voice_session_gen += 1
         self._interrupt_all()
         self._plan_state = None
+        if hasattr(self, "_selected_files"):
+            self._selected_files.clear()
         if hasattr(self, "_tool_call_records"):
             self._tool_call_records.clear()
         if hasattr(self, "_artifact_drawer"):
@@ -2751,6 +2960,9 @@ class BrainstormView(ctk.CTkFrame):
         self._clear_task_checklist()
         if hasattr(self, "_artifact_drawer"):
             self._artifact_drawer.clear()
+        if os.path.normcase(t.project_path or "") != os.path.normcase(self._active_project_path or ""):
+            if hasattr(self, "_selected_files"):
+                self._selected_files.clear()
         self._active_thread = t
         self._active_project_path = t.project_path
         config.save({
@@ -2826,17 +3038,275 @@ class BrainstormView(ctk.CTkFrame):
         self._rebuild_context()
         self._render_nav_content()
 
-    def _toggle_pinned_file(self, key_path: str, checked: bool) -> None:
-        if not self._active_thread:
+    def _ensure_active_thread(self) -> BrainstormThread:
+        if self._active_thread is None:
+            self._active_thread = self._store.create_thread(
+                project_path=self._active_project_path,
+                model=self._display_to_model.get(self._model_var.get(), ""),
+            )
+            config.save({"brainstorm_active_thread_id": self._active_thread.id})
+        return self._active_thread
+
+    def _toggle_file_selection(self, key_path: str, selected: bool) -> None:
+        if selected:
+            self._selected_files.add(key_path)
+        else:
+            self._selected_files.discard(key_path)
+        if self._files_actions_var is not None:
+            self._files_actions_var.set(self._files_actions_label())
+
+    def _on_files_action_selected(self, choice: str) -> None:
+        try:
+            if choice == "Add to Context (Pin)":
+                self._files_action_pin(list(self._selected_files))
+            elif choice == "Remove from Context (Unpin)":
+                self._files_action_unpin(list(self._selected_files))
+            elif choice == "Rename File...":
+                if not self._selected_files:
+                    self._append_text("ℹ Select a file first to rename.\n", "dim")
+                elif len(self._selected_files) > 1:
+                    self._append_text("ℹ Select a single file to rename.\n", "dim")
+                else:
+                    self._files_action_rename(next(iter(self._selected_files)))
+            elif choice == "Delete File(s)...":
+                self._files_action_delete(list(self._selected_files))
+            elif choice == "Clear Selection":
+                self._selected_files.clear()
+                if self._nav_tab == "Files":
+                    self._render_nav_content()
+        finally:
+            if self._files_actions_var is not None:
+                self._files_actions_var.set(self._files_actions_label())
+
+    def _files_action_pin(self, paths: list[str]) -> None:
+        targets = [p for p in (paths or []) if p]
+        if not targets:
+            self._append_text("ℹ Select one or more files first.\n", "dim")
             return
-        files = list(self._active_thread.pinned_files)
-        if checked and key_path not in files:
+        thread = self._ensure_active_thread()
+        files = list(thread.pinned_files)
+        changed = False
+        for kp in targets:
+            if kp not in files:
+                files.append(kp)
+                changed = True
+        if changed:
+            updated = self._store.update_thread(thread.id, pinned_files=files)
+            if updated:
+                self._active_thread = updated
+        self._rebuild_context()
+        if self._nav_tab == "Files":
+            self._render_nav_content()
+        else:
+            self._update_context_labels()
+
+    def _files_action_unpin(self, paths: list[str]) -> None:
+        targets = {p for p in (paths or []) if p}
+        if not targets:
+            self._append_text("ℹ Select one or more files first.\n", "dim")
+            return
+        thread = self._ensure_active_thread()
+        files = [kp for kp in thread.pinned_files if kp not in targets]
+        if len(files) != len(thread.pinned_files):
+            updated = self._store.update_thread(thread.id, pinned_files=files)
+            if updated:
+                self._active_thread = updated
+        self._rebuild_context()
+        if self._nav_tab == "Files":
+            self._render_nav_content()
+        else:
+            self._update_context_labels()
+
+    def _files_action_rename(self, rel_path: str) -> None:
+        if not rel_path:
+            self._append_text("ℹ Select a file first to rename.\n", "dim")
+            return
+        if Path(rel_path).is_absolute():
+            self._append_text(
+                f"⚠ Cannot rename external file '{Path(rel_path).name}' outside the active project.\n\n",
+                "error",
+            )
+            return
+        if not self._active_project_path or not Path(self._active_project_path).is_dir():
+            self._append_text("⚠ Select an active project before renaming project files.\n\n", "error")
+            return
+        _RenameFileDialog(
+            self,
+            rel_path=rel_path,
+            current_name=Path(rel_path).name,
+            on_submit=lambda new_name, rp=rel_path: self._perform_file_rename(rp, new_name),
+        )
+
+    def _perform_file_rename(self, rel_path: str, new_name: str) -> tuple[bool, str, str]:
+        ok, new_rel, msg = rename_project_file(self._active_project_path, rel_path, new_name)
+        if not ok:
+            self._append_text(f"⚠ Rename failed: {msg}\n\n", "error")
+            return (False, "", msg)
+
+        if rel_path in self._selected_files:
+            self._selected_files.discard(rel_path)
+            self._selected_files.add(new_rel)
+
+        if self._active_thread and rel_path in self._active_thread.pinned_files:
+            new_pinned: list[str] = []
+            for p in self._active_thread.pinned_files:
+                candidate = new_rel if p == rel_path else p
+                if candidate not in new_pinned:
+                    new_pinned.append(candidate)
+            updated = self._store.update_thread(self._active_thread.id, pinned_files=new_pinned)
+            if updated:
+                self._active_thread = updated
+
+        self._refresh_project_files()
+        self._rebuild_context()
+        if self._nav_tab == "Files":
+            self._render_nav_content()
+        else:
+            self._update_context_labels()
+        self._append_text(f"✏ Renamed {rel_path} → {new_rel}\n", "dim")
+        return (True, new_rel, msg)
+
+    def _files_action_delete(self, paths: list[str]) -> None:
+        targets = [p for p in (paths or []) if p]
+        if not targets:
+            self._append_text("ℹ Select one or more files first.\n", "dim")
+            return
+        project_paths = [p for p in targets if not Path(p).is_absolute()]
+        external_paths = [p for p in targets if Path(p).is_absolute()]
+        if not project_paths:
+            self._append_text(
+                "⚠ External pinned files outside the active project cannot be deleted from disk "
+                "(use Unpin to remove from context).\n\n",
+                "error",
+            )
+            return
+        if not self._active_project_path or not Path(self._active_project_path).is_dir():
+            self._append_text("⚠ Select an active project before deleting project files.\n\n", "error")
+            return
+
+        preview_names = [truncate_path_smart(p, 32) for p in project_paths[:3]]
+        listed = ", ".join(preview_names)
+        if len(project_paths) > 3:
+            listed += f" (+{len(project_paths) - 3} more)"
+        recycle_note = (
+            "Files will be moved to the Windows Recycle Bin."
+            if sys.platform == "win32"
+            else "Files will be permanently deleted from disk."
+        )
+        msg = f"Delete {len(project_paths)} project file(s): {listed}?\n\n{recycle_note}"
+        if external_paths:
+            msg += f"\n({len(external_paths)} external pinned file(s) will be skipped.)"
+
+        ConfirmationDialog(
+            self,
+            title="Delete File" if len(project_paths) == 1 else f"Delete {len(project_paths)} Files",
+            message=msg,
+            confirm_text="Delete",
+            on_confirm=lambda pp=list(project_paths), ep=list(external_paths): self._perform_file_delete(pp, ep),
+            danger=True,
+        )
+
+    def _perform_file_delete(self, project_paths: list[str], external_paths: list[str] | None = None) -> None:
+        deleted, failed = delete_project_files(self._active_project_path, project_paths)
+        deleted_set = set(deleted)
+        if deleted_set:
+            self._selected_files.difference_update(deleted_set)
+            if self._active_thread:
+                new_pinned = [p for p in self._active_thread.pinned_files if p not in deleted_set]
+                if len(new_pinned) != len(self._active_thread.pinned_files):
+                    updated = self._store.update_thread(self._active_thread.id, pinned_files=new_pinned)
+                    if updated:
+                        self._active_thread = updated
+
+        if deleted:
+            summary = ", ".join(deleted[:5])
+            if len(deleted) > 5:
+                summary += f" (+{len(deleted) - 5} more)"
+            self._append_text(f"🗑 Deleted {len(deleted)} file(s): {summary}\n", "dim")
+        if external_paths:
+            self._append_text(
+                f"ℹ Skipped {len(external_paths)} external file(s) outside the active project.\n",
+                "dim",
+            )
+        for fp, err in failed:
+            self._append_text(f"⚠ Failed to delete '{fp}': {err}\n", "error")
+
+        self._refresh_project_files()
+        self._rebuild_context()
+        if self._nav_tab == "Files":
+            self._render_nav_content()
+        else:
+            self._update_context_labels()
+
+    def _build_file_context_menu(self, key_path: str, display_label: str, full_path: Path) -> tk.Menu:
+        menu = tk.Menu(self, tearoff=0)
+        currently_pinned = bool(
+            self._active_thread and key_path in self._active_thread.pinned_files
+        )
+        menu.add_command(
+            label="Unpin from Context" if currently_pinned else "Pin to Context",
+            command=lambda kp=key_path, target=(not currently_pinned): self._toggle_pinned_file(kp, target),
+        )
+        menu.add_command(
+            label="Preview",
+            command=lambda fp=full_path, lbl=display_label: self._preview_file(fp, lbl),
+        )
+        if not Path(key_path).is_absolute():
+            menu.add_separator()
+            menu.add_command(
+                label="Rename…",
+                command=lambda kp=key_path: self._files_action_rename(kp),
+            )
+            menu.add_command(
+                label="Delete…",
+                command=lambda kp=key_path: self._files_action_delete([kp]),
+            )
+        return menu
+
+    def _show_file_context_menu(self, event: Any, key_path: str, display_label: str, full_path: Path) -> None:
+        menu = self._build_file_context_menu(key_path, display_label, full_path)
+        try:
+            menu.tk_popup(int(event.x_root), int(event.y_root))
+        finally:
+            try:
+                menu.grab_release()
+            except Exception:
+                pass
+
+    def _toggle_pinned_file(self, key_path: str, checked: bool | None = None) -> None:
+        thread = self._ensure_active_thread()
+        files = list(thread.pinned_files)
+        currently_pinned = key_path in files
+        target_pinned = (not currently_pinned) if checked is None else bool(checked)
+        if target_pinned and not currently_pinned:
             files.append(key_path)
-        elif not checked and key_path in files:
+        elif not target_pinned and currently_pinned:
             files.remove(key_path)
-        self._active_thread = self._store.update_thread(self._active_thread.id, pinned_files=files)
+        self._active_thread = self._store.update_thread(thread.id, pinned_files=files) or self._active_thread
         self._rebuild_context()
         self._update_context_labels()
+
+        if self._nav_tab == "Files":
+            if Path(key_path).is_absolute() and not target_pinned:
+                self._render_nav_content()
+            else:
+                pair = self._file_row_widgets.get(key_path)
+                if pair is not None:
+                    cb_w, pin_w = pair
+                    try:
+                        if cb_w.winfo_exists() and pin_w.winfo_exists():
+                            cb_w.configure(text_color=self.TEXT if target_pinned else self.TEXT_DIM)
+                            pin_w.configure(
+                                image=(
+                                    icons.get_icon("pin_filled", 14, "amber")
+                                    if target_pinned
+                                    else icons.get_icon("pin", 14, "dim")
+                                ),
+                            )
+                            return
+                    except Exception:
+                        pass
+                self._render_nav_content()
 
     def _preview_file(self, full_path: Path, title: str) -> None:
         if not full_path.exists():
@@ -3362,6 +3832,13 @@ class BrainstormView(ctk.CTkFrame):
                 on_error=lambda exc: get_voice_logger().warning("Smart Turn setup failed: %s", exc),
             )
 
+    def _on_smart_turn_patience_changed(self, value: str) -> None:
+        key = str(value or "balanced").strip().lower()
+        if key not in SMART_TURN_PATIENCE_PROFILES:
+            key = "balanced"
+        self._smart_turn_patience = key
+        config.save({"brainstorm_smart_turn_patience": key})
+
     def _on_hotkey_changed(self, value: str) -> str:
         config.save({"brainstorm_hotkey": value})
         self._register_hotkey()
@@ -3417,6 +3894,7 @@ class BrainstormView(ctk.CTkFrame):
             "hands_free": bool(self._hands_free_var.get()),
             "smart_turn": bool(self._smart_turn_var.get()),
             "smart_turn_ready": bool(self._voice.is_smart_turn_ready()),
+            "smart_turn_patience": self._smart_turn_patience,
             "speak": bool(self._speak_var.get()),
             "voice_sync": bool(self._voice_sync_enabled),
             "barge_in": bool(self._barge_in_var.get()),
@@ -3438,7 +3916,7 @@ class BrainstormView(ctk.CTkFrame):
             "whisper": self._whisper_var.get(),
             "whisper_values": list(WHISPER_MODELS),
             "pause": self._pause_var.get(),
-            "pause_values": ["0.6s", "0.9s", "1.2s", "1.6s"],
+            "pause_values": ["0.6s", "0.9s", "1.2s", "1.5s", "2.0s"],
             "vad_prob": float(self._vad_prob),
             "hotkey": self._hotkey_var.get(),
             "hotkey_values": list(self.HOTKEY_VALUES),
@@ -3480,6 +3958,7 @@ class BrainstormView(ctk.CTkFrame):
         callbacks: dict[str, Any] = {
             "on_hands_free": lambda val: (self._hands_free_var.set(bool(val)), self._on_hands_free_toggled()),
             "on_smart_turn": self._on_smart_turn_toggled,
+            "on_smart_turn_patience": self._on_smart_turn_patience_changed,
             "on_speak": self._on_speak_toggled,
             "on_voice_sync": self._on_voice_sync_toggled,
             "on_barge_in": lambda val: (self._barge_in_var.set(bool(val)), self._on_barge_in_toggled()),
@@ -4231,6 +4710,7 @@ class BrainstormView(ctk.CTkFrame):
                 on_barge_in=_on_barge_in,
                 on_speech_cancelled=_on_speech_cancelled,
                 smart_turn_getter=lambda: bool(self._smart_turn_enabled),
+                smart_turn_patience_getter=lambda: self._smart_turn_patience,
             )
             logger.info(
                 "UI Hands-Free activated: mic=%s prob=%.2f pause=%.2fs barge_in=%s",
@@ -4628,10 +5108,14 @@ class BrainstormView(ctk.CTkFrame):
                 if hasattr(self, "_vad_lbl") and self._vad_lbl.winfo_exists():
                     self._vad_lbl.configure(text=f"VAD {val:.2f}")
             if "brainstorm_silence_sec" in snapshot:
-                sec = round(max(0.6, min(1.6, float(snapshot["brainstorm_silence_sec"]))), 2)
+                sec = round(max(0.6, min(2.0, float(snapshot["brainstorm_silence_sec"]))), 2)
                 self._silence_sec = sec
                 if hasattr(self, "_pause_var"):
                     self._pause_var.set(f"{sec:.1f}s")
+            if "brainstorm_smart_turn_patience" in snapshot:
+                p_key = str(snapshot["brainstorm_smart_turn_patience"] or "balanced").strip().lower()
+                if p_key in SMART_TURN_PATIENCE_PROFILES:
+                    self._smart_turn_patience = p_key
             if "brainstorm_barge_in" in snapshot:
                 enabled = bool(snapshot["brainstorm_barge_in"])
                 if hasattr(self, "_barge_in_var"):

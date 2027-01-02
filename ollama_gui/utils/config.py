@@ -70,6 +70,7 @@ _DEFAULTS: dict[str, Any] = {
     "brainstorm_chimes": True,
     "brainstorm_voice_sync": True,
     "brainstorm_smart_turn": True,
+    "brainstorm_smart_turn_patience": "balanced",
     "brainstorm_mute_hotkey": "Ctrl+Shift+M",
     "brainstorm_persona": "Collaborative Partner",
     "brainstorm_active_skills": [],
@@ -168,6 +169,11 @@ def load() -> dict[str, Any]:
             _config["disable_mmap"] = sys.platform == "win32"
         raw_smart_turn = _config.get("brainstorm_smart_turn", True)
         _config["brainstorm_smart_turn"] = raw_smart_turn if isinstance(raw_smart_turn, bool) else True
+        raw_patience = _config.get("brainstorm_smart_turn_patience")
+        patience_norm = raw_patience.strip().lower() if isinstance(raw_patience, str) else ""
+        _config["brainstorm_smart_turn_patience"] = (
+            patience_norm if patience_norm in ("snappy", "balanced", "patient") else "balanced"
+        )
         raw_barge_in = _config.get("brainstorm_barge_in", True)
         _config["brainstorm_barge_in"] = raw_barge_in if isinstance(raw_barge_in, bool) else True
 

@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import copy
+import ctypes
 import json
 import os
+import sys
 import threading
 import uuid
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any
 
 BRAINSTORM_THREADS_FILE = Path.home() / ".ollama_gui" / "brainstorm" / "threads.json"
@@ -57,6 +59,33 @@ _PRIORITY_DOCS = [
     "project.godot",
     "Cargo.toml",
 ]
+
+_RESERVED_PROJECT_DIRS = frozenset({".git", ".ollama_brain"})
+_INVALID_WINDOWS_NAME_CHARS = frozenset('<>:"|?*')
+
+_FO_DELETE = 3
+_FOF_SILENT = 0x0004
+_FOF_NOCONFIRMATION = 0x0010
+_FOF_ALLOWUNDO = 0x0040
+_FOF_NOERRORUI = 0x0400
+_RECYCLE_FLAGS = _FOF_ALLOWUNDO | _FOF_NOCONFIRMATION | _FOF_SILENT | _FOF_NOERRORUI
+
+if sys.platform == "win32":
+    from ctypes import wintypes
+
+    class SHFILEOPSTRUCTW(ctypes.Structure):
+        """Win32 SHFILEOPSTRUCTW structure for SHFileOperationW."""
+
+        _fields_ = [
+            ("hwnd", wintypes.HWND),
+            ("wFunc", wintypes.UINT),
+            ("pFrom", wintypes.LPCWSTR),
+            ("pTo", wintypes.LPCWSTR),
+            ("fFlags", ctypes.c_uint16),
+            ("fAnyOperationsAborted", wintypes.BOOL),
+            ("hNameMappings", ctypes.c_void_p),
+            ("lpszProgressTitle", wintypes.LPCWSTR),
+        ]
 
 
 @dataclass
@@ -583,3 +612,190 @@ class BrainstormStore:
             target.updated_at = _now_iso()
         self.save_threads()
         return target
+
+
+def _has_invalid_filename_chars(name: str) -> bool:
+    """Return True if *name* contains invalid Windows filename or control characters."""
+    return any(ch in _INVALID_WINDOWS_NAME_CHARS or ord(ch) < 32 for ch in name)
+
+
+def _resolve_in_project(project_path: str, rel_path: str) -> Path:
+    """Resolve *rel_path* strictly inside *project_path*, blocking traversal and symlinks."""
+    root_str = project_path.strip() if isinstance(project_path, str) else ""
+    if not root_str:
+        raise ValueError("Project path cannot be empty.")
+
+    root_raw = Path(root_str).expanduser()
+    if not root_raw.exists() or not root_raw.is_dir():
+        raise ValueError(f"Project directory does not exist: {project_path}")
+    root = root_raw.resolve()
+    if not root.exists() or not root.is_dir():
+        raise ValueError(f"Project directory does not exist: {project_path}")
+
+    if not isinstance(rel_path, str) or not rel_path.strip():
+        raise ValueError("Relative path cannot be empty.")
+    raw = rel_path.strip()
+    if "\x00" in raw:
+        raise ValueError("Path contains null byte.")
+
+    if raw.startswith(("/", "\\")) or Path(raw).is_absolute():
+        raise ValueError(f"Absolute path is not allowed: {rel_path}")
+    if PureWindowsPath(raw).drive or (len(raw) >= 2 and raw[1] == ":"):
+        raise ValueError(f"Drive-prefixed path is not allowed: {rel_path}")
+
+    raw_parts = raw.replace("\\", "/").split("/")
+    if any(part == ".." for part in raw_parts):
+        raise ValueError(f"Parent traversal ('..') is not allowed: {rel_path}")
+
+    clean_parts = [part for part in raw_parts if part not in ("", ".")]
+    if not clean_parts:
+        raise ValueError(f"Path cannot target the project root: {rel_path}")
+    if any(part.lower() in _RESERVED_PROJECT_DIRS for part in clean_parts):
+        raise ValueError(f"Access to reserved directory is not allowed: {rel_path}")
+
+    curr = root
+    for part in clean_parts:
+        curr = curr / part
+        try:
+            if curr.is_symlink():
+                link_target = curr.resolve()
+                if not link_target.is_relative_to(root) or link_target == root:
+                    raise ValueError(f"Symlink escapes project root: {rel_path}")
+                rel_target = link_target.relative_to(root)
+                if any(p.lower() in _RESERVED_PROJECT_DIRS for p in rel_target.parts):
+                    raise ValueError(f"Symlink targets reserved directory: {rel_path}")
+        except OSError as exc:
+            raise ValueError(f"Invalid path segment '{part}': {exc}") from exc
+
+    try:
+        resolved = curr.resolve()
+    except OSError as exc:
+        raise ValueError(f"Cannot resolve path inside project: {rel_path}") from exc
+
+    if not resolved.is_relative_to(root) or resolved == root:
+        raise ValueError(f"Path resolves outside project root: {rel_path}")
+    if any(p.lower() in _RESERVED_PROJECT_DIRS for p in resolved.relative_to(root).parts):
+        raise ValueError(f"Path resolves into reserved directory: {rel_path}")
+
+    return resolved
+
+
+def rename_project_file(project_path: str, rel_path: str, new_name: str) -> tuple[bool, str, str]:
+    """Safely rename or move a project file strictly within *project_path*."""
+    try:
+        src = _resolve_in_project(project_path, rel_path)
+        root = Path(project_path).expanduser().resolve()
+    except ValueError as exc:
+        return (False, "", str(exc))
+
+    if not src.is_file():
+        return (False, "", f"Source file does not exist: {rel_path}")
+
+    if not isinstance(new_name, str) or not new_name.strip():
+        return (False, "", "New name cannot be empty.")
+    cleaned_new = new_name.strip()
+
+    if _has_invalid_filename_chars(cleaned_new):
+        return (False, "", "New name contains invalid characters.")
+
+    if "/" not in cleaned_new and "\\" not in cleaned_new:
+        if cleaned_new in (".", "..") or cleaned_new.lower() in _RESERVED_PROJECT_DIRS:
+            return (False, "", f"Invalid or reserved target name: {cleaned_new}")
+        dst = src.parent / cleaned_new
+    else:
+        if cleaned_new.endswith(("/", "\\")):
+            return (False, "", "Target path must include a filename.")
+        try:
+            resolved_dst = _resolve_in_project(project_path, cleaned_new)
+        except ValueError as exc:
+            return (False, "", str(exc))
+        dst_name = cleaned_new.replace("\\", "/").rsplit("/", 1)[-1]
+        if not dst_name or dst_name in (".", "..") or dst_name.lower() in _RESERVED_PROJECT_DIRS:
+            return (False, "", f"Invalid or reserved target name: {dst_name}")
+        # Preserve caller's requested filename casing on case-insensitive filesystems.
+        dst = resolved_dst.parent / dst_name
+
+    if dst.exists() or dst.is_symlink():
+        same_file = False
+        try:
+            same_file = dst.exists() and src.samefile(dst)
+        except OSError:
+            same_file = False
+        if not same_file:
+            rel_dst = dst.relative_to(root).as_posix()
+            return (False, "", f"Target already exists: {rel_dst}")
+
+    try:
+        src.rename(dst)
+    except OSError as exc:
+        return (False, "", str(exc))
+
+    new_rel = dst.relative_to(root).as_posix()
+    return (True, new_rel, f"Renamed to {new_rel}")
+
+
+def _send_to_recycle_bin_win32(path: Path) -> bool:
+    """Move *path* to the Windows Recycle Bin via SHFileOperationW."""
+    if sys.platform != "win32":
+        return False
+    try:
+        shell32 = ctypes.windll.shell32
+        fn = shell32.SHFileOperationW
+        fn.argtypes = [ctypes.POINTER(SHFILEOPSTRUCTW)]
+        fn.restype = ctypes.c_int
+
+        buf = ctypes.create_unicode_buffer(str(path) + "\0\0")
+        op = SHFILEOPSTRUCTW(
+            hwnd=None,
+            wFunc=_FO_DELETE,
+            pFrom=ctypes.cast(buf, wintypes.LPCWSTR),
+            pTo=None,
+            fFlags=_RECYCLE_FLAGS,
+            fAnyOperationsAborted=False,
+            hNameMappings=None,
+            lpszProgressTitle=None,
+        )
+        rc = fn(ctypes.byref(op))
+        return rc == 0 and not bool(op.fAnyOperationsAborted)
+    except Exception:
+        return False
+
+
+def delete_project_files(
+    project_path: str,
+    rel_paths: list[str],
+    *,
+    use_recycle_bin: bool = True,
+) -> tuple[list[str], list[tuple[str, str]]]:
+    """Safely delete project files (moving to Recycle Bin on Windows when enabled)."""
+    deleted: list[str] = []
+    failed: list[tuple[str, str]] = []
+
+    root: Path | None = None
+    for rel in rel_paths:
+        try:
+            target = _resolve_in_project(project_path, rel)
+            if root is None:
+                root = Path(project_path).expanduser().resolve()
+        except ValueError as exc:
+            failed.append((rel, str(exc)))
+            continue
+
+        if not target.is_file():
+            failed.append((rel, f"Not a file: {rel}"))
+            continue
+
+        if sys.platform == "win32" and use_recycle_bin:
+            if not _send_to_recycle_bin_win32(target):
+                failed.append((rel, "Failed to move file to Recycle Bin"))
+                continue
+        else:
+            try:
+                target.unlink()
+            except OSError as exc:
+                failed.append((rel, str(exc)))
+                continue
+
+        deleted.append(target.relative_to(root).as_posix())
+
+    return (deleted, failed)

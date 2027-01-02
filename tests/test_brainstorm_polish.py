@@ -784,10 +784,10 @@ class TestBrainstormModelAwareEffortAndTemp(unittest.TestCase):
 class TestBrainstormSecurityAndAgentLoopFixes(unittest.TestCase):
     """Regression tests for decompression/zip-bomb guards, LoopGuard+image merge, non-vision guard, and v2.1.2."""
 
-    def test_version_is_2_3_0(self) -> None:
+    def test_version_is_2_3_1(self) -> None:
         import ollama_gui
 
-        self.assertEqual(ollama_gui.__version__, "2.3.0")
+        self.assertEqual(ollama_gui.__version__, "2.3.1")
 
     def test_load_attachment_file_image_size_and_pixel_guards_and_draft(self) -> None:
         from PIL import Image
@@ -1722,6 +1722,295 @@ class TestBrainstormV230Polish(unittest.TestCase):
                 self.assertIn(("compact", 65), events)
                 self.assertIn(("scope", None), events)
                 dlg._close()
+            finally:
+                if view is not None:
+                    view.shutdown()
+                if root is not None:
+                    root.destroy()
+                config._CONFIG_DIR = orig_dir
+                config._CONFIG_FILE = orig_file
+                config._config = orig_cache
+
+
+class TestBrainstormV231PatienceAndFiles(unittest.TestCase):
+    """v2.3.1 regression tests for Smart Turn Patience, extended Pause, and Files panel actions."""
+
+    def _make_view(self, tmp_path: Path, **extra_cfg: Any):
+        from ollama_gui.services.brainstorm_store import BrainstormStore
+        from ollama_gui.views.brainstorm_view import BrainstormView
+
+        config._CONFIG_DIR = tmp_path
+        config._CONFIG_FILE = tmp_path / "config.json"
+        config._config = None
+        if extra_cfg:
+            config.save(extra_cfg)
+
+        root = ctk.CTk()
+        root.withdraw()
+        fake_app = MagicMock()
+        fake_app.mcp_manager = MagicMock()
+        fake_app.mcp_manager.list_servers.return_value = []
+        store = BrainstormStore(store_file=tmp_path / "threads.json")
+
+        with (
+            patch("ollama_gui.views.brainstorm_view.BrainstormStore", return_value=store),
+            patch("ollama_gui.views.brainstorm_view.GlobalHotkeyManager") as mock_hk,
+            patch.object(BrainstormView, "_refresh_audio_devices"),
+        ):
+            mock_hk.return_value.start.return_value = (False, "disabled")
+            view = BrainstormView(root, app=fake_app)
+            view.pack(fill="both", expand=True)
+            root.update()
+        return root, view, fake_app, store
+
+    def test_smart_turn_patience_wiring_and_settings_dialog(self) -> None:
+        from ollama_gui.views.components.brainstorm_settings_dialog import BrainstormSettingsDialog
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = Path(tmpdir)
+            orig_dir, orig_file, orig_cache = config._CONFIG_DIR, config._CONFIG_FILE, config._config
+            root = None
+            view = None
+            try:
+                root, view, _fake_app, _store = self._make_view(
+                    tmp_path,
+                    brainstorm_smart_turn_patience="patient",
+                    brainstorm_silence_sec=2.0,
+                )
+                self.assertEqual(view._smart_turn_patience, "patient")
+                self.assertEqual(view._pause_var.get(), "2.0s")
+
+                # Callback updates live state and persists config
+                view._on_smart_turn_patience_changed("Snappy")
+                self.assertEqual(view._smart_turn_patience, "snappy")
+                self.assertEqual(config.get("brainstorm_smart_turn_patience"), "snappy")
+
+                # start_hands_free receives smart_turn_patience_getter returning live patience
+                with patch.object(view._voice, "start_hands_free") as mock_hf:
+                    view._start_hands_free()
+                    mock_hf.assert_called_once()
+                    getter = mock_hf.call_args.kwargs.get("smart_turn_patience_getter")
+                    self.assertIsNotNone(getter)
+                    self.assertEqual(getter(), "snappy")
+                    view._on_smart_turn_patience_changed("balanced")
+                    self.assertEqual(getter(), "balanced")
+
+                # BrainstormSettingsDialog exposes Smart Turn Patience + extended Pause values
+                events: list[tuple[str, Any]] = []
+                dlg = BrainstormSettingsDialog(
+                    root,
+                    state={
+                        "smart_turn": True,
+                        "smart_turn_patience": "balanced",
+                        "pause": "2.0s",
+                        "pause_values": ["0.6s", "0.9s", "1.2s", "1.5s", "2.0s"],
+                    },
+                    callbacks={
+                        "on_smart_turn_patience": lambda v: events.append(("patience", v)),
+                        "on_pause": lambda v: events.append(("pause", v)),
+                    },
+                )
+                root.update()
+                pause_menu = dlg._widgets["pause"]
+                self.assertEqual(
+                    list(pause_menu.cget("values")),
+                    ["0.6s", "0.9s", "1.2s", "1.5s", "2.0s"],
+                )
+                self.assertEqual(dlg._vars["pause"].get(), "2.0s")
+
+                pat_menu = dlg._widgets["smart_turn_patience"]
+                self.assertEqual(list(pat_menu.cget("values")), ["Snappy", "Balanced", "Patient"])
+                self.assertEqual(dlg._vars["smart_turn_patience"].get(), "Balanced")
+                pat_menu.cget("command")("Patient")
+                pause_menu.cget("command")("1.5s")
+                root.update()
+                self.assertIn(("patience", "patient"), events)
+                self.assertIn(("pause", "1.5s"), events)
+                dlg._close()
+            finally:
+                if view is not None:
+                    view.shutdown()
+                if root is not None:
+                    root.destroy()
+                config._CONFIG_DIR = orig_dir
+                config._CONFIG_FILE = orig_file
+                config._config = orig_cache
+
+    def test_files_multiselect_pin_button_and_batch_actions(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = Path(tmpdir)
+            proj_dir = tmp_path / "proj"
+            proj_dir.mkdir()
+            (proj_dir / "alpha.py").write_text("a = 1\n", encoding="utf-8")
+            (proj_dir / "beta.py").write_text("b = 2\n", encoding="utf-8")
+
+            orig_dir, orig_file, orig_cache = config._CONFIG_DIR, config._CONFIG_FILE, config._config
+            root = None
+            view = None
+            try:
+                root, view, _fake_app, store = self._make_view(
+                    tmp_path, brainstorm_active_project=str(proj_dir)
+                )
+                thread = store.create_thread(project_path=str(proj_dir), model="gemma4", pinned_files=[])
+                view._select_thread(thread.id)
+                view._set_nav_tab("Files")
+                root.update()
+
+                self.assertIsNotNone(view._files_actions_var)
+                self.assertEqual(view._files_actions_var.get(), "Actions")
+
+                # Multi-select checkboxes toggle _selected_files & update Actions (N) without pinning
+                cb_alpha, pin_alpha = view._file_row_widgets["alpha.py"]
+                cb_beta, _pin_beta = view._file_row_widgets["beta.py"]
+                cb_alpha.toggle()
+                root.update()
+                self.assertEqual(view._selected_files, {"alpha.py"})
+                self.assertEqual(view._files_actions_var.get(), "Actions (1)")
+                self.assertEqual(view._active_thread.pinned_files, [])
+
+                cb_beta.toggle()
+                root.update()
+                self.assertEqual(view._selected_files, {"alpha.py", "beta.py"})
+                self.assertEqual(view._files_actions_var.get(), "Actions (2)")
+                self.assertEqual(view._active_thread.pinned_files, [])
+
+                # Row Pin button toggles pin in 1 click without clearing selection
+                pin_alpha.invoke()
+                root.update()
+                self.assertEqual(view._active_thread.pinned_files, ["alpha.py"])
+                self.assertEqual(cb_alpha.cget("text_color"), view.TEXT)
+                pin_alpha.invoke()
+                root.update()
+                self.assertEqual(view._active_thread.pinned_files, [])
+                self.assertEqual(cb_alpha.cget("text_color"), view.TEXT_DIM)
+
+                # Batch Add to Context (Pin) & Remove from Context (Unpin) + label reset
+                view._on_files_action_selected("Add to Context (Pin)")
+                root.update()
+                self.assertEqual(set(view._active_thread.pinned_files), {"alpha.py", "beta.py"})
+                self.assertEqual(view._files_actions_var.get(), "Actions (2)")
+
+                view._on_files_action_selected("Remove from Context (Unpin)")
+                root.update()
+                self.assertEqual(view._active_thread.pinned_files, [])
+                self.assertEqual(view._files_actions_var.get(), "Actions (2)")
+
+                # Clear Selection resets set and Actions label
+                view._on_files_action_selected("Clear Selection")
+                root.update()
+                self.assertEqual(view._selected_files, set())
+                self.assertEqual(view._files_actions_var.get(), "Actions")
+
+                # Switching project clears _selected_files
+                view._selected_files.add("alpha.py")
+                view._select_project("")
+                self.assertEqual(view._selected_files, set())
+            finally:
+                if view is not None:
+                    view.shutdown()
+                if root is not None:
+                    root.destroy()
+                config._CONFIG_DIR = orig_dir
+                config._CONFIG_FILE = orig_file
+                config._config = orig_cache
+
+    def test_files_action_rename_and_delete(self) -> None:
+        from ollama_gui.views.brainstorm_view import _RenameFileDialog
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = Path(tmpdir)
+            proj_dir = tmp_path / "proj"
+            proj_dir.mkdir()
+            (proj_dir / "old_name.py").write_text("x = 1\n", encoding="utf-8")
+            (proj_dir / "remove_me.py").write_text("y = 2\n", encoding="utf-8")
+            ext_file = tmp_path / "outside.md"
+            ext_file.write_text("# Outside\n", encoding="utf-8")
+
+            orig_dir, orig_file, orig_cache = config._CONFIG_DIR, config._CONFIG_FILE, config._config
+            root = None
+            view = None
+            try:
+                root, view, _fake_app, store = self._make_view(
+                    tmp_path, brainstorm_active_project=str(proj_dir)
+                )
+                thread = store.create_thread(
+                    project_path=str(proj_dir),
+                    model="gemma4",
+                    pinned_files=["old_name.py", "remove_me.py", str(ext_file)],
+                )
+                view._select_thread(thread.id)
+                view._set_nav_tab("Files")
+                root.update()
+
+                # External file rename is rejected with notice
+                view._files_action_rename(str(ext_file))
+                self.assertIn("Cannot rename external file", view._transcript._textbox.get("1.0", "end"))
+
+                # _RenameFileDialog pre-fills name and submits on _confirm
+                submitted: list[str] = []
+                dlg = _RenameFileDialog(
+                    root,
+                    rel_path="old_name.py",
+                    current_name="old_name.py",
+                    on_submit=submitted.append,
+                )
+                root.update()
+                self.assertEqual(dlg._name_var.get(), "old_name.py")
+                dlg._name_var.set("renamed.py")
+                dlg._confirm()
+                self.assertEqual(submitted, ["renamed.py"])
+
+                # _files_action_rename updates pinned_files & _selected_files
+                view._selected_files = {"old_name.py", "remove_me.py"}
+                with patch(
+                    "ollama_gui.views.brainstorm_view._RenameFileDialog",
+                    side_effect=lambda _master, rel_path, current_name, on_submit=None: on_submit("renamed.py"),
+                ):
+                    view._files_action_rename("old_name.py")
+                root.update()
+                self.assertFalse((proj_dir / "old_name.py").exists())
+                self.assertTrue((proj_dir / "renamed.py").is_file())
+                self.assertIn("renamed.py", view._active_thread.pinned_files)
+                self.assertNotIn("old_name.py", view._active_thread.pinned_files)
+                self.assertIn("renamed.py", view._selected_files)
+                self.assertNotIn("old_name.py", view._selected_files)
+
+                # _files_action_delete skips external files, calls delete_project_files, updates pinned & selected
+                view._selected_files.add(str(ext_file))
+                view._selected_files.add("remove_me.py")
+                with (
+                    patch("ollama_gui.views.brainstorm_view.ConfirmationDialog") as mock_confirm,
+                    patch(
+                        "ollama_gui.views.brainstorm_view.delete_project_files",
+                        return_value=(["remove_me.py"], []),
+                    ) as mock_del,
+                ):
+                    view._files_action_delete([str(ext_file), "remove_me.py"])
+                    mock_confirm.assert_called_once()
+                    confirm_kw = mock_confirm.call_args.kwargs
+                    self.assertIn("remove_me.py", confirm_kw["message"])
+                    if sys.platform == "win32":
+                        self.assertIn("Windows Recycle Bin", confirm_kw["message"])
+                    confirm_kw["on_confirm"]()
+
+                mock_del.assert_called_once_with(str(proj_dir), ["remove_me.py"])
+                self.assertNotIn("remove_me.py", view._active_thread.pinned_files)
+                self.assertNotIn("remove_me.py", view._selected_files)
+                self.assertIn(str(ext_file), view._active_thread.pinned_files)
+                self.assertTrue(ext_file.is_file())
+
+                # Right-click context menu omits Rename/Delete for external files, includes for project files
+                ext_menu = view._build_file_context_menu(str(ext_file), "outside.md", ext_file)
+                ext_labels = [ext_menu.entrycget(i, "label") for i in range(ext_menu.index("end") + 1) if ext_menu.type(i) == "command"]
+                self.assertIn("Unpin from Context", ext_labels)
+                self.assertIn("Preview", ext_labels)
+                self.assertNotIn("Rename…", ext_labels)
+                self.assertNotIn("Delete…", ext_labels)
+
+                proj_menu = view._build_file_context_menu("renamed.py", "renamed.py", proj_dir / "renamed.py")
+                proj_labels = [proj_menu.entrycget(i, "label") for i in range(proj_menu.index("end") + 1) if proj_menu.type(i) == "command"]
+                self.assertIn("Rename…", proj_labels)
+                self.assertIn("Delete…", proj_labels)
             finally:
                 if view is not None:
                     view.shutdown()

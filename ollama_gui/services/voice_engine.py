@@ -120,6 +120,33 @@ WHISPER_MODELS = [
     "distil-large-v3",
 ]
 
+SMART_TURN_PATIENCE_PROFILES: dict[str, dict[str, float]] = {
+    "snappy": {
+        "quick_min_sec": 0.45,
+        "quick_ratio": 0.50,
+        "quick_thresh": 0.72,
+        "mid_thresh": 0.50,
+        "ceil_mult": 2.2,
+        "ceil_min": 2.5,
+    },
+    "balanced": {
+        "quick_min_sec": 0.60,
+        "quick_ratio": 0.65,
+        "quick_thresh": 0.85,
+        "mid_thresh": 0.55,
+        "ceil_mult": 2.5,
+        "ceil_min": 3.0,
+    },
+    "patient": {
+        "quick_min_sec": 0.85,
+        "quick_ratio": 0.80,
+        "quick_thresh": 0.92,
+        "mid_thresh": 0.65,
+        "ceil_mult": 3.0,
+        "ceil_min": 3.8,
+    },
+}
+
 BRAINSTORM_SYSTEM_PROMPT = (
     "You are a sharp, collaborative software architect and coding partner having a real-time "
     "spoken brainstorming session with a developer who is actively building in another window. "
@@ -1538,6 +1565,7 @@ class VoiceEngine:
         on_barge_in: Callable[[], None] | None = None,
         on_speech_cancelled: Callable[[], None] | None = None,
         smart_turn_getter: Callable[[], bool] | None = None,
+        smart_turn_patience_getter: Callable[[], str] | None = None,
     ) -> None:
         """Start continuous hands-free mic monitoring with Silero VAD v6 (RMS fallback)."""
         self.stop_hands_free()
@@ -1811,7 +1839,23 @@ class VoiceEngine:
                         and bool(smart_turn_getter())
                         and self._smart_turn.is_ready()
                     )
-                    effective_sil_limit = max(sil_limit * 2.5, 2.8) if smart_turn_active else sil_limit
+                    if smart_turn_active:
+                        patience_key = str(
+                            (
+                                smart_turn_patience_getter()
+                                if smart_turn_patience_getter is not None
+                                else "balanced"
+                            )
+                            or "balanced"
+                        ).strip().lower()
+                        if patience_key not in SMART_TURN_PATIENCE_PROFILES:
+                            patience_key = "balanced"
+                        prof = SMART_TURN_PATIENCE_PROFILES[patience_key]
+                        effective_sil_limit = max(sil_limit * prof["ceil_mult"], prof["ceil_min"])
+                    else:
+                        patience_key = "balanced"
+                        prof = SMART_TURN_PATIENCE_PROFILES["balanced"]
+                        effective_sil_limit = sil_limit
                     if silero is not None:
                         prob, rms = silero.score_chunk(frame)
                         event = silero.process_frame(prob, rms, frame_dur, thresh, effective_sil_limit)
@@ -1834,38 +1878,37 @@ class VoiceEngine:
                             st_quick_checked = False
                             st_mid_checked = False
                         elif speech_frames and cur_speech >= 0.35:
-                            if not st_quick_checked and cur_sil >= min(0.38, sil_limit):
+                            quick_delay = max(prof["quick_min_sec"], sil_limit * prof["quick_ratio"])
+                            mid_delay = max(sil_limit, quick_delay + 0.30)
+
+                            def _run_smart_turn_stage(stage: str, stage_thresh: float) -> bool:
+                                try:
+                                    is_complete, st_prob = self._smart_turn.predict_endpoint(
+                                        np.concatenate(speech_frames, axis=0),
+                                        threshold=stage_thresh,
+                                    )
+                                    logger.info(
+                                        "smart_turn %s check: patience=%s thresh=%.2f prob=%.3f sil=%.2fs complete=%s",
+                                        stage,
+                                        patience_key,
+                                        stage_thresh,
+                                        st_prob,
+                                        cur_sil,
+                                        is_complete,
+                                    )
+                                    return bool(is_complete)
+                                except Exception as exc:
+                                    logger.warning("smart_turn %s check failed: %s", stage, exc)
+                                    return False
+
+                            if not st_quick_checked and cur_sil >= quick_delay:
                                 st_quick_checked = True
-                                try:
-                                    is_complete, st_prob = self._smart_turn.predict_endpoint(
-                                        np.concatenate(speech_frames, axis=0)
-                                    )
-                                    logger.info(
-                                        "smart_turn quick check: complete=%s prob=%.3f sil=%.2fs",
-                                        is_complete,
-                                        st_prob,
-                                        cur_sil,
-                                    )
-                                    if is_complete:
-                                        event = "speech_end"
-                                except Exception as exc:
-                                    logger.warning("smart_turn quick check failed: %s", exc)
-                            elif not st_mid_checked and cur_sil >= max(sil_limit, 1.0):
+                                if _run_smart_turn_stage("quick", prof["quick_thresh"]):
+                                    event = "speech_end"
+                            elif not st_mid_checked and cur_sil >= mid_delay:
                                 st_mid_checked = True
-                                try:
-                                    is_complete, st_prob = self._smart_turn.predict_endpoint(
-                                        np.concatenate(speech_frames, axis=0)
-                                    )
-                                    logger.info(
-                                        "smart_turn mid check: complete=%s prob=%.3f sil=%.2fs",
-                                        is_complete,
-                                        st_prob,
-                                        cur_sil,
-                                    )
-                                    if is_complete:
-                                        event = "speech_end"
-                                except Exception as exc:
-                                    logger.warning("smart_turn mid check failed: %s", exc)
+                                if _run_smart_turn_stage("mid", prof["mid_thresh"]):
+                                    event = "speech_end"
 
                     if event == "none":
                         preroll.append(frame)

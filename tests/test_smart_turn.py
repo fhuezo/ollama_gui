@@ -250,8 +250,8 @@ class TestSmartTurnHandsFreeIntegration(unittest.TestCase):
                 cb(loud, 512, None, None)
             self.assertTrue(speech_started.wait(timeout=2.0))
 
-            # 13 silent frames * 32 ms = 0.416 s (hits ~0.38 s quick check, well before 1.2 s)
-            for _ in range(13):
+            # 25 silent frames * 32 ms = 0.800 s (hits >= 0.78 s balanced quick check, well before 1.2 s)
+            for _ in range(25):
                 cb(silent, 512, None, None)
 
             self.assertTrue(done_ev.wait(timeout=2.0))
@@ -259,6 +259,11 @@ class TestSmartTurnHandsFreeIntegration(unittest.TestCase):
 
         self.assertEqual(len(utterances), 1)
         eng._smart_turn.predict_endpoint.assert_called_once()
+        self.assertAlmostEqual(
+            eng._smart_turn.predict_endpoint.call_args.kwargs["threshold"],
+            0.85,
+            places=5,
+        )
 
     def test_incomplete_intonation_holds_past_pause_and_merges_resumed_speech(self) -> None:
         eng = VoiceEngine()
@@ -329,8 +334,8 @@ class TestSmartTurnHandsFreeIntegration(unittest.TestCase):
             for _ in range(10):
                 cb(loud, 512, None, None)
 
-            # Final pause: 13 silent frames (0.416 s) -> quick check gets 0.91 and finishes single utterance
-            for _ in range(13):
+            # Final pause: 25 silent frames (0.800 s >= 0.78 s balanced quick_delay) -> quick check gets 0.91 and finishes
+            for _ in range(25):
                 cb(silent, 512, None, None)
 
             self.assertTrue(done_ev.wait(timeout=2.0))
@@ -339,6 +344,187 @@ class TestSmartTurnHandsFreeIntegration(unittest.TestCase):
         self.assertEqual(len(utterances), 1)
         self.assertGreaterEqual(len(utterances[0]), (18 + 40 + 10) * 512)
         self.assertEqual(checks_done, 3)
+
+    def _run_patience_probe(
+        self,
+        *,
+        patience: str,
+        prob: float,
+        feed_fn,
+        sil_limit: float = 1.2,
+    ) -> tuple[list[np.ndarray], list[float]]:
+        """Run a mocked hands-free Smart Turn session and invoke *feed_fn* with frames."""
+        eng = VoiceEngine()
+        utterances: list[np.ndarray] = []
+        done_ev = threading.Event()
+        speech_started = threading.Event()
+        checked_ev = threading.Event()
+        thresholds: list[float] = []
+
+        def _fake_predict(_audio, threshold=0.50):
+            thresholds.append(float(threshold))
+            checked_ev.set()
+            return (prob >= float(threshold), prob)
+
+        mock_stream = MagicMock()
+        mock_sd = SimpleNamespace(
+            InputStream=MagicMock(return_value=mock_stream),
+            query_devices=MagicMock(return_value={"name": "Fake Mic"}),
+        )
+        eng._smart_turn.is_ready = MagicMock(return_value=True)
+        eng._smart_turn.predict_endpoint = MagicMock(side_effect=_fake_predict)
+
+        with (
+            patch.dict(sys.modules, {"sounddevice": mock_sd}),
+            patch(
+                "ollama_gui.services.voice_engine.SileroStreamVAD.ensure_session",
+                side_effect=RuntimeError("use adaptive"),
+            ),
+        ):
+            eng.start_hands_free(
+                device_index=None,
+                threshold_getter=lambda: 0.01,
+                silence_getter=lambda: sil_limit,
+                on_level=None,
+                on_speech_start=speech_started.set,
+                on_utterance_audio=lambda a: (utterances.append(a), done_ev.set()),
+                smart_turn_getter=lambda: True,
+                smart_turn_patience_getter=lambda: patience,
+            )
+            cb = mock_sd.InputStream.call_args.kwargs["callback"]
+            loud = np.ones((512, 1), dtype=np.float32) * 0.25
+            silent = np.zeros((512, 1), dtype=np.float32)
+            for _ in range(18):
+                cb(loud, 512, None, None)
+            self.assertTrue(speech_started.wait(timeout=2.0))
+            feed_fn(cb, silent, loud, checked_ev, done_ev, thresholds, utterances)
+            eng.stop_hands_free()
+
+        return utterances, thresholds
+
+    def test_balanced_pause_gates_and_borderline_vs_confident(self) -> None:
+        # Part 1: 0.40s pause does NOT trigger quick check; borderline 0.65 holds at 0.78s, ends at mid_delay
+        def _feed_borderline(cb, silent, _loud, checked_ev, done_ev, thresholds, utterances) -> None:
+            # 13 silent frames (~0.416s): must NOT trigger quick check under balanced (quick_delay=0.78s)
+            for _ in range(13):
+                cb(silent, 512, None, None)
+            time.sleep(0.05)
+            self.assertEqual(thresholds, [])
+            self.assertEqual(utterances, [])
+
+            # +12 silent frames (25 total = 0.800s >= 0.78s): quick check runs at thresh=0.85; 0.65 holds
+            for _ in range(12):
+                cb(silent, 512, None, None)
+            self.assertTrue(checked_ev.wait(timeout=2.0))
+            time.sleep(0.05)
+            self.assertEqual(len(thresholds), 1)
+            self.assertAlmostEqual(thresholds[0], 0.85, places=5)
+            self.assertEqual(utterances, [])
+
+            # +13 silent frames (38 total = 1.216s >= 1.20s mid_delay): mid check runs at thresh=0.55; 0.65 ends
+            for _ in range(13):
+                cb(silent, 512, None, None)
+            self.assertTrue(done_ev.wait(timeout=2.0))
+
+        utterances, thresholds = self._run_patience_probe(
+            patience="balanced",
+            prob=0.65,
+            feed_fn=_feed_borderline,
+        )
+        self.assertEqual(len(utterances), 1)
+        self.assertEqual(len(thresholds), 2)
+        self.assertAlmostEqual(thresholds[1], 0.55, places=5)
+
+        # Part 2: 0.90 at 0.78s DOES end early under balanced
+        def _feed_confident(cb, silent, _loud, _checked_ev, done_ev, _thresholds, _utterances) -> None:
+            for _ in range(25):
+                cb(silent, 512, None, None)
+            self.assertTrue(done_ev.wait(timeout=2.0))
+
+        utterances2, thresholds2 = self._run_patience_probe(
+            patience="balanced",
+            prob=0.90,
+            feed_fn=_feed_confident,
+        )
+        self.assertEqual(len(utterances2), 1)
+        self.assertEqual(len(thresholds2), 1)
+        self.assertAlmostEqual(thresholds2[0], 0.85, places=5)
+
+    def test_patient_profile_holds_085_at_096s_and_ends_on_095(self) -> None:
+        for prob, expect_early_end in ((0.85, False), (0.95, True)):
+            def _feed_patient(
+                cb,
+                silent,
+                _loud,
+                checked_ev,
+                done_ev,
+                _thresholds,
+                utterances,
+                expect_end=expect_early_end,
+            ) -> None:
+                # 30 silent frames * 32 ms = 0.960 s (>= max(0.85, 1.2 * 0.80) = 0.96 s)
+                for _ in range(30):
+                    cb(silent, 512, None, None)
+                self.assertTrue(checked_ev.wait(timeout=2.0))
+                if expect_end:
+                    self.assertTrue(done_ev.wait(timeout=2.0))
+                    self.assertEqual(len(utterances), 1)
+                else:
+                    time.sleep(0.05)
+                    self.assertEqual(utterances, [])
+
+            _utterances, thresholds = self._run_patience_probe(
+                patience="patient",
+                prob=prob,
+                feed_fn=_feed_patient,
+            )
+            self.assertEqual(len(thresholds), 1)
+            self.assertAlmostEqual(thresholds[0], 0.92, places=5)
+
+
+class TestSmartTurnPatienceConfig(unittest.TestCase):
+    """Verify brainstorm_smart_turn_patience config defaults, normalization, and validation."""
+
+    def test_patience_config_validation_and_silence_no_clamp(self) -> None:
+        import json
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = Path(tmpdir)
+            orig_dir, orig_file, orig_cache = config._CONFIG_DIR, config._CONFIG_FILE, config._config
+            config._CONFIG_DIR = tmp_path
+            config._CONFIG_FILE = tmp_path / "config.json"
+            config._config = None
+            try:
+                loaded = config.load()
+                self.assertEqual(loaded["brainstorm_smart_turn_patience"], "balanced")
+                self.assertIs(loaded["brainstorm_barge_in"], True)
+                self.assertEqual(config.get("brainstorm_smart_turn_patience"), "balanced")
+
+                for raw_val, expected in (
+                    ("snappy", "snappy"),
+                    ("SNAPPY", "snappy"),
+                    ("balanced", "balanced"),
+                    ("  Patient  ", "patient"),
+                    ("invalid_mode", "balanced"),
+                    ("", "balanced"),
+                    (None, "balanced"),
+                    (123, "balanced"),
+                ):
+                    config._config = None
+                    config._CONFIG_FILE.write_text(
+                        json.dumps({
+                            "brainstorm_smart_turn_patience": raw_val,
+                            "brainstorm_silence_sec": 2.5,
+                        }),
+                        encoding="utf-8",
+                    )
+                    cfg = config.load()
+                    self.assertEqual(cfg["brainstorm_smart_turn_patience"], expected)
+                    self.assertEqual(cfg["brainstorm_silence_sec"], 2.5)
+            finally:
+                config._CONFIG_DIR = orig_dir
+                config._CONFIG_FILE = orig_file
+                config._config = orig_cache
 
 
 @unittest.skipIf(np is None, "numpy is not installed")
